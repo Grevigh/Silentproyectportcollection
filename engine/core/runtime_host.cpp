@@ -29,6 +29,7 @@ uint32_t g_sim_counter = 0;
 auto g_next_pace = std::chrono::steady_clock::now();
 bool g_pace_init = false;
 std::atomic<bool> g_skip_render{false};
+std::atomic<bool> g_vblank_paced{false};
 uint32_t g_consec_skips = 0;
 uint64_t g_tick_index = 0;
 }  // namespace
@@ -149,6 +150,10 @@ bool SkipRenderFrame() {
     return br::host::g_skip_render.load(std::memory_order_relaxed);
 }
 
+void NotifyVBlankWait() {
+    br::host::g_vblank_paced.store(true, std::memory_order_relaxed);
+}
+
 void Pace() {
     using clock = std::chrono::steady_clock;
     // Bloody Roar: Extreme is a 60Hz fixed-timestep fighting game (1 logic tick per Swap).
@@ -158,6 +163,8 @@ void Pace() {
     static auto s_prev = clock::now();
     static uint32_t s_ticks = 0, s_rendered = 0, s_over = 0;
     static double s_sum_ms = 0, s_max_ms = 0, s_slept_ms = 0;
+    static uint64_t s_prev_ren_ns = 0, s_prev_wait_ns = 0;
+    static uint32_t s_prev_pso = 0;
 
     const bool was_skipped = br::host::g_skip_render.load(std::memory_order_relaxed);
     br::host::RecordPresentedFrame(!was_skipped);
@@ -165,6 +172,7 @@ void Pace() {
     const auto& cfg = br::config::Current();
     const uint32_t cap = cfg.fps_limit;
     const bool use_skip = cfg.frame_skip;
+    const bool vblank_paced = br::host::g_vblank_paced.exchange(false, std::memory_order_relaxed);
     br::host::g_tick_index++;
 
     double sleep_ms = 0;
@@ -177,40 +185,51 @@ void Pace() {
                                             : (use_skip ? 60u : std::clamp(cap, 15u, 60u));
         const auto sim_period = std::chrono::nanoseconds(1000000000ll / sim_hz);
         auto now = clock::now();
-        if (!br::host::g_pace_init) {
+        if (vblank_paced && cap >= 60u && !use_skip) {
+            // Title already paced itself cleanly via BlockUntilVerticalBlank at target Hz:
+            // do NOT sleep a second time or the two 60Hz clocks beat against each other into 33.3ms/50ms spikes!
             br::host::g_next_pace = now;
             br::host::g_pace_init = true;
-        }
-        br::host::g_next_pace += sim_period;
-
-        if (br::host::g_next_pace > now) {
-            // Hybrid sleep-then-spin: Android kernels often oversleep sleep_until by 2-6 ms,
-            // causing rhythmic micro-stutters ("nyendat-nyendat"). Sleep until 1.5 ms before
-            // the deadline, then yield/spin to hit the exact 16.67 ms boundary cleanly!
-            constexpr auto kSpinMargin = std::chrono::microseconds(1500);
-            auto wake = br::host::g_next_pace - kSpinMargin;
-            if (wake > now) {
-                std::this_thread::sleep_until(wake);
-            }
-            while (clock::now() < br::host::g_next_pace) {
-                std::this_thread::yield();
-            }
-            sleep_ms = std::chrono::duration<double, std::milli>(clock::now() - now).count();
             br::host::g_consec_skips = 0;
-        } else {
-            auto lag_us = std::chrono::duration_cast<std::chrono::microseconds>(now - br::host::g_next_pace).count();
-            if (lag_us > 2000) {
-                // Re-anchor deadline smoothly when a real spike occurs so Pace() never phase-fights
-                // SH2's VBlank clock into repeated 33.3ms double-waits!
+            if (std::chrono::duration<double, std::milli>(now - s_prev).count() > (1000.0 / double(sim_hz)) + 2.5) {
                 overran = true;
-                br::host::g_next_pace = now;
             }
-            // Smart Auto Frame Skip: only skip 1 frame when genuinely behind by >= 1 full frame period
-            if (use_skip && cap > 30 && cap <= 60 && lag_us >= std::chrono::duration_cast<std::chrono::microseconds>(sim_period).count() && br::host::g_consec_skips == 0) {
-                skip_next = true;
-                br::host::g_consec_skips = 1;
-            } else {
+        } else {
+            if (!br::host::g_pace_init) {
+                br::host::g_next_pace = now;
+                br::host::g_pace_init = true;
+            }
+            br::host::g_next_pace += sim_period;
+
+            if (br::host::g_next_pace > now) {
+                // Hybrid sleep-then-spin: Android kernels often oversleep sleep_until by 2-6 ms,
+                // causing rhythmic micro-stutters ("nyendat-nyendat"). Sleep until 1.5 ms before
+                // the deadline, then yield/spin to hit the exact 16.67 ms boundary cleanly!
+                constexpr auto kSpinMargin = std::chrono::microseconds(1500);
+                auto wake = br::host::g_next_pace - kSpinMargin;
+                if (wake > now) {
+                    std::this_thread::sleep_until(wake);
+                }
+                while (clock::now() < br::host::g_next_pace) {
+                    std::this_thread::yield();
+                }
+                sleep_ms = std::chrono::duration<double, std::milli>(clock::now() - now).count();
                 br::host::g_consec_skips = 0;
+            } else {
+                auto lag_us = std::chrono::duration_cast<std::chrono::microseconds>(now - br::host::g_next_pace).count();
+                if (lag_us > 2000) {
+                    // Re-anchor deadline smoothly when a real spike occurs so Pace() never phase-fights
+                    // into repeated 33.3ms double-waits!
+                    overran = true;
+                    br::host::g_next_pace = now;
+                }
+                // Smart Auto Frame Skip: only skip 1 frame when genuinely behind by >= 1 full frame period
+                if (use_skip && cap > 30 && cap <= 60 && lag_us >= std::chrono::duration_cast<std::chrono::microseconds>(sim_period).count() && br::host::g_consec_skips == 0) {
+                    skip_next = true;
+                    br::host::g_consec_skips = 1;
+                } else {
+                    br::host::g_consec_skips = 0;
+                }
             }
         }
 
@@ -240,16 +259,18 @@ void Pace() {
     if (span >= 2.0) {
         const double target_hz = (cap > 60u) ? double(cap)
                                              : ((cap != 0 && !use_skip && cap <= 30) ? double(cap) : 60.0);
-        const float gpu_pct = gpu::g_gpu_load.load(std::memory_order_relaxed);
-        if (gpu_pct >= 0.0f) {
-            LOGR("perf: %.1f fps (%.1f ticks/s %.0f%%) cap=%u skip=%d scale=%u%% | avg %.1f ms max %.1f ms | sleep %.1f ms | gpu %.0f%% | over %u/%u",
-                 s_rendered / span, s_ticks / span, (s_ticks / span) * (100.0 / target_hz), cap, int(use_skip), cfg.render_scale,
-                 s_sum_ms / s_ticks, s_max_ms, s_slept_ms / s_ticks, gpu_pct, s_over, s_ticks);
-        } else {
-            LOGR("perf: %.1f fps (%.1f ticks/s %.0f%%) cap=%u skip=%d scale=%u%% | avg %.1f ms max %.1f ms | sleep %.1f ms | over %u/%u",
-                 s_rendered / span, s_ticks / span, (s_ticks / span) * (100.0 / target_hz), cap, int(use_skip), cfg.render_scale,
-                 s_sum_ms / s_ticks, s_max_ms, s_slept_ms / s_ticks, s_over, s_ticks);
-        }
+        const uint64_t ren_ns = gpu::g_perf_render_ns.load(std::memory_order_relaxed);
+        const uint64_t wait_ns = gpu::g_perf_wait_ns.load(std::memory_order_relaxed);
+        const uint32_t pso_now = gpu::g_perf_pso_created.load(std::memory_order_relaxed);
+        const double ren_ms = double(ren_ns - s_prev_ren_ns) / (1e6 * std::max(1u, s_rendered));
+        const double wait_ms = double(wait_ns - s_prev_wait_ns) / (1e6 * std::max(1u, s_ticks));
+        const uint32_t pso_delta = pso_now - s_prev_pso;
+        s_prev_ren_ns = ren_ns;
+        s_prev_wait_ns = wait_ns;
+        s_prev_pso = pso_now;
+        LOGR("perf: %.1f fps (%.1f ticks/s %.0f%%) cap=%u skip=%d scale=%u%% | avg %.1f ms max %.1f ms | sleep %.1f ms | ren %.1f ms wait %.1f ms pso %u | over %u/%u",
+             s_rendered / span, s_ticks / span, (s_ticks / span) * (100.0 / target_hz), cap, int(use_skip), cfg.render_scale,
+             s_sum_ms / s_ticks, s_max_ms, s_slept_ms / s_ticks, ren_ms, wait_ms, pso_delta, s_over, s_ticks);
         s_win_start = done;
         s_ticks = s_rendered = s_over = 0;
         s_sum_ms = s_max_ms = s_slept_ms = 0;

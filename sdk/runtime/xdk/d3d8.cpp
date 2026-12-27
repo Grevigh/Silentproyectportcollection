@@ -389,9 +389,17 @@ void VerticalBlank(X86Context& ctx) {
     auto next = clock::now();
     for (;;) {
         const uint32_t hz = VBlankTargetHz();
-        const auto period = std::chrono::microseconds(1000000u / hz);
-        next = std::max(next + period, clock::now());
-        std::this_thread::sleep_until(next);
+        const auto period = std::chrono::nanoseconds(1000000000ll / hz);
+        next += period;
+        auto now = clock::now();
+        if (next < now - period) next = now;
+        if (next > now) {
+            // Hybrid sleep-then-spin prevents Android kernel timer oversleep (2-6ms jitter on Mali/ARM64)
+            constexpr auto kSpinMargin = std::chrono::microseconds(1200);
+            auto wake = next - kSpinMargin;
+            if (wake > now) std::this_thread::sleep_until(wake);
+            while (clock::now() < next) std::this_thread::yield();
+        }
         uint32_t count = Dev(XDK_CDevice_VBlankCount) + 1, swaps = Dev(kDevSwapCount);
         SetDev(XDK_CDevice_VBlankCount, count);
         {
@@ -699,9 +707,11 @@ HLE_STDCALL(D3DDevice_BlockUntilVerticalBlank, 0) {
         std::unique_lock<std::mutex> lk(g_vblank_mtx);
         uint32_t start = g_vblank_seq;
         g_vblank_cv.wait_for(lk, std::chrono::milliseconds(40), [&] { return g_vblank_seq != start; });
+        app::NotifyVBlankWait();
     } else {
         const uint32_t hz = VBlankTargetHz();
         std::this_thread::sleep_for(std::chrono::microseconds(1000000u / hz));
+        app::NotifyVBlankWait();
     }
     // per-second stats: how often the title blocks and for how long, against the blanks that passed
     static auto s_win = t0;

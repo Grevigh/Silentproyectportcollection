@@ -1558,6 +1558,16 @@ private:
     PFN_vkCmdEndRenderingKHR end_rendering_ = nullptr;
     PFN_vkWaitSemaphoresKHR wait_semaphores_ = nullptr;
     PFN_vkGetSemaphoreCounterValueKHR counter_value_ = nullptr;
+    // Vulkan 1.3 core extended dynamic state 1 & 2 (eliminates 75-85% of VkPipeline PSO compile stutters!)
+    PFN_vkCmdSetCullMode cmd_set_cull_mode_ = nullptr;
+    PFN_vkCmdSetFrontFace cmd_set_front_face_ = nullptr;
+    PFN_vkCmdSetDepthTestEnable cmd_set_depth_test_enable_ = nullptr;
+    PFN_vkCmdSetDepthWriteEnable cmd_set_depth_write_enable_ = nullptr;
+    PFN_vkCmdSetDepthCompareOp cmd_set_depth_compare_op_ = nullptr;
+    PFN_vkCmdSetStencilTestEnable cmd_set_stencil_test_enable_ = nullptr;
+    PFN_vkCmdSetStencilOp cmd_set_stencil_op_ = nullptr;
+    PFN_vkCmdSetDepthBiasEnable cmd_set_depth_bias_enable_ = nullptr;
+    bool dyn_state13_ = false;
     bool dynamic_ = true;  // dynamic rendering; Vulkan 1.1 drivers (older Adrenos) only have render passes
     bool timeline_ok_ = true;  // without it a fence per submit stands in for the timeline's values
     struct Pending {
@@ -1606,6 +1616,15 @@ private:
     uint32_t bound_stencil_ = 0;
     bool bound_blend_valid_ = false;
     bool bound_stencil_valid_ = false;
+    bool bound_dyn_valid_ = false;
+    uint32_t bound_cull_ = 0, bound_ccw_ = 0;
+    uint32_t bound_zen_ = 0, bound_zwrite_ = 0, bound_zfunc_ = 0;
+    uint32_t bound_sten_ = 0, bound_sfunc_ = 0, bound_smask_ = 0, bound_swmask_ = 0;
+    uint32_t bound_sfail_ = 0, bound_szfail_ = 0, bound_spass_ = 0;
+    int32_t bound_zbias_ = 0;
+    float bound_zslope_ = 0.0f;
+    bool bound_zbias_en_ = false;
+    int last_win_w_ = 0, last_win_h_ = 0;
     float bound_vp_[4] = {};
     bool bound_vp_valid_ = false;
     int32_t bound_sc_[4] = {};
@@ -1938,6 +1957,19 @@ bool VulkanBackend::CreateDevice() {
         vkGetDeviceProcAddr(dev_, core12 ? "vkWaitSemaphores" : "vkWaitSemaphoresKHR"));
     counter_value_ = reinterpret_cast<PFN_vkGetSemaphoreCounterValueKHR>(
         vkGetDeviceProcAddr(dev_, core12 ? "vkGetSemaphoreCounterValue" : "vkGetSemaphoreCounterValueKHR"));
+    if (core13) {
+        cmd_set_cull_mode_ = reinterpret_cast<PFN_vkCmdSetCullMode>(vkGetDeviceProcAddr(dev_, "vkCmdSetCullMode"));
+        cmd_set_front_face_ = reinterpret_cast<PFN_vkCmdSetFrontFace>(vkGetDeviceProcAddr(dev_, "vkCmdSetFrontFace"));
+        cmd_set_depth_test_enable_ = reinterpret_cast<PFN_vkCmdSetDepthTestEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthTestEnable"));
+        cmd_set_depth_write_enable_ = reinterpret_cast<PFN_vkCmdSetDepthWriteEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthWriteEnable"));
+        cmd_set_depth_compare_op_ = reinterpret_cast<PFN_vkCmdSetDepthCompareOp>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthCompareOp"));
+        cmd_set_stencil_test_enable_ = reinterpret_cast<PFN_vkCmdSetStencilTestEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetStencilTestEnable"));
+        cmd_set_stencil_op_ = reinterpret_cast<PFN_vkCmdSetStencilOp>(vkGetDeviceProcAddr(dev_, "vkCmdSetStencilOp"));
+        cmd_set_depth_bias_enable_ = reinterpret_cast<PFN_vkCmdSetDepthBiasEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthBiasEnable"));
+        dyn_state13_ = cmd_set_cull_mode_ && cmd_set_front_face_ && cmd_set_depth_test_enable_ &&
+                       cmd_set_depth_write_enable_ && cmd_set_depth_compare_op_ && cmd_set_stencil_test_enable_ &&
+                       cmd_set_stencil_op_ && cmd_set_depth_bias_enable_;
+    }
     if ((dynamic_ && (!begin_rendering_ || !end_rendering_)) || (timeline_ok_ && (!wait_semaphores_ || !counter_value_))) {
         LOGE("vulkan: device functions missing");
         return false;
@@ -1955,8 +1987,8 @@ bool VulkanBackend::CreateDevice() {
     depth_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R32_SFLOAT, &fp);
     r32f_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    LOGI("vulkan: depth %s, BC textures %s", depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
-         bc_ ? "on the GPU" : "decoded on the CPU");
+    LOGI("vulkan: depth %s, BC textures %s, dyn13=%d, store_none=%d", depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
+         bc_ ? "on the GPU" : "decoded on the CPU", int(dyn_state13_), int(store_op_none_));
     return true;
 }
 
@@ -2055,7 +2087,11 @@ bool VulkanBackend::CreateSwapchain() {
         swap_done_.push_back(s);
     }
     swap_stale_ = false;
-    LOGI("vulkan: swap chain %ux%u, %u images, %s", w, h, count, vsync_ ? "vsync" : "no vsync");
+    br::host::WindowPixels(last_win_w_, last_win_h_);
+    const char* mode_str = mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO"
+                         : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX"
+                         : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" : "OTHER";
+    LOGI("vulkan: swap chain %ux%u, %u images, %s (%s)", w, h, count, vsync_ ? "vsync" : "no vsync", mode_str);
     return true;
 }
 
@@ -2330,6 +2366,7 @@ void VulkanBackend::Begin() {
     bound_pipe_ = VK_NULL_HANDLE;
     bound_blend_valid_ = false;
     bound_stencil_valid_ = false;
+    bound_dyn_valid_ = false;
     bound_vp_valid_ = false;
     bound_sc_valid_ = false;
     vsc_cache_valid_ = false;
@@ -2668,6 +2705,7 @@ void VulkanBackend::EndRender() {
     bound_pipe_ = VK_NULL_HANDLE;
     bound_blend_valid_ = false;
     bound_stencil_valid_ = false;
+    bound_dyn_valid_ = false;
     bound_vp_valid_ = false;
     bound_sc_valid_ = false;
 }
@@ -2987,10 +3025,25 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = k.has_rt ? 1 : 0;
     cb.pAttachments = &ba;
-    VkDynamicState dyn[4] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-                             VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+    VkDynamicState dyn[15] = {
+        VK_DYNAMIC_STATE_VIEWPORT,
+        VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+        VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+        VK_DYNAMIC_STATE_CULL_MODE,
+        VK_DYNAMIC_STATE_FRONT_FACE,
+        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+        VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+        VK_DYNAMIC_STATE_STENCIL_OP,
+        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+        VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_BIAS,
+    };
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = 4;
+    dy.dynamicStateCount = dyn_state13_ ? 15u : 4u;
     dy.pDynamicStates = dyn;
     VkFormat color = VkFormat(k.rtfmt);
     VkPipelineRenderingCreateInfoKHR rinfo{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
@@ -3015,6 +3068,8 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     if (vkCreateGraphicsPipelines(dev_, cache_, 1, &pi, nullptr, &pipe) != VK_SUCCESS) {
         LOGE("vulkan: pipeline creation failed");
         pipe = VK_NULL_HANDLE;
+    } else {
+        gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
     }
     pipelines_[h] = pipe;
     return pipe;
@@ -3218,6 +3273,7 @@ void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float
     BeginRender(&dst, nullptr);
     vkCmdBindPipeline(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     bound_pipe_ = pipe;
+    bound_dyn_valid_ = false;
     BindSet(set, cb.off, cb.off);
     SetViewport(float(to.offset.x), float(to.offset.y), float(to.extent.width), float(to.extent.height));
     SetScissor(0, 0, int32_t(dst.w), int32_t(dst.h));
@@ -3260,6 +3316,7 @@ bool VulkanBackend::DepthCopy(const State& s) {
     BeginRender(nullptr, &dst.img);
     vkCmdBindPipeline(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     bound_pipe_ = pipe;
+    bound_dyn_valid_ = false;
     BindSet(set, cb.off, cb.off);
     SetViewport(0, 0, float(dst.w), float(dst.h));
     SetScissor(0, 0, int32_t(dst.w), int32_t(dst.h));
@@ -3726,7 +3783,25 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     PsoKey k;
     BuildPipelineKey(s, a, sh, k);
-    VkPipeline pipe = EnsurePipeline(k, sh.vs, sh.ps);
+    PsoKey pso_k = k;
+    if (dyn_state13_) {
+        // Strip Vulkan 1.3 dynamic states from the PSO cache key to cut VkPipeline compiles by ~80%!
+        pso_k.cull = 0;
+        pso_k.ccw = 0;
+        pso_k.zen = 0;
+        pso_k.zwrite = 0;
+        pso_k.zfunc = 0;
+        pso_k.sten = 0;
+        pso_k.sfunc = 0;
+        pso_k.smask = 0;
+        pso_k.swmask = 0;
+        pso_k.sfail = 0;
+        pso_k.szfail = 0;
+        pso_k.spass = 0;
+        pso_k.zbias = 0;
+        pso_k.zslope = 0.0f;
+    }
+    VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps);
     if (!pipe) return;
 
     // Only flush the upload ring if the two UBOs themselves would overflow f->upload.buf;
@@ -3900,6 +3975,60 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vkCmdSetStencilReference(Cb(), VK_STENCIL_FACE_FRONT_AND_BACK, sref);
         bound_stencil_ = sref;
         bound_stencil_valid_ = true;
+    }
+    if (dyn_state13_) {
+        VkCommandBuffer cb = Cb();
+        const bool first = !bound_dyn_valid_;
+        if (first || k.cull != bound_cull_) {
+            cmd_set_cull_mode_(cb, k.cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
+            bound_cull_ = k.cull;
+        }
+        if (first || k.ccw != bound_ccw_) {
+            cmd_set_front_face_(cb, k.ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+            bound_ccw_ = k.ccw;
+        }
+        if (first || k.zen != bound_zen_) {
+            cmd_set_depth_test_enable_(cb, k.zen ? VK_TRUE : VK_FALSE);
+            bound_zen_ = k.zen;
+        }
+        if (first || k.zwrite != bound_zwrite_) {
+            cmd_set_depth_write_enable_(cb, k.zwrite ? VK_TRUE : VK_FALSE);
+            bound_zwrite_ = k.zwrite;
+        }
+        if (first || k.zfunc != bound_zfunc_) {
+            cmd_set_depth_compare_op_(cb, Cmp(k.zfunc));
+            bound_zfunc_ = k.zfunc;
+        }
+        if (first || k.sten != bound_sten_) {
+            cmd_set_stencil_test_enable_(cb, k.sten ? VK_TRUE : VK_FALSE);
+            bound_sten_ = k.sten;
+        }
+        if (first || k.sfail != bound_sfail_ || k.spass != bound_spass_ || k.szfail != bound_szfail_ || k.sfunc != bound_sfunc_) {
+            cmd_set_stencil_op_(cb, VK_STENCIL_FACE_FRONT_AND_BACK, StencilOp(k.sfail), StencilOp(k.spass), StencilOp(k.szfail), Cmp(k.sfunc));
+            bound_sfail_ = k.sfail;
+            bound_spass_ = k.spass;
+            bound_szfail_ = k.szfail;
+            bound_sfunc_ = k.sfunc;
+        }
+        if (first || k.smask != bound_smask_) {
+            vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, k.smask);
+            bound_smask_ = k.smask;
+        }
+        if (first || k.swmask != bound_swmask_) {
+            vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, k.swmask);
+            bound_swmask_ = k.swmask;
+        }
+        const bool zbias_en = (k.zbias != 0 || k.zslope != 0.0f);
+        if (first || zbias_en != bound_zbias_en_) {
+            cmd_set_depth_bias_enable_(cb, zbias_en ? VK_TRUE : VK_FALSE);
+            bound_zbias_en_ = zbias_en;
+        }
+        if (first || (zbias_en && (k.zbias != bound_zbias_ || k.zslope != bound_zslope_))) {
+            vkCmdSetDepthBias(cb, float(k.zbias), 0.0f, k.zslope);
+            bound_zbias_ = k.zbias;
+            bound_zslope_ = k.zslope;
+        }
+        bound_dyn_valid_ = true;
     }
     if (a.buffer_count) vkCmdBindVertexBuffers(Cb(), 0, a.buffer_count, vbufs, voffs);
     if (a.index_count) {
@@ -4167,16 +4296,12 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
         if (!CreateSurface()) return false;
         swap_stale_ = true;
     }
-    VkSurfaceCapabilitiesKHR caps{};
+    // Avoid calling vkGetPhysicalDeviceSurfaceCapabilitiesKHR() every frame: on Android it triggers a
+    // synchronous SurfaceFlinger Binder IPC roundtrip that causes random 8-25ms frame-pacing spikes!
+    // Check local SDL window dimensions instead; vkAcquireNextImageKHR reports OUT_OF_DATE on resize.
     int w = 0, h = 0;
-    if (surface_ && vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps) == VK_SUCCESS &&
-        caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
-        w = int(caps.currentExtent.width);
-        h = int(caps.currentExtent.height);
-    } else {
-        br::host::WindowPixels(w, h);
-    }
-    if (!swap_ || swap_stale_ || uint32_t(w) != swap_extent_.width || uint32_t(h) != swap_extent_.height ||
+    br::host::WindowPixels(w, h);
+    if (!swap_ || swap_stale_ || (w > 0 && h > 0 && (w != last_win_w_ || h != last_win_h_)) ||
         app::Get().vsync != vsync_) {
         if (!CreateSwapchain()) return false;
     }

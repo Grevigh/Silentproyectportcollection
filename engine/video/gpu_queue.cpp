@@ -464,7 +464,9 @@ private:
                 b = queue_.front();
                 queue_.pop_front();
             }
+            auto rt = Clock::now();
             for (const Cmd& c : b->cmds) Execute(*b, c);
+            g_perf_render_ns += Ns(rt);
             uint64_t id = b->id;
             b->cmds.clear();
             b->bytes.clear();
