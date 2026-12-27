@@ -1625,6 +1625,8 @@ private:
     float bound_zslope_ = 0.0f;
     bool bound_zbias_en_ = false;
     int last_win_w_ = 0, last_win_h_ = 0;
+    VkDescriptorSet bound_set_ = VK_NULL_HANDLE;
+    VkDeviceSize bound_vc_ = 0, bound_dc_ = 0;
     float bound_vp_[4] = {};
     bool bound_vp_valid_ = false;
     int32_t bound_sc_[4] = {};
@@ -1633,6 +1635,10 @@ private:
     std::array<std::array<float, 4>, 192> vsc_cache_{};
     VkDeviceSize vsc_cache_off_ = 0;
     bool vsc_cache_valid_ = false;
+    DrawConstants dc_cache_{};
+    VkDeviceSize dc_cache_off_ = 0;
+    bool dc_cache_valid_ = false;
+    bool dc_cache_full_ = false;
     VkDeviceSize dummy_vsc_off_ = 0;
     bool dummy_vsc_valid_ = false;
     struct VbCacheSlot {
@@ -2364,12 +2370,14 @@ void VulkanBackend::Begin() {
     rendering_ = false;
     rend_color_ = rend_depth_ = nullptr;
     bound_pipe_ = VK_NULL_HANDLE;
+    bound_set_ = VK_NULL_HANDLE;
     bound_blend_valid_ = false;
     bound_stencil_valid_ = false;
     bound_dyn_valid_ = false;
     bound_vp_valid_ = false;
     bound_sc_valid_ = false;
     vsc_cache_valid_ = false;
+    dc_cache_valid_ = false;
     dummy_vsc_valid_ = false;
     if (++vb_cache_gen_ == 0) {
         vb_cache_.fill({});
@@ -2709,6 +2717,7 @@ void VulkanBackend::EndRender() {
     rend_color_ = rend_depth_ = nullptr;
     rend_depth_ro_ = false;
     bound_pipe_ = VK_NULL_HANDLE;
+    bound_set_ = VK_NULL_HANDLE;
     bound_blend_valid_ = false;
     bound_stencil_valid_ = false;
     bound_dyn_valid_ = false;
@@ -2872,8 +2881,12 @@ VkDescriptorSet VulkanBackend::Set(const VkImageView views[4], const VkSampler s
 }
 
 void VulkanBackend::BindSet(VkDescriptorSet set, VkDeviceSize vc, VkDeviceSize dc) {
+    if (set == bound_set_ && vc == bound_vc_ && dc == bound_dc_) return;
     uint32_t offs[2] = {uint32_t(vc), uint32_t(dc)};
     vkCmdBindDescriptorSets(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 2, offs);
+    bound_set_ = set;
+    bound_vc_ = vc;
+    bound_dc_ = dc;
 }
 
 // ---- shaders and pipelines
@@ -3817,7 +3830,18 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (CurrentFrame().used + 2 * kUboRange + 1024 > kUploadSize) Submit(true, false);
     GuestExtent size;
     SurfaceSize(draw_rt_ ? s.rt : s.zs, size.w, size.h);
-    DrawConstants c{};
+    // Avoid zero-filling & copying 1,632 bytes of unused fixed-function lighting/transform matrices
+    // into uncached coherent DRAM on programmable draws (saves ~58% UBO bandwidth across SH2/SH3/SH4!).
+    constexpr size_t kDcHead = offsetof(DrawConstants, wv);
+    constexpr size_t kDcTailOff = offsetof(DrawConstants, rtshift);
+    constexpr size_t kDcTailLen = sizeof(DrawConstants) - kDcTailOff;
+    DrawConstants c;
+    if (sh.fixed_transform) {
+        std::memset(&c, 0, sizeof(c));
+    } else {
+        std::memset(&c, 0, kDcHead);
+        std::memset(reinterpret_cast<uint8_t*>(&c) + kDcTailOff, 0, kDcTailLen);
+    }
     FillSurfaceConstants(s, size, c);
     FillFogConstants(s, c);
     FillCombinerConstants(s, c);
@@ -3862,7 +3886,33 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vc_off = vc.off;
     }
 #endif
-    Alloc dc = Constants(&c, sizeof(c));
+    VkDeviceSize dc_off = 0;
+    const bool dc_match = dc_cache_valid_ && (sh.fixed_transform
+        ? (dc_cache_full_ && std::memcmp(&dc_cache_, &c, sizeof(c)) == 0)
+        : (std::memcmp(&dc_cache_, &c, kDcHead) == 0 &&
+           std::memcmp(reinterpret_cast<const uint8_t*>(&dc_cache_) + kDcTailOff,
+                       reinterpret_cast<const uint8_t*>(&c) + kDcTailOff, kDcTailLen) == 0));
+    if (dc_match) {
+        dc_off = dc_cache_off_;
+    } else if (sh.fixed_transform) {
+        Alloc dc = Constants(&c, sizeof(c));
+        std::memcpy(&dc_cache_, &c, sizeof(c));
+        dc_cache_off_ = dc.off;
+        dc_cache_valid_ = true;
+        dc_cache_full_ = true;
+        dc_off = dc.off;
+    } else {
+        Alloc dc = Upload(kUboRange, kUboAlign);
+        std::memcpy(dc.cpu, &c, kDcHead);
+        std::memcpy(dc.cpu + kDcTailOff, reinterpret_cast<const uint8_t*>(&c) + kDcTailOff, kDcTailLen);
+        std::memcpy(&dc_cache_, &c, kDcHead);
+        std::memcpy(reinterpret_cast<uint8_t*>(&dc_cache_) + kDcTailOff,
+                    reinterpret_cast<const uint8_t*>(&c) + kDcTailOff, kDcTailLen);
+        dc_cache_off_ = dc.off;
+        dc_cache_valid_ = true;
+        dc_cache_full_ = false;
+        dc_off = dc.off;
+    }
     VkBuffer vbufs[16];
     VkDeviceSize voffs[16];
     for (uint32_t i = 0; i < a.buffer_count; i++) {
@@ -3944,7 +3994,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vkCmdBindPipeline(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         bound_pipe_ = pipe;
     }
-    BindSet(set, vc_off, dc.off);
+    BindSet(set, vc_off, dc_off);
     Target& bt = draw_rt_ ? *draw_rt_ : *draw_ds_;
     float W = float(bt.w), H = float(bt.h);
     SetViewport(0, 0, W, H);

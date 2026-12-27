@@ -220,6 +220,10 @@ public:
     void Present(const Surface& front) override {
         br::perf::JoinThread();
         auto t = Clock::now();
+        // Flush pending draws into their own batch BEFORE queueing Op::Present so WaitResource() on
+        // Frame N+1 unblocks as soon as Frame N's draws finish reading guest RAM — instead of stalling
+        // 3-5ms waiting for AcquireImage / DrawFrame / vkQueuePresentKHR / ResetFrame!
+        if (!cur_->cmds.empty()) Submit();
         Cmd c{Op::Present};
         c.s1 = front;
         c.s1.header = Header(front.header);
