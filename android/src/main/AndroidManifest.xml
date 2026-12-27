@@ -26,11 +26,12 @@
         android:theme="@style/Theme.SHCollection">
 
         <!-- Main Collection Launcher (0 MB native engine overhead) -->
+        <!-- Standard launchMode + alwaysRetainTaskState prevents Recents / Home re-entry from destroying running games -->
         <activity
             android:name=".LauncherActivity"
             android:exported="true"
             android:screenOrientation="sensorLandscape"
-            android:launchMode="singleTask"
+            android:alwaysRetainTaskState="true"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -42,6 +43,7 @@
         <activity
             android:name=".Sh2GameActivity"
             android:exported="false"
+            android:launchMode="singleTop"
             android:process=":sh2"
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen"
@@ -51,6 +53,7 @@
         <activity
             android:name=".Sh3GameActivity"
             android:exported="false"
+            android:launchMode="singleTop"
             android:process=":sh3"
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen"
@@ -60,6 +63,7 @@
         <activity
             android:name=".Sh4GameActivity"
             android:exported="false"
+            android:launchMode="singleTop"
             android:process=":sh4"
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen"

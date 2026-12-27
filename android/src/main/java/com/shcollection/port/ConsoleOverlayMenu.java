@@ -113,7 +113,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
             header.addView(accentBar, barLp);
 
             TextView title = new TextView(ctx);
-            title.setText("SILENT HILL 2");
+            title.setText("SILENT HILL");
             title.setTextSize(14);
             title.setLetterSpacing(0.08f);
             title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
@@ -121,7 +121,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
             header.addView(title);
 
             TextView subtitle = new TextView(ctx);
-            subtitle.setText("  RESTLESS DREAMS");
+            subtitle.setText("  COLLECTION");
             subtitle.setTextSize(14);
             subtitle.setLetterSpacing(0.08f);
             subtitle.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
@@ -368,7 +368,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
                     if (callbacks != null) callbacks.onStartLayoutEditor();
                 });
             }
-            final String[] buttonStyles = {"SH2 Icons", "Clean Letters"};
+            final String[] buttonStyles = {"Classic Icons", "Clean Letters"};
             addOptionRow("Button Style", () -> buttonStyles[settings.buttonStyle % buttonStyles.length], dir -> {
                 settings.buttonStyle = (settings.buttonStyle + (dir == 0 ? 1 : dir) + buttonStyles.length) % buttonStyles.length;
             });
@@ -435,7 +435,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 String text = readLogPreview();
                 ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("SH2 Log", text));
+                    cm.setPrimaryClip(ClipData.newPlainText("SH Collection Log", text));
                     Toast.makeText(getContext(), "Log copied to clipboard", Toast.LENGTH_SHORT).show();
                 }
             });

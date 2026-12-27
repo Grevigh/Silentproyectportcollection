@@ -121,6 +121,17 @@ public final class LauncherActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // If a game activity is already running in this task and the user re-entered via Home/Recents/app icon,
+        // close this duplicate launcher instance immediately so the active game stays in the foreground.
+        if (!isTaskRoot()) {
+            Intent launchIntent = getIntent();
+            if (launchIntent != null
+                    && launchIntent.hasCategory(Intent.CATEGORY_LAUNCHER)
+                    && Intent.ACTION_MAIN.equals(launchIntent.getAction())) {
+                finish();
+                return;
+            }
+        }
         verticalMode = getSharedPreferences(LAUNCHER_PREFS, MODE_PRIVATE).getBoolean(KEY_LAYOUT_VERTICAL, false);
         loadPosterAssets();
         buildUi();
