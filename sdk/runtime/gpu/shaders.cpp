@@ -505,7 +505,8 @@ float4 spreadtap(Texture2D t, SamplerState s, float2 uv, float4 w, float m) {
         }
     return c / (n * n);
 }
-void alphatest(float a) {
+)";
+const char* kPsAlphaTest = R"(void alphatest(float a) {
     int f = (int)misc.y;
     int v = (int)round(a * 255), r = (int)misc.x;
     bool ok = f == 0 ? false : f == 1 ? v < r : f == 2 ? v == r : f == 3 ? v <= r : f == 4 ? v > r : f == 5 ? v != r : f == 6 ? v >= r : true;
@@ -513,7 +514,10 @@ void alphatest(float a) {
 }
 )";
 
-std::string PsHelpers() { return kPsSbyte + Hooks().Shadow() + kPsTail; }
+std::string PsHelpers(bool with_alpha_test) {
+    return with_alpha_test ? (kPsSbyte + Hooks().Shadow() + kPsTail + kPsAlphaTest)
+                           : (kPsSbyte + Hooks().Shadow() + kPsTail);
+}
 
 // fixed function texture stage arguments, D3DTA
 std::string FfArg(uint32_t a, int stage, bool alpha) {
@@ -632,6 +636,8 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
             }
         }
     }
+    uint32_t af = s.simple[kMAlphaFunc >> 2];
+    k.alpha_test = (s.simple[kMAlphaTestEnable >> 2] && af >= 0x200u && af <= 0x206u) ? 1u : 0u;
     k.flat = s.simple[kMShadeMode >> 2] == 0x1D00;  // D3DSHADE_FLAT
     k.two_sided = s.rs[kRsTwoSidedLighting] != 0;
     if (s.ps) {
@@ -919,7 +925,7 @@ std::string PcPsSrc16(uint32_t tok, bool is_ps14, const bool def_used[16], const
 
 std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
     std::string s = Common();
-    s += PsHelpers();
+    s += PsHelpers(k.alpha_test != 0);
     s += "min16float4 ps_cnd(min16float4 a, min16float4 b, min16float4 c) {\n"
          "    return min16float4(a.x > (min16float)0.5 ? b.x : c.x, a.y > (min16float)0.5 ? b.y : c.y,\n"
          "                       a.z > (min16float)0.5 ? b.z : c.z, a.w > (min16float)0.5 ? b.w : c.w);\n"
@@ -1137,7 +1143,8 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
 
     s += "    min16float4 r0_out = saturate(r0);\n";
     s += "    min16float4 outc = min16float4(lerp(fogin.rgb, r0_out.rgb, fogin.a), r0_out.a);\n";
-    s += "    alphatest((float)outc.a);\n" + Hooks().Output() + "    return (float4)outc;\n}\n";
+    if (k.alpha_test) s += "    alphatest((float)outc.a);\n";
+    s += Hooks().Output() + "    return (float4)outc;\n}\n";
     return s;
 }
 
@@ -1339,7 +1346,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
 
 std::string PixelHlsl(const PixelKey& k) {
     std::string s = Common();
-    s += PsHelpers();
+    s += PsHelpers(k.alpha_test != 0);
     for (int i = 0; i < 4; i++) {
         const TexInfo& t = k.tex[i];
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
@@ -1444,7 +1451,8 @@ std::string PixelHlsl(const PixelKey& k) {
         body += "cur.rgb = saturate(cur.rgb + v1.rgb);\n";
         body += "min16float4 outc = min16float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
-    body += "alphatest((float)outc.a);\n" + Hooks().Output() + "return (float4)outc;\n}\n";
+    if (k.alpha_test) body += "alphatest((float)outc.a);\n";
+    body += Hooks().Output() + "return (float4)outc;\n}\n";
     s += body;
     return k.quad ? QuadHlsl(std::move(s)) : s;
 }

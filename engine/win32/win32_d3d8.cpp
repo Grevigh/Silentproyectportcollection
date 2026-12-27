@@ -1815,28 +1815,23 @@ WIN32_STDCALL(Dev_GetViewport, 2) {
 }
 
 WIN32_STDCALL(Dev_SetMaterial, 2) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     if (a[1]) std::memcpy(g_state.material.data(), kernel::HostPtr(a[1]), 68);
     return D3D_OK;
 }
 WIN32_STDCALL(Dev_GetMaterial, 2) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     if (a[1]) std::memcpy(kernel::HostPtr(a[1]), g_state.material.data(), 68);
     return D3D_OK;
 }
 
 WIN32_STDCALL(Dev_SetLight, 3) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     if (a[1] < 8 && a[2]) std::memcpy(g_state.lights[a[1]].data(), kernel::HostPtr(a[2]), 104);
     return D3D_OK;
 }
 WIN32_STDCALL(Dev_GetLight, 3) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     if (a[1] < 8 && a[2]) std::memcpy(kernel::HostPtr(a[2]), g_state.lights[a[1]].data(), 104);
     return D3D_OK;
 }
 WIN32_STDCALL(Dev_LightEnable, 3) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     if (a[1] < 8) {
         if (a[2]) g_state.light_enable |= (1u << a[1]);
         else g_state.light_enable &= ~(1u << a[1]);
@@ -2076,7 +2071,6 @@ void AllocUpVb(uint32_t bytes, uint32_t& out_data_va, uint32_t& out_hdr_va) {
 
 WIN32_STDCALL(Dev_DrawPrimitiveUP, 5) {
     if (app::SkipRenderFrame()) return D3D_OK;
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t pc_pt = a[1], prim_cnt = a[2], vdata_va = a[3], stride = a[4];
     if (!g_backend || !prim_cnt || !vdata_va || !stride) return D3D_OK;
     uint32_t vcnt = PrimVertexCount(pc_pt, prim_cnt);
@@ -2094,7 +2088,6 @@ WIN32_STDCALL(Dev_DrawPrimitiveUP, 5) {
 
 WIN32_STDCALL(Dev_DrawIndexedPrimitiveUP, 9) {
     if (app::SkipRenderFrame()) return D3D_OK;
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t pc_pt = a[1], min_v = a[2], num_v = a[3], prim_cnt = a[4];
     uint32_t idata_va = a[5], vdata_va = a[7], stride = a[8];
     if (!g_backend || !prim_cnt || !idata_va || !vdata_va || !stride) return D3D_OK;

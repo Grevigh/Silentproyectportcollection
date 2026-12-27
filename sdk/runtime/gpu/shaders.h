@@ -35,6 +35,7 @@ struct PixelKey {
     uint32_t ff[4][9] = {};
     TexInfo tex[4];
     uint32_t alphakill = 0;  // bit per stage
+    uint32_t alpha_test = 0; // 1 when D3DRS_ALPHATESTENABLE != 0 && ALPHAFUNC != ALWAYS (0 lets Mali/Adreno use Early-Z/FPK/LRZ!)
     uint32_t flat = 0, two_sided = 0;
     uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
     uint32_t quad = 0;       // a screen quad: QuadHlsl

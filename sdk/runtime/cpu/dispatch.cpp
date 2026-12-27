@@ -19,7 +19,7 @@
 namespace {
 
 std::vector<X86Func*> g_table;  // one slot per code byte
-std::vector<bool> g_continuation;
+std::vector<uint8_t> g_continuation;
 uint32_t g_lo = 0, g_hi = 0;
 
 struct Export {
@@ -43,9 +43,9 @@ void Init() {
     size_t n = 0;
     for (const X86FuncMapping* m = X86FuncMappings; m->host; m++, n++)
         if (m->guest >= g_lo && m->guest < g_hi) g_table[m->guest - g_lo] = m->host;
-    g_continuation.assign(g_hi - g_lo, false);
+    g_continuation.assign(g_hi - g_lo, 0);
     for (const uint32_t* c = X86Continuations; *c; c++)
-        if (*c >= g_lo && *c < g_hi) g_continuation[*c - g_lo] = true;
+        if (*c >= g_lo && *c < g_hi) g_continuation[*c - g_lo] = 1;
     LOGI("dispatch: %zu functions over %08X..%08X", n, g_lo, g_hi);
 }
 
@@ -55,16 +55,25 @@ X86Func* Find(uint32_t guest) {
 }
 
 // host code the guest may call through a pointer gets an address in this range
+// Lock-free fixed lookup table on the hot x86_icall path (eliminates ~300K/s mutex locks on D3D8 COM calls).
 constexpr uint32_t kHostThunkBase = 0xFD000000;
-static std::vector<X86Func*> g_host_thunks;
+constexpr uint32_t kMaxHostThunks = 4096;
+static X86Func* g_host_thunks[kMaxHostThunks] = {};
+static std::atomic<uint32_t> g_host_thunk_count{0};
 static std::mutex g_host_lock;
 
 uint32_t HostThunk(X86Func* fn) {
     std::lock_guard<std::mutex> lock(g_host_lock);
-    for (size_t i = 0; i < g_host_thunks.size(); i++)
-        if (g_host_thunks[i] == fn) return kHostThunkBase + uint32_t(i) * 4;
-    g_host_thunks.push_back(fn);
-    return kHostThunkBase + uint32_t(g_host_thunks.size() - 1) * 4;
+    uint32_t n = g_host_thunk_count.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < n; i++)
+        if (g_host_thunks[i] == fn) return kHostThunkBase + i * 4u;
+    if (n >= kMaxHostThunks) {
+        LOGE("dispatch: exceeded kMaxHostThunks (%u)", kMaxHostThunks);
+        std::abort();
+    }
+    g_host_thunks[n] = fn;
+    g_host_thunk_count.store(n + 1u, std::memory_order_release);
+    return kHostThunkBase + n * 4u;
 }
 
 uint32_t KernelThunkAddress(uint32_t ordinal) { return kKernelThunkBase + ordinal * 4; }
@@ -73,25 +82,24 @@ uint32_t KernelThunkAddress(uint32_t ordinal) { return kKernelThunkBase + ordina
 
 void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     ctx.last_icall = target;
-    if (target >= g_lo && target < g_hi && g_continuation[target - g_lo]) throw X86Resume{target, ctx.esp};
-    if (X86Func* f = dispatch::Find(target)) {
-        f(ctx, base);
-        return;
-    }
-    if (target >= kKernelThunkBase && target < kKernelThunkBase + 400 * 4) {
-        x86_kernel(ctx, base, (target - kKernelThunkBase) / 4);
-        return;
-    }
-    if (target >= dispatch::kHostThunkBase) {
-        size_t i = (target - dispatch::kHostThunkBase) / 4;
-        X86Func* f = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(dispatch::g_host_lock);
-            if (i < dispatch::g_host_thunks.size()) f = dispatch::g_host_thunks[i];
-        }
-        if (f) {
+    if (target >= g_lo && target < g_hi) [[likely]] {
+        const uint32_t idx = target - g_lo;
+        if (g_continuation[idx]) [[unlikely]] throw X86Resume{target, ctx.esp};
+        if (X86Func* f = g_table[idx]) [[likely]] {
             f(ctx, base);
             return;
+        }
+    } else if (target >= dispatch::kHostThunkBase) {
+        if (target >= kKernelThunkBase && target < kKernelThunkBase + 400u * 4u) {
+            x86_kernel(ctx, base, (target - kKernelThunkBase) / 4u);
+            return;
+        }
+        const uint32_t i = (target - dispatch::kHostThunkBase) / 4u;
+        if (i < dispatch::g_host_thunk_count.load(std::memory_order_acquire)) [[likely]] {
+            if (X86Func* f = dispatch::g_host_thunks[i]) {
+                f(ctx, base);
+                return;
+            }
         }
     }
     uint32_t ret = kernel::R32(ctx.esp);

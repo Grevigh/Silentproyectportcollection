@@ -1196,8 +1196,10 @@ void FillSurfaceConstants(const State& s, GuestExtent size, DrawConstants& c) {
     c.surf[1] = float(size.h);
     c.surf[2] = 1.0f / s.zscale;
     Color(s.rs[kRsFogColor], c.fog_color);
-    c.misc[0] = float(SimpleState(s, kMAlphaRef) & 0xFF);
-    c.misc[1] = SimpleState(s, kMAlphaTestEnable) ? float(CmpIndex(SimpleState(s, kMAlphaFunc))) : kAlphaTestAlways;
+    const uint32_t at_en = SimpleState(s, kMAlphaTestEnable);
+    const uint32_t af_idx = at_en ? CmpIndex(SimpleState(s, kMAlphaFunc)) : 7u;
+    c.misc[0] = (af_idx < 7u) ? float(SimpleState(s, kMAlphaRef) & 0xFF) : 0.0f;
+    c.misc[1] = float(af_idx);
     c.misc[2] = float(CmpIndex(s.rs[kRsShadowFunc]));
     c.misc[3] = s.rs[kRsSpecularEnable] ? 1.0f : 0.0f;
 }
@@ -1661,6 +1663,14 @@ private:
     bool bound_vp_valid_ = false;
     int32_t bound_sc_[4] = {};
     bool bound_sc_valid_ = false;
+    // Redundant VB/IB bind filter (cuts Vulkan command buffer overhead across sub-mesh draws sharing static buffers)
+    uint32_t bound_vb_count_ = 0;
+    VkBuffer bound_vbufs_[16] = {};
+    VkDeviceSize bound_voffs_[16] = {};
+    VkDeviceSize bound_vstrides_[16] = {};
+    VkBuffer bound_ib_ = VK_NULL_HANDLE;
+    VkDeviceSize bound_ib_off_ = 0;
+    VkIndexType bound_ib_type_ = VK_INDEX_TYPE_UINT16;
     // per-frame UBO & VB upload caches to cut uncached coherent staging RAM writes on low-end chips
     std::array<std::array<float, 4>, 192> vsc_cache_{};
     VkDeviceSize vsc_cache_off_ = 0;
@@ -2431,6 +2441,8 @@ void VulkanBackend::Begin() {
     bound_dyn_valid_ = false;
     bound_vp_valid_ = false;
     bound_sc_valid_ = false;
+    bound_vb_count_ = 0;
+    bound_ib_ = VK_NULL_HANDLE;
     vsc_cache_valid_ = false;
     dc_cache_valid_ = false;
     dummy_vsc_valid_ = false;
@@ -2781,6 +2793,8 @@ void VulkanBackend::EndRender() {
     bound_dyn_valid_ = false;
     bound_vp_valid_ = false;
     bound_sc_valid_ = false;
+    bound_vb_count_ = 0;
+    bound_ib_ = VK_NULL_HANDLE;
 }
 
 // the layouts stay the attachment ones throughout, as with dynamic rendering: barriers outside do the transitions.
@@ -4220,14 +4234,45 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (a.buffer_count) {
         if (dyn_state13_) {
             VkDeviceSize vstrides[16];
-            for (uint32_t i = 0; i < a.buffer_count; i++) vstrides[i] = k.strides[i];
-            cmd_bind_vertex_buffers2_(Cb(), 0, a.buffer_count, vbufs, voffs, nullptr, vstrides);
+            bool vb_same = (a.buffer_count == bound_vb_count_);
+            for (uint32_t i = 0; i < a.buffer_count; i++) {
+                vstrides[i] = k.strides[i];
+                if (vb_same && (vbufs[i] != bound_vbufs_[i] || voffs[i] != bound_voffs_[i] || vstrides[i] != bound_vstrides_[i])) {
+                    vb_same = false;
+                }
+            }
+            if (!vb_same) {
+                cmd_bind_vertex_buffers2_(Cb(), 0, a.buffer_count, vbufs, voffs, nullptr, vstrides);
+                bound_vb_count_ = a.buffer_count;
+                for (uint32_t i = 0; i < a.buffer_count; i++) {
+                    bound_vbufs_[i] = vbufs[i];
+                    bound_voffs_[i] = voffs[i];
+                    bound_vstrides_[i] = vstrides[i];
+                }
+            }
         } else {
-            vkCmdBindVertexBuffers(Cb(), 0, a.buffer_count, vbufs, voffs);
+            bool vb_same = (a.buffer_count == bound_vb_count_);
+            for (uint32_t i = 0; i < a.buffer_count && vb_same; i++) {
+                if (vbufs[i] != bound_vbufs_[i] || voffs[i] != bound_voffs_[i]) vb_same = false;
+            }
+            if (!vb_same) {
+                vkCmdBindVertexBuffers(Cb(), 0, a.buffer_count, vbufs, voffs);
+                bound_vb_count_ = a.buffer_count;
+                for (uint32_t i = 0; i < a.buffer_count; i++) {
+                    bound_vbufs_[i] = vbufs[i];
+                    bound_voffs_[i] = voffs[i];
+                }
+            }
         }
     }
     if (a.index_count) {
-        vkCmdBindIndexBuffer(Cb(), ib.buf, ib.off, a.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        VkIndexType itype = a.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        if (ib.buf != bound_ib_ || ib.off != bound_ib_off_ || itype != bound_ib_type_) {
+            vkCmdBindIndexBuffer(Cb(), ib.buf, ib.off, itype);
+            bound_ib_ = ib.buf;
+            bound_ib_off_ = ib.off;
+            bound_ib_type_ = itype;
+        }
         vkCmdDrawIndexed(Cb(), a.index_count, 1, 0, a.base_vertex, 0);
     } else {
         vkCmdDraw(Cb(), a.draw_count, 1, 0, 0);
