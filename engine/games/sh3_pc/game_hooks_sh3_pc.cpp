@@ -88,13 +88,14 @@ X86_FUNC(sub_0041B2C0) {
     }
     g_sh3_prev_tp = now;
     g_sh3_has_prev_tp = true;
-    // Clamp to SH3's safe Verlet/cloth physics envelope [1/120 .. 1/30] (<= 2 ticks) and rate-limit
-    // frame-to-frame dt jumps so Heather's hair/cloth spring solver never stretches on transient frame spikes.
-    double clamped_dt = std::clamp(raw_dt, 1.0 / 120.0, 1.0 / 30.0);
+    // Clamp to SH3's Verlet hair/cloth stability envelope [1/120 .. 1/42] (~23.8ms max) and
+    // tightly rate-limit frame-to-frame dt deltas (0.90x..1.12x) so Heather's hair springs NEVER
+    // stretch or explode when sprinting during FPS dips!
+    double clamped_dt = std::clamp(raw_dt, 1.0 / 120.0, 1.0 / 42.0);
     double prev_dt = g_sh3_custom_dt_valid ? double(g_sh3_last_dt_sec) : clamped_dt;
-    double bounded_dt = std::clamp(clamped_dt, prev_dt * 0.80, prev_dt * 1.25);
-    double smooth_dt = 0.30 * prev_dt + 0.70 * bounded_dt;
-    g_sh3_last_dt_sec = static_cast<float>(std::clamp(smooth_dt, 1.0 / 120.0, 1.0 / 30.0));
+    double bounded_dt = std::clamp(clamped_dt, prev_dt * 0.90, prev_dt * 1.12);
+    double smooth_dt = 0.50 * prev_dt + 0.50 * bounded_dt;
+    g_sh3_last_dt_sec = static_cast<float>(std::clamp(smooth_dt, 1.0 / 120.0, 1.0 / 42.0));
     g_sh3_custom_dt_valid = true;
 
     g_sh3_tick_accum += double(g_sh3_last_dt_sec) * 60.0;
@@ -122,7 +123,7 @@ X86_FUNC(sub_0041B2C0) {
 }
 
 // Supply exact smooth fractional delta-time to SH3's timestep consumer (sub_0060DA50) so unlocked
-// 40-120 FPS runs at smooth 1.0x real-time speed without integer 1/2-tick jitter or hair/cloth stretching.
+// 42-120 FPS runs at smooth 1.0x real-time speed without integer 1/2-tick jitter or hair/cloth stretching.
 X86_FUNC(sub_0060DA50) {
     __imp__sub_0060DA50(ctx, base);
     const uint32_t fps_cap = br::config::Current().fps_limit;
@@ -134,9 +135,14 @@ X86_FUNC(sub_0060DA50) {
     float orig_dt = BitsFloat(kernel::R32(0x070E67ACu));
     float hz = (orig_ticks_f > 0.5f && (orig_dt / orig_ticks_f) > 0.018f) ? 50.0f : 60.0f;
 
-    float dt = std::clamp(g_sh3_last_dt_sec, 1.0f / 120.0f, 1.0f / 30.0f);
+    float dt = std::clamp(g_sh3_last_dt_sec, 1.0f / 120.0f, 1.0f / 42.0f);
     float ticks_f = dt * hz;
     float fps_f = 1.0f / dt;
+    // Keep integer tick globals (0x070E67A4 / 0x070E67C0) synced at 1 tick when dt < 25ms so
+    // Heather's cloth/hair solver never desyncs between 1-tick and 2-tick substep intervals!
+    uint32_t whole = (ticks_f >= 1.75f) ? 2u : 1u;
+    kernel::W32(0x070E67A4u, whole);
+    kernel::W32(0x070E67C0u, whole);
     kernel::W32(0x070E67A8u, FloatBits(ticks_f));
     kernel::W32(0x070E67B4u, FloatBits(ticks_f));
     kernel::W32(0x070E67ACu, FloatBits(dt));
