@@ -3194,11 +3194,12 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.depth = depth;
     t.gw = gw;
     t.gh = gh;
-    // Scale offscreen shadow / Post-FX (DOF, blur, bloom) render targets per user quality settings while
-    // keeping the main scene backbuffer, depth buffer, FOG, and Flashlight at 100% full Render Scale!
+    // Scale ONLY true small offscreen effect RTs (shadow maps & Blur/DOF/Bloom <= 320x256) per quality
+    // settings! NEVER shrink SH3's 512x512 main 3D scene RT or the 640x480 backbuffer so the main 3D
+    // picture, FOG, and Flashlight always stay 100% razor-sharp (zero blurriness / "butek").
     float rt_scale = scale_;
-    const bool is_offscreen = (gw < guest_w_ || gh < guest_h_);
-    if (is_offscreen) {
+    const bool is_effect_rt = (gw < guest_w_ || gh < guest_h_) && (gw <= 320u && gh <= 256u);
+    if (is_effect_rt) {
         const float base_eff = std::min(scale_, 1.0f);
         auto q_scale = [&](uint32_t q) -> float {
             if (q == 0u) return scale_;
@@ -3215,7 +3216,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
             rt_scale = pfx_sc;
         }
     }
-    const uint32_t min_dim = is_offscreen ? 32u : 1u;
+    const uint32_t min_dim = is_effect_rt ? 32u : 1u;
     t.w = std::max(std::min(gw, min_dim), uint32_t(std::lround(gw * rt_scale)));
     t.h = std::max(std::min(gh, min_dim), uint32_t(std::lround(gh * rt_scale)));
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |

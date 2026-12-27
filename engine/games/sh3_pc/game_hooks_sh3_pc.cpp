@@ -34,6 +34,8 @@ X86_EXTERN_FUNC(__imp__sub_0060BAF0);  // atan2f in sub_004D3A50 (2D heading)
 X86_EXTERN_FUNC(__imp__sub_0046EEA0);  // SelectTarget(float* player, float* aimPoint)
 X86_EXTERN_FUNC(__imp__sub_004D4700);  // FaceTarget(int useAimPoint)
 X86_EXTERN_FUNC(__imp__sub_00490690);  // Soft Shadow Render Pass (early-out when shadow_quality == Off)
+X86_EXTERN_FUNC(__imp__sub_00491320);  // Soft Shadow Composite Pass 1 (early-out when shadow_quality == Off)
+X86_EXTERN_FUNC(__imp__sub_004913C0);  // Soft Shadow Composite Pass 2 (early-out when shadow_quality == Off)
 X86_EXTERN_FUNC(__imp__sub_0043AB80);  // 3D Projection ScaleX (Hor+ true widescreen, no horizontal stretching)
 
 namespace {
@@ -710,11 +712,12 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
     g_sh3_ots.pitch = std::clamp(g_sh3_ots.pitch - drag_dy * kTouchPitchSens + sy * kStickPitchSpeed * dt, -0.85f, 0.95f);
 
     // L2 press smoothly recenters camera behind Heather (unless user is actively swiping)
+    const bool manual_look = (std::fabs(drag_dx) > 0.5f || std::fabs(rx) > 0.10f);
     if (l2_held && !g_sh3_ots.prev_l2) {
         g_sh3_ots.recentre_time = 0.25f;
     }
     g_sh3_ots.prev_l2 = l2_held;
-    if (std::fabs(drag_dx) > 0.5f || std::fabs(rx) > 0.1f) {
+    if (manual_look) {
         g_sh3_ots.recentre_time = 0.0f;
     }
     if (g_sh3_ots.recentre_time > 0.0f) {
@@ -722,6 +725,23 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
         g_sh3_ots.yaw = Sh3WrapAngle(g_sh3_ots.yaw + Sh3WrapAngle(player_yaw - g_sh3_ots.yaw) * t);
         g_sh3_ots.pitch += (kSh3RestPitch - g_sh3_ots.pitch) * t;
         g_sh3_ots.recentre_time = std::max(0.0f, g_sh3_ots.recentre_time - dt);
+    } else if (aiming && !manual_look && mem::IsCommitted(kSh3LockedTargetAddr)) {
+        // Auto-Aim Camera Assist: while holding R2 (Aim) and locked onto an enemy (e.g. fast dogs in
+        // Amusement Park), smoothly track the locked target's world XZ ([locked+0x60], [locked+0x68])
+        // so touch players can track fast-moving enemies effortlessly while still overriding via swipe!
+        uint32_t locked_va = kernel::R32(kSh3LockedTargetAddr);
+        if (locked_va && mem::IsCommitted(locked_va + 0x6Cu)) {
+            float ex = Sh3ReadF32(locked_va + 0x60u);
+            float ez = Sh3ReadF32(locked_va + 0x68u);
+            if (std::isfinite(ex) && std::isfinite(ez)) {
+                float dx = ex - px, dz = ez - pz;
+                if (dx * dx + dz * dz > 100.0f) {
+                    float aim_yaw = std::atan2(dx, dz);
+                    float diff = Sh3WrapAngle(aim_yaw - g_sh3_ots.yaw);
+                    g_sh3_ots.yaw = Sh3WrapAngle(g_sh3_ots.yaw + diff * std::min(1.0f, dt * 8.5f));
+                }
+            }
+        }
     }
 
     // Over-the-shoulder framing (spacious for exploration/action, comfortable zoom when aiming with R2)
@@ -912,7 +932,8 @@ X86_FUNC(sub_0046EEA0) {
             if (len > 1.0f) {
                 float dot = std::clamp((dx * g_sh3_ots.forward_x + dz * g_sh3_ots.forward_z) / len, -1.0f, 1.0f);
                 float angle = std::acos(dot);
-                if (angle < 0.45f) key = angle;
+                // Generous ~60-degree screen-center cone so fast enemies (dogs) lock easily on touch controls
+                if (angle < 1.05f) key = angle;
             }
         }
         order[i] = { key, i };
@@ -929,7 +950,8 @@ X86_FUNC(sub_0046EEA0) {
     std::memcpy(base + kSh3AimCandidatesAddr, saved.data(), static_cast<size_t>(count) * sizeof(AimCandidate));
 }
 
-// Aiming facing: when OTS is active and aiming with no locked target, smoothly turn Heather toward camera forward
+// Aiming facing: when OTS is active and aiming with no locked target, assist toward the nearest enemy
+// in front of the camera (within 6m / 65 deg), otherwise smoothly turn Heather toward camera forward.
 X86_FUNC(sub_004D4700) {
     uint32_t player = Sh3GetPlayerVa();
     bool aiming = mem::IsCommitted(kSh3AimingAddr) && (Sh3ReadU8(kSh3AimingAddr) != 0u);
@@ -937,6 +959,33 @@ X86_FUNC(sub_004D4700) {
         ? static_cast<int32_t>(kernel::R32(kSh3LockedTargetAddr)) : 0;
     if (g_sh3_ots.active && player && aiming && locked == 0) {
         float target = std::atan2(g_sh3_ots.forward_x, g_sh3_ots.forward_z);
+        if (mem::IsCommitted(kSh3AimCandidateCntAddr) && mem::IsCommitted(kSh3AimCandidatesAddr + 400u)) {
+            int count = std::clamp(20 - static_cast<int32_t>(kernel::R32(kSh3AimCandidateCntAddr)), 0, 20);
+            float px = Sh3ReadF32(player + 0x00u);
+            float pz = Sh3ReadF32(player + 0x08u);
+            float best_score = 1e9f;
+            for (int i = 0; i < count; ++i) {
+                uint32_t slot_va = kSh3AimCandidatesAddr + static_cast<uint32_t>(i) * 20u;
+                uint32_t obj_va = kernel::R32(slot_va + 0u);
+                int32_t status = static_cast<int32_t>(kernel::R32(slot_va + 4u));
+                if (obj_va && status == 1 && mem::IsCommitted(obj_va + 12u)) {
+                    float dx = Sh3ReadF32(obj_va + 0u) - px;
+                    float dz = Sh3ReadF32(obj_va + 8u) - pz;
+                    float len = std::sqrt(dx * dx + dz * dz);
+                    if (len > 1.0f && len < 3000.0f) {  // within 6 metres
+                        float dot = std::clamp((dx * g_sh3_ots.forward_x + dz * g_sh3_ots.forward_z) / len, -1.0f, 1.0f);
+                        float angle = std::acos(dot);
+                        if (angle < 1.15f) {
+                            float score = angle + len * 0.00015f;
+                            if (score < best_score) {
+                                best_score = score;
+                                target = std::atan2(dx, dz);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         float dt = mem::IsCommitted(kSh3PlayerDtAddr)
             ? std::clamp(Sh3ReadF32(kSh3PlayerDtAddr), 0.0f, 0.1f) : (1.0f / 60.0f);
         float cur_yaw = Sh3ReadF32(player + 0x14u);
@@ -950,14 +999,29 @@ X86_FUNC(sub_004D4700) {
     __imp__sub_004D4700(ctx, base);
 }
 
-// Optional Performance Hook: skip SH3's Soft Shadow Pass when Shadow Quality == Off (2).
-// Fog, Flashlight, and main scene lighting remain 100% untouched.
+// Optional Performance Hook: skip ALL THREE SH3 Soft Shadow functions (render + both composite passes)
+// cleanly when Shadow Quality == Off (2) — matches SH3's native [0x008E2B88]==0 early-out so there is
+// ZERO render glitch, while Fog, Flashlight, and main scene lighting remain 100% untouched.
 X86_FUNC(sub_00490690) {
     if (br::config::Current().shadow_quality >= 2u) {
         ctx.esp += 4u;
         return;
     }
     __imp__sub_00490690(ctx, base);
+}
+X86_FUNC(sub_00491320) {
+    if (br::config::Current().shadow_quality >= 2u) {
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_00491320(ctx, base);
+}
+X86_FUNC(sub_004913C0) {
+    if (br::config::Current().shadow_quality >= 2u) {
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_004913C0(ctx, base);
 }
 
 // True Hor+ Widescreen for SH3 PC (sub_0043AB80 = ScaleX, modeled on SilentHill3.FusionFix Widescreen.ixx):
