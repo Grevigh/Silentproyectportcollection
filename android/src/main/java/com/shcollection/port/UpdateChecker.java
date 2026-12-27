@@ -96,74 +96,124 @@ public final class UpdateChecker {
         final Handler mainHandler = new Handler(Looper.getMainLooper());
 
         Thread t = new Thread(() -> {
+            String apiErr = null;
+            ReleaseInfo info = null;
+            String latestTag = null;
+
+            // 1. Primary: GitHub Releases API (gives full changelog + exact APK size/URL)
             HttpURLConnection conn = null;
             try {
                 URL url = new URL(LATEST_RELEASE_API);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(6500);
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(10000);
                 conn.setInstanceFollowRedirects(true);
                 conn.setRequestProperty("Accept", "application/vnd.github+json");
                 conn.setRequestProperty("User-Agent", "SilentHillCollection-Android/" + currentVer);
 
                 int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    final String err = "HTTP " + code;
-                    mainHandler.post(() -> callback.onError(err));
-                    return;
-                }
-
-                StringBuilder sb = new StringBuilder(4096);
-                try (BufferedReader br = new BufferedReader(
-                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        sb.append(line).append('\n');
-                    }
-                }
-
-                JSONObject json = new JSONObject(sb.toString());
-                String tagName = json.optString("tag_name", "").trim();
-                if (tagName.isEmpty()) {
-                    mainHandler.post(() -> callback.onError("Invalid release response"));
-                    return;
-                }
-
-                String title = json.optString("name", tagName).trim();
-                String htmlUrl = json.optString("html_url", RELEASES_FALLBACK_URL).trim();
-                String rawBody = json.optString("body", "").trim();
-                String apkUrl = htmlUrl;
-                long apkSize = 0L;
-
-                JSONArray assets = json.optJSONArray("assets");
-                if (assets != null) {
-                    for (int i = 0; i < assets.length(); i++) {
-                        JSONObject asset = assets.optJSONObject(i);
-                        if (asset == null) continue;
-                        String name = asset.optString("name", "");
-                        String dl = asset.optString("browser_download_url", "");
-                        if (name.toLowerCase(Locale.US).endsWith(".apk") && !dl.isEmpty()) {
-                            apkUrl = dl;
-                            apkSize = asset.optLong("size", 0L);
-                            break;
+                if (code >= 200 && code < 300) {
+                    StringBuilder sb = new StringBuilder(4096);
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            sb.append(line).append('\n');
                         }
                     }
-                }
+                    JSONObject json = new JSONObject(sb.toString());
+                    latestTag = json.optString("tag_name", "").trim();
+                    if (!latestTag.isEmpty()) {
+                        String title = json.optString("name", latestTag).trim();
+                        String htmlUrl = json.optString("html_url", RELEASES_FALLBACK_URL).trim();
+                        String rawBody = json.optString("body", "").trim();
+                        String apkUrl = htmlUrl;
+                        long apkSize = 0L;
 
-                if (isRemoteNewer(currentVer, tagName)) {
-                    String cleanNotes = formatReleaseNotes(rawBody);
-                    ReleaseInfo info = new ReleaseInfo(
-                            currentVer, tagName, title, cleanNotes, htmlUrl, apkUrl, apkSize);
-                    mainHandler.post(() -> callback.onUpdateAvailable(info));
+                        JSONArray assets = json.optJSONArray("assets");
+                        if (assets != null) {
+                            for (int i = 0; i < assets.length(); i++) {
+                                JSONObject asset = assets.optJSONObject(i);
+                                if (asset == null) continue;
+                                String name = asset.optString("name", "");
+                                String dl = asset.optString("browser_download_url", "");
+                                if (name.toLowerCase(Locale.US).endsWith(".apk") && !dl.isEmpty()) {
+                                    apkUrl = dl;
+                                    apkSize = asset.optLong("size", 0L);
+                                    break;
+                                }
+                            }
+                        }
+                        String cleanNotes = formatReleaseNotes(rawBody);
+                        info = new ReleaseInfo(currentVer, latestTag, title, cleanNotes, htmlUrl, apkUrl, apkSize);
+                    } else {
+                        apiErr = "Empty tag_name";
+                    }
                 } else {
-                    mainHandler.post(() -> callback.onUpToDate(currentVer, tagName));
+                    apiErr = "API HTTP " + code;
                 }
             } catch (Throwable e) {
-                final String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                mainHandler.post(() -> callback.onError(msg));
+                apiErr = e.getClass().getSimpleName() + (e.getMessage() != null ? ": " + e.getMessage() : "");
             } finally {
                 if (conn != null) conn.disconnect();
+            }
+
+            // 2. Zero-rate-limit fallback: github.com/releases/latest 302 redirect (immune to CGNAT 403 API quota!)
+            if (info == null) {
+                HttpURLConnection redir = null;
+                try {
+                    URL url = new URL(RELEASES_FALLBACK_URL);
+                    redir = (HttpURLConnection) url.openConnection();
+                    redir.setRequestMethod("HEAD");
+                    redir.setConnectTimeout(8000);
+                    redir.setReadTimeout(8000);
+                    redir.setInstanceFollowRedirects(false);
+                    redir.setRequestProperty("User-Agent", "SilentHillCollection-Android/" + currentVer);
+
+                    int code = redir.getResponseCode();
+                    String loc = redir.getHeaderField("Location");
+                    if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                            && loc != null && loc.contains("/releases/tag/")) {
+                        int idx = loc.lastIndexOf("/releases/tag/");
+                        String tag = loc.substring(idx + "/releases/tag/".length()).trim();
+                        int q = tag.indexOf('?');
+                        if (q >= 0) tag = tag.substring(0, q);
+                        if (!tag.isEmpty()) {
+                            latestTag = tag;
+                            String ver = stripPrefix(tag);
+                            String htmlUrl = "https://github.com/luhaouyu/SilentHillCollection/releases/tag/" + tag;
+                            String apkUrl = "https://github.com/luhaouyu/SilentHillCollection/releases/download/"
+                                    + tag + "/SilentHillCollection-" + ver + ".apk";
+                            String notes = "Versi baru Silent Hill Collection (" + tag
+                                    + ") tersedia dengan perbaikan dan optimasi terbaru.";
+                            info = new ReleaseInfo(currentVer, tag, "Silent Hill Collection " + tag,
+                                    notes, htmlUrl, apkUrl, 0L);
+                        }
+                    } else if (apiErr == null) {
+                        apiErr = "Web HTTP " + code;
+                    }
+                } catch (Throwable e2) {
+                    if (apiErr == null) {
+                        apiErr = e2.getClass().getSimpleName()
+                                + (e2.getMessage() != null ? ": " + e2.getMessage() : "");
+                    }
+                } finally {
+                    if (redir != null) redir.disconnect();
+                }
+            }
+
+            if (info != null && latestTag != null) {
+                final ReleaseInfo finalInfo = info;
+                final String finalTag = latestTag;
+                if (isRemoteNewer(currentVer, finalTag)) {
+                    mainHandler.post(() -> callback.onUpdateAvailable(finalInfo));
+                } else {
+                    mainHandler.post(() -> callback.onUpToDate(currentVer, finalTag));
+                }
+            } else {
+                final String errMsg = apiErr != null ? apiErr : "Network error";
+                mainHandler.post(() -> callback.onError(errMsg));
             }
         }, "SHC-UpdateCheck");
         t.setDaemon(true);

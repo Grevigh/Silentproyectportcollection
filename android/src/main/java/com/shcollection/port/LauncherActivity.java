@@ -111,6 +111,7 @@ public final class LauncherActivity extends Activity {
     private AlertDialog updateDialog;
     private TextView updateBadgeBtn;
     private UpdateChecker.ReleaseInfo availableUpdate;
+    private long lastUpdateCheckMs = 0L;
     private boolean waitingForStorage = false;
 
     private float touchDownX = 0f;
@@ -180,6 +181,11 @@ public final class LauncherActivity extends Activity {
         }
         if (waitingForStorage && ProjectStorage.hasAllFilesAccess(this)) {
             onStoragePermissionReady();
+        }
+        // Re-check for newer APK release on resume (throttled to 60s) so reopening from recents catches updates realtime
+        long nowMs = System.currentTimeMillis();
+        if (availableUpdate == null && (nowMs - lastUpdateCheckMs) >= 60_000L) {
+            checkForUpdates(false);
         }
     }
 
@@ -830,6 +836,7 @@ public final class LauncherActivity extends Activity {
     // =========================================================================
 
     private void checkForUpdates(boolean manual) {
+        lastUpdateCheckMs = System.currentTimeMillis();
         if (manual) {
             Toast.makeText(this, "Mengecek update terbaru...", Toast.LENGTH_SHORT).show();
         }
@@ -865,9 +872,10 @@ public final class LauncherActivity extends Activity {
             public void onError(String message) {
                 if (isFinishing() || isDestroyed()) return;
                 if (manual) {
+                    String detail = (message != null && !message.isEmpty()) ? (" (" + message + ")") : "";
                     Toast.makeText(LauncherActivity.this,
-                            "Gagal cek update (periksa koneksi internet)",
-                            Toast.LENGTH_SHORT).show();
+                            "Gagal cek update" + detail,
+                            Toast.LENGTH_LONG).show();
                 }
             }
         });
