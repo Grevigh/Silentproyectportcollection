@@ -4,6 +4,33 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "input/pad_hub.h"
+#include "kernel/kernel.h"
+#include "kernel/memory.h"
+#include "x86_recomp_shared.h"
+
+X86_EXTERN_FUNC(__imp__sub_000ED490);  // SH2 full-screen Film Grain / Noise overlay draw pass
+X86_EXTERN_FUNC(__imp__sub_000ED6C0);  // SH2 per-frame CPU GFSR521 DXT1 128x128 noise texture generator
+
+// Optional Performance Hook: SH2 Film Grain / Noise Filter toggle (default On).
+// When Off, skips the full-screen noise draw pass (sub_000ED490) AND skips per-frame CPU PRNG/DXT1
+// texture regeneration (sub_000ED6C0) after initial texture creation ([0x00628834] != 0) so in-world
+// TVs referencing [0x00628838] remain valid, while Fog, Flashlight, and Blur/DOF stay 100% untouched.
+X86_FUNC(sub_000ED490) {
+    if (!br::config::Current().film_grain) {
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_000ED490(ctx, base);
+}
+
+X86_FUNC(sub_000ED6C0) {
+    if (!br::config::Current().film_grain &&
+        mem::IsCommitted(0x00628834u) && kernel::R32(0x00628834u) != 0u) {
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_000ED6C0(ctx, base);
+}
 
 namespace app {
 

@@ -36,6 +36,8 @@ X86_EXTERN_FUNC(__imp__sub_004D4700);  // FaceTarget(int useAimPoint)
 X86_EXTERN_FUNC(__imp__sub_00490690);  // Soft Shadow Render Pass (early-out when shadow_quality == Off)
 X86_EXTERN_FUNC(__imp__sub_00491320);  // Soft Shadow Composite Pass 1 (early-out when shadow_quality == Off)
 X86_EXTERN_FUNC(__imp__sub_004913C0);  // Soft Shadow Composite Pass 2 (early-out when shadow_quality == Off)
+X86_EXTERN_FUNC(__imp__sub_0042BC50);  // Screen Filter / Noise Effect dispatcher ([0x0072D277] enable, [0x0072D270] mode)
+X86_EXTERN_FUNC(__imp__sub_00436180);  // Per-frame CPU DXT3 Film Grain texture generator (LockRect + LCG)
 X86_EXTERN_FUNC(__imp__sub_0043AB80);  // 3D Projection ScaleX (Hor+ true widescreen, no horizontal stretching)
 
 namespace {
@@ -1028,6 +1030,56 @@ X86_FUNC(sub_004913C0) {
         return;
     }
     __imp__sub_004913C0(ctx, base);
+}
+
+// Optional Performance Hook: SH3 Film Grain / Noise Filter toggle (default On).
+// When Off, uses SH3's exact native Noise Effect remap in sub_0042BC50 (mode 1->0, 4/5->2) so
+// DOF/Blur, Fog, and Flashlight stay 100% untouched, AND skips sub_00436180's per-frame CPU LCG
+// noise texture generation + D3D8 LockRect/UnlockRect GPU upload (drops ~50-60 tex uploads/sec -> 0).
+X86_FUNC(sub_0042BC50) {
+    static bool s_prev_grain = true;
+    const bool want_grain = br::config::Current().film_grain;
+    if (mem::IsCommitted(0x0072D278u)) {
+        auto read_u16 = [](uint32_t va) -> uint16_t {
+            uint16_t v = 0;
+            if (auto* p = kernel::HostPtr(va)) std::memcpy(&v, p, 2);
+            return v;
+        };
+        auto write_u16 = [](uint32_t va, uint16_t v) {
+            if (auto* p = kernel::HostPtr(va)) std::memcpy(p, &v, 2);
+        };
+        if (want_grain != s_prev_grain) {
+            s_prev_grain = want_grain;
+            uint16_t mode = read_u16(0x0072D270u);
+            if (!want_grain) {
+                Sh3WriteU8(0x0072D277u, 0u);
+                Sh3WriteU8(0x0072D278u, 0u);
+                if (mode == 1u) write_u16(0x0072D270u, 0u);
+                else if (mode == 4u || mode == 5u) write_u16(0x0072D270u, 2u);
+            } else {
+                uint8_t opt = mem::IsCommitted(0x070E66CFu) ? Sh3ReadU8(0x070E66CFu) : 1u;
+                Sh3WriteU8(0x0072D277u, opt ? 1u : 0u);
+                if (opt) {
+                    if (mode == 0u) write_u16(0x0072D270u, 1u);
+                    else if (mode == 2u) write_u16(0x0072D270u, 4u);
+                }
+            }
+        } else if (!want_grain) {
+            Sh3WriteU8(0x0072D277u, 0u);
+            Sh3WriteU8(0x0072D278u, 0u);
+        }
+    }
+    __imp__sub_0042BC50(ctx, base);
+}
+
+X86_FUNC(sub_00436180) {
+    static bool s_noise_tex_inited = false;
+    if (!br::config::Current().film_grain && s_noise_tex_inited) {
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_00436180(ctx, base);
+    s_noise_tex_inited = true;
 }
 
 // True Hor+ Widescreen for SH3 PC (sub_0043AB80 = ScaleX, modeled on SilentHill3.FusionFix Widescreen.ixx):

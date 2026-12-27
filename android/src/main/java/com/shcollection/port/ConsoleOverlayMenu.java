@@ -342,6 +342,13 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 settings.perfPreset = SettingsStore.PRESET_CUSTOM;
             });
 
+            if (!"sh4".equals(ProjectStorage.getActiveGame())) {
+                addToggleRow("Film Grain / Noise", () -> settings.filmGrain, v -> {
+                    settings.filmGrain = v;
+                    settings.perfPreset = SettingsStore.PRESET_CUSTOM;
+                });
+            }
+
             final int[] fovVals = {0, 45, 55, 65, 75, 85, 95};
             addOptionRow("Field of View (FOV)", () -> settings.cameraFov == 0 ? "Default" : settings.cameraFov + "\u00B0", dir -> {
                 int pos = indexOf(fovVals, settings.cameraFov, 0);

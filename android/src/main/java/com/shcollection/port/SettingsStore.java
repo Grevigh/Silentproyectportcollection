@@ -29,6 +29,7 @@ public final class SettingsStore {
     public boolean fxaa = false;
     public int shadowQuality = 0;       // 0=High (Native), 1=Low (Half-Res), 2=Off
     public int postFxQuality = 0;       // 0=High (Native), 1=Low (Half-Res DOF/Blur), 2=Fast (Fog untouched)
+    public boolean filmGrain = true;    // SH2/SH3 native Film Grain / Noise Filter (Off saves CPU upload + GPU pass)
     public int cameraMode = 1;          // 0=Classic (Fixed), 1=Free TPP (Over-the-Shoulder)
     public int cameraFov = 0;           // 0=Default (~53 deg vFOV), or 45..95 degrees
 
@@ -87,6 +88,7 @@ public final class SettingsStore {
             fxaa = false;
             shadowQuality = 1;
             postFxQuality = 1;
+            filmGrain = false;
         } else if (preset == PRESET_BALANCED) {
             renderScale = 100;
             fpsLimit = 60;
@@ -97,6 +99,7 @@ public final class SettingsStore {
             fxaa = false;
             shadowQuality = 0;
             postFxQuality = 0;
+            filmGrain = true;
         } else if (preset == PRESET_HIGH_END) {
             renderScale = 150;
             fpsLimit = 60;
@@ -107,6 +110,7 @@ public final class SettingsStore {
             fxaa = true;
             shadowQuality = 0;
             postFxQuality = 0;
+            filmGrain = true;
         }
     }
 
@@ -124,6 +128,7 @@ public final class SettingsStore {
         s.fxaa = p.getBoolean("fxaa", false);
         s.shadowQuality = Math.max(0, Math.min(2, p.getInt("shadowQuality", 0)));
         s.postFxQuality = Math.max(0, Math.min(2, p.getInt("postFxQuality", 0)));
+        s.filmGrain = p.getBoolean("filmGrain", true);
         s.cameraMode = Math.max(0, Math.min(1, p.getInt("cameraMode", 1)));
         int savedFov = p.getInt("cameraFov", 0);
         s.cameraFov = (savedFov <= 0) ? 0 : Math.max(40, Math.min(100, savedFov));
@@ -173,6 +178,7 @@ public final class SettingsStore {
                 .putBoolean("fxaa", fxaa)
                 .putInt("shadowQuality", shadowQuality)
                 .putInt("postFxQuality", postFxQuality)
+                .putBoolean("filmGrain", filmGrain)
                 .putInt("cameraMode", cameraMode)
                 .putInt("cameraFov", cameraFov)
                 .putBoolean("touchControls", touchControls)
@@ -206,7 +212,7 @@ public final class SettingsStore {
             NativeEngine.nativeApplyConfig(
                     renderScale, aspectMode, fpsLimit, vsync, frameSkip,
                     anisotropy, postFilter, fxaa, shadowQuality, postFxQuality,
-                    cameraMode, cameraFov,
+                    filmGrain, cameraMode, cameraFov,
                     masterVolume, muted, audioLatency,
                     hapticTouch, gamepadRumble, consoleLanguage,
                     showFpsHud, verboseLog, unlimitedHealth, unlimitedMana);

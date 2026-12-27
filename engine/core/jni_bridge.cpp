@@ -132,7 +132,7 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeApplyConfig
     JNIEnv*, jclass,
     jint renderScale, jint aspectMode, jint fpsLimit, jboolean vsync, jboolean frameSkip,
     jint anisotropy, jint postFilter, jboolean fxaa, jint shadowQuality, jint postFxQuality,
-    jint cameraMode, jint cameraFov,
+    jboolean filmGrain, jint cameraMode, jint cameraFov,
     jint masterVolume, jboolean muted, jint audioLatency,
     jboolean hapticTouch, jboolean gamepadRumble, jint consoleLang,
     jboolean showFpsHud, jboolean verboseLog,
@@ -148,6 +148,7 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeApplyConfig
     c.fxaa = (fxaa == JNI_TRUE);
     c.shadow_quality = std::min(uint32_t(std::max(0, int(shadowQuality))), 2u);
     c.postfx_quality = std::min(uint32_t(std::max(0, int(postFxQuality))), 2u);
+    c.film_grain = (filmGrain == JNI_TRUE);
     c.camera_mode = uint32_t(cameraMode);
     c.camera_fov = (cameraFov <= 0) ? 0u : uint32_t(std::clamp(int(cameraFov), 40, 100));
     c.master_volume = uint32_t(masterVolume);
@@ -164,9 +165,9 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeApplyConfig
     br::logger::SetVerbose(c.verbose_log);
     br::cheats::Configure(c.unlimited_health, c.unlimited_mana);
     br::config::Save();
-    LOGI("jni: settings updated (scale=%u%%, aspect=%u, fps=%u, shd=%u, pfx=%u, cam=%u, fov=%u, vol=%u%%)",
+    LOGI("jni: settings updated (scale=%u%%, aspect=%u, fps=%u, shd=%u, pfx=%u, grain=%d, cam=%u, fov=%u, vol=%u%%)",
          c.render_scale, c.aspect_mode, c.fps_limit, c.shadow_quality, c.postfx_quality,
-         c.camera_mode, c.camera_fov, c.master_volume);
+         int(c.film_grain), c.camera_mode, c.camera_fov, c.master_volume);
 }
 
 JNIEXPORT jfloatArray JNICALL Java_com_shcollection_port_NativeEngine_nativeGetTelemetry(JNIEnv* env, jclass) {
