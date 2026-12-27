@@ -323,12 +323,24 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 settings.aspectMode = (settings.aspectMode + (dir == 0 ? 1 : dir) + aspects.length) % aspects.length;
             });
 
-            if (!"sh4".equals(ProjectStorage.getActiveGame()) && !"sh3".equals(ProjectStorage.getActiveGame())) {
+            if (!"sh4".equals(ProjectStorage.getActiveGame())) {
                 final String[] camModes = {"Classic (Fixed)", "Free TPP"};
                 addOptionRow("Camera Mode", () -> camModes[settings.cameraMode % camModes.length], dir -> {
                     settings.cameraMode = (settings.cameraMode + (dir == 0 ? 1 : dir) + camModes.length) % camModes.length;
                 });
             }
+
+            final String[] shadowModes = {"High", "Low (Half-Res)", "Off"};
+            addOptionRow("Shadow Quality", () -> shadowModes[settings.shadowQuality % shadowModes.length], dir -> {
+                settings.shadowQuality = (settings.shadowQuality + (dir == 0 ? 1 : dir) + shadowModes.length) % shadowModes.length;
+                settings.perfPreset = SettingsStore.PRESET_CUSTOM;
+            });
+
+            final String[] postFxModes = {"High", "Low (Half-Res)", "Fast"};
+            addOptionRow("Post-FX (DOF & Blur)", () -> postFxModes[settings.postFxQuality % postFxModes.length], dir -> {
+                settings.postFxQuality = (settings.postFxQuality + (dir == 0 ? 1 : dir) + postFxModes.length) % postFxModes.length;
+                settings.perfPreset = SettingsStore.PRESET_CUSTOM;
+            });
 
             final int[] fovVals = {0, 45, 55, 65, 75, 85, 95};
             addOptionRow("Field of View (FOV)", () -> settings.cameraFov == 0 ? "Default" : settings.cameraFov + "\u00B0", dir -> {

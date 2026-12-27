@@ -44,6 +44,8 @@ void ParseLine(const std::string& line) {
     else if (k == "anisotropy") g_cfg.anisotropy = std::min(as_u32(2), 16u);
     else if (k == "post_filter") g_cfg.post_filter = std::min(as_u32(0), 3u);
     else if (k == "fxaa") g_cfg.fxaa = as_bool(false);
+    else if (k == "shadow_quality") g_cfg.shadow_quality = std::min(as_u32(0), 2u);
+    else if (k == "postfx_quality") g_cfg.postfx_quality = std::min(as_u32(0), 2u);
     else if (k == "camera_mode") g_cfg.camera_mode = std::min(as_u32(1), 1u);
     else if (k == "camera_fov") {
         uint32_t f = as_u32(0);
@@ -89,7 +91,7 @@ void Save() {
     std::filesystem::create_directories(g_config_dir, ec);
     std::ofstream out(g_config_dir / "settings.toml", std::ios::trunc);
     if (!out) return;
-    out << "# Silent Hill 2: Restless Dreams Android Port Settings\n";
+    out << "# Silent Hill Collection Android Port Settings\n";
     out << "[video]\n";
     out << "render_scale = " << g_cfg.render_scale << "\n";
     out << "aspect_mode = " << g_cfg.aspect_mode << "\n";
@@ -99,6 +101,8 @@ void Save() {
     out << "anisotropy = " << g_cfg.anisotropy << "\n";
     out << "post_filter = " << g_cfg.post_filter << "\n";
     out << "fxaa = " << (g_cfg.fxaa ? "true" : "false") << "\n";
+    out << "shadow_quality = " << g_cfg.shadow_quality << "\n";
+    out << "postfx_quality = " << g_cfg.postfx_quality << "\n";
     out << "camera_mode = " << g_cfg.camera_mode << "\n";
     out << "camera_fov = " << g_cfg.camera_fov << "\n\n";
     out << "[audio]\n";

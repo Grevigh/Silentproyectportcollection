@@ -32,6 +32,7 @@ X86_EXTERN_FUNC(__imp__sub_00472E40);  // CameraCutLatch check in sub_004D3A50 (
 X86_EXTERN_FUNC(__imp__sub_0060BAF0);  // atan2f in sub_004D3A50 (2D heading)
 X86_EXTERN_FUNC(__imp__sub_0046EEA0);  // SelectTarget(float* player, float* aimPoint)
 X86_EXTERN_FUNC(__imp__sub_004D4700);  // FaceTarget(int useAimPoint)
+X86_EXTERN_FUNC(__imp__sub_00490690);  // Soft Shadow Render Pass (early-out when shadow_quality == Off)
 
 namespace {
 bool g_sh3_custom_dt_valid = false;
@@ -945,6 +946,16 @@ X86_FUNC(sub_004D4700) {
         return;
     }
     __imp__sub_004D4700(ctx, base);
+}
+
+// Optional Performance Hook: skip SH3's Soft Shadow Pass when Shadow Quality == Off (2).
+// Fog, Flashlight, and main scene lighting remain 100% untouched.
+X86_FUNC(sub_00490690) {
+    if (br::config::Current().shadow_quality >= 2u) {
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_00490690(ctx, base);
 }
 
 namespace app {

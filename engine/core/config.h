@@ -28,6 +28,8 @@ struct RuntimeConfig {
     uint32_t anisotropy = 2;       // 0, 2, 4, 8, 16
     uint32_t post_filter = 0;      // 0=None, 1=Sharpen, 2=Vivid, 3=CRT
     bool fxaa = false;
+    uint32_t shadow_quality = 0;   // 0=High (Native), 1=Low (Half-Res RT), 2=Off (SH3 skip / Minimal RT)
+    uint32_t postfx_quality = 0;   // 0=High (Native), 1=Low (Half-Res DOF/Blur), 2=Fast (Quarter-Res; Fog untouched)
     uint32_t camera_mode = 1;      // 0=Classic (Fixed), 1=Free TPP (Over-the-Shoulder)
     uint32_t camera_fov = 0;       // 0=Default (~53 deg vFOV), or 45..95 custom vFOV degrees
 

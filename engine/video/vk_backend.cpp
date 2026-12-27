@@ -1567,6 +1567,7 @@ private:
     PFN_vkCmdSetStencilTestEnable cmd_set_stencil_test_enable_ = nullptr;
     PFN_vkCmdSetStencilOp cmd_set_stencil_op_ = nullptr;
     PFN_vkCmdSetDepthBiasEnable cmd_set_depth_bias_enable_ = nullptr;
+    PFN_vkCmdBindVertexBuffers2 cmd_bind_vertex_buffers2_ = nullptr;
     bool dyn_state13_ = false;
     bool dynamic_ = true;  // dynamic rendering; Vulkan 1.1 drivers (older Adrenos) only have render passes
     bool timeline_ok_ = true;  // without it a fence per submit stands in for the timeline's values
@@ -1749,6 +1750,8 @@ private:
     Target* draw_ds_ = nullptr;
     uint32_t guest_w_ = 640, guest_h_ = 480;
     float scale_ = 1.0f;
+    uint32_t shadow_q_ = 0;  // 0=High, 1=Low (Half-Res RT), 2=Off/Minimal
+    uint32_t postfx_q_ = 0;  // 0=High, 1=Low (Half-Res DOF/Blur), 2=Fast (Quarter-Res)
     Assembled asm_;
     OverlayTracker overlays_;
     std::vector<uint8_t> tex_px_;
@@ -1792,8 +1795,10 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     Begin();
     ui_ = InitUi();
     scale_ = app::RenderScale(guest_h_);
-    LOGI("vulkan: %ux%u guest, %ux%u screen, render scale %.3f", width, height, swap_extent_.width,
-         swap_extent_.height, scale_);
+    shadow_q_ = br::config::Current().shadow_quality;
+    postfx_q_ = br::config::Current().postfx_quality;
+    LOGI("vulkan: %ux%u guest, %ux%u screen, render scale %.3f (shd=%u, pfx=%u)", width, height,
+         swap_extent_.width, swap_extent_.height, scale_, shadow_q_, postfx_q_);
     return true;
 }
 
@@ -1972,9 +1977,10 @@ bool VulkanBackend::CreateDevice() {
         cmd_set_stencil_test_enable_ = reinterpret_cast<PFN_vkCmdSetStencilTestEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetStencilTestEnable"));
         cmd_set_stencil_op_ = reinterpret_cast<PFN_vkCmdSetStencilOp>(vkGetDeviceProcAddr(dev_, "vkCmdSetStencilOp"));
         cmd_set_depth_bias_enable_ = reinterpret_cast<PFN_vkCmdSetDepthBiasEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthBiasEnable"));
+        cmd_bind_vertex_buffers2_ = reinterpret_cast<PFN_vkCmdBindVertexBuffers2>(vkGetDeviceProcAddr(dev_, "vkCmdBindVertexBuffers2"));
         dyn_state13_ = cmd_set_cull_mode_ && cmd_set_front_face_ && cmd_set_depth_test_enable_ &&
                        cmd_set_depth_write_enable_ && cmd_set_depth_compare_op_ && cmd_set_stencil_test_enable_ &&
-                       cmd_set_stencil_op_ && cmd_set_depth_bias_enable_;
+                       cmd_set_stencil_op_ && cmd_set_depth_bias_enable_ && cmd_bind_vertex_buffers2_;
     }
     if ((dynamic_ && (!begin_rendering_ || !end_rendering_)) || (timeline_ok_ && (!wait_semaphores_ || !counter_value_))) {
         LOGE("vulkan: device functions missing");
@@ -3044,7 +3050,7 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = k.has_rt ? 1 : 0;
     cb.pAttachments = &ba;
-    VkDynamicState dyn[15] = {
+    VkDynamicState dyn[16] = {
         VK_DYNAMIC_STATE_VIEWPORT,
         VK_DYNAMIC_STATE_SCISSOR,
         VK_DYNAMIC_STATE_BLEND_CONSTANTS,
@@ -3060,9 +3066,10 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
         VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
         VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_BIAS,
+        VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
     };
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = dyn_state13_ ? 15u : 4u;
+    dy.dynamicStateCount = dyn_state13_ ? 16u : 4u;
     dy.pDynamicStates = dyn;
     VkFormat color = VkFormat(k.rtfmt);
     VkPipelineRenderingCreateInfoKHR rinfo{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
@@ -3187,8 +3194,30 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.depth = depth;
     t.gw = gw;
     t.gh = gh;
-    t.w = std::max(1u, uint32_t(std::lround(gw * scale_)));
-    t.h = std::max(1u, uint32_t(std::lround(gh * scale_)));
+    // Scale offscreen shadow / Post-FX (DOF, blur, bloom) render targets per user quality settings while
+    // keeping the main scene backbuffer, depth buffer, FOG, and Flashlight at 100% full Render Scale!
+    float rt_scale = scale_;
+    const bool is_offscreen = (gw < guest_w_ || gh < guest_h_);
+    if (is_offscreen) {
+        const float base_eff = std::min(scale_, 1.0f);
+        auto q_scale = [&](uint32_t q) -> float {
+            if (q == 0u) return scale_;
+            return (q == 1u) ? (0.5f * base_eff) : (0.25f * base_eff);
+        };
+        const float shd_sc = q_scale(shadow_q_);
+        const float pfx_sc = q_scale(postfx_q_);
+        if (depth) {
+            rt_scale = shd_sc;
+        } else if (gw == gh && gw <= 256u) {
+            // Square <=256 RTs (SH3/SH2/SH4 soft shadows & DOF/blur): never larger than companion depth
+            rt_scale = std::min(shd_sc, pfx_sc);
+        } else {
+            rt_scale = pfx_sc;
+        }
+    }
+    const uint32_t min_dim = is_offscreen ? 32u : 1u;
+    t.w = std::max(std::min(gw, min_dim), uint32_t(std::lround(gw * rt_scale)));
+    t.h = std::max(std::min(gh, min_dim), uint32_t(std::lround(gh * rt_scale)));
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                               (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     if (!CreateImage(t.img, depth ? depth_fmt_ : kBgra, t.w, t.h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) {
@@ -3821,6 +3850,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         pso_k.spass = 0;
         pso_k.zbias = 0;
         pso_k.zslope = 0.0f;
+        std::memset(pso_k.strides, 0, sizeof(pso_k.strides));
     }
     VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps);
     if (!pipe) return;
@@ -4088,7 +4118,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
         bound_dyn_valid_ = true;
     }
-    if (a.buffer_count) vkCmdBindVertexBuffers(Cb(), 0, a.buffer_count, vbufs, voffs);
+    if (a.buffer_count) {
+        if (dyn_state13_) {
+            VkDeviceSize vstrides[16];
+            for (uint32_t i = 0; i < a.buffer_count; i++) vstrides[i] = k.strides[i];
+            cmd_bind_vertex_buffers2_(Cb(), 0, a.buffer_count, vbufs, voffs, nullptr, vstrides);
+        } else {
+            vkCmdBindVertexBuffers(Cb(), 0, a.buffer_count, vbufs, voffs);
+        }
+    }
     if (a.index_count) {
         vkCmdBindIndexBuffer(Cb(), ib.buf, ib.off, a.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(Cb(), a.index_count, 1, 0, a.base_vertex, 0);
@@ -4522,7 +4560,9 @@ void VulkanBackend::ReleaseOldTextures() {
 
 void VulkanBackend::ApplySettings() {
     float want = app::RenderScale(guest_h_);
-    if (std::fabs(want - scale_) <= 1e-4f) return;
+    const uint32_t want_shd = br::config::Current().shadow_quality;
+    const uint32_t want_pfx = br::config::Current().postfx_quality;
+    if (std::fabs(want - scale_) <= 1e-4f && want_shd == shadow_q_ && want_pfx == postfx_q_) return;
     Submit(true, false);
     for (auto& [key, t] : targets_) {
         Retire(t.img);
@@ -4531,7 +4571,9 @@ void VulkanBackend::ApplySettings() {
     targets_.clear();
     draw_rt_ = draw_ds_ = nullptr;
     scale_ = want;
-    LOGI("vulkan: render scale %.3f", scale_);
+    shadow_q_ = want_shd;
+    postfx_q_ = want_pfx;
+    LOGI("vulkan: settings applied (scale=%.3f, shd=%u, pfx=%u)", scale_, shadow_q_, postfx_q_);
 }
 
 void VulkanBackend::SavePipelineCache() {

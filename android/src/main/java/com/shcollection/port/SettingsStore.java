@@ -27,6 +27,8 @@ public final class SettingsStore {
     public int anisotropy = 2;          // 0, 2, 4, 8, 16
     public int postFilter = 0;          // 0=Off, 1=Sharpen, 2=Vivid, 3=CRT
     public boolean fxaa = false;
+    public int shadowQuality = 0;       // 0=High (Native), 1=Low (Half-Res), 2=Off
+    public int postFxQuality = 0;       // 0=High (Native), 1=Low (Half-Res DOF/Blur), 2=Fast (Fog untouched)
     public int cameraMode = 1;          // 0=Classic (Fixed), 1=Free TPP (Over-the-Shoulder)
     public int cameraFov = 0;           // 0=Default (~53 deg vFOV), or 45..95 degrees
 
@@ -83,6 +85,8 @@ public final class SettingsStore {
             anisotropy = 0;
             postFilter = 0;
             fxaa = false;
+            shadowQuality = 1;
+            postFxQuality = 1;
         } else if (preset == PRESET_BALANCED) {
             renderScale = 100;
             fpsLimit = 60;
@@ -91,6 +95,8 @@ public final class SettingsStore {
             anisotropy = 2;
             postFilter = 0;
             fxaa = false;
+            shadowQuality = 0;
+            postFxQuality = 0;
         } else if (preset == PRESET_HIGH_END) {
             renderScale = 150;
             fpsLimit = 60;
@@ -99,6 +105,8 @@ public final class SettingsStore {
             anisotropy = 8;
             postFilter = 0;
             fxaa = true;
+            shadowQuality = 0;
+            postFxQuality = 0;
         }
     }
 
@@ -114,6 +122,8 @@ public final class SettingsStore {
         s.anisotropy = p.getInt("anisotropy", 2);
         s.postFilter = p.getInt("postFilter", 0);
         s.fxaa = p.getBoolean("fxaa", false);
+        s.shadowQuality = Math.max(0, Math.min(2, p.getInt("shadowQuality", 0)));
+        s.postFxQuality = Math.max(0, Math.min(2, p.getInt("postFxQuality", 0)));
         s.cameraMode = Math.max(0, Math.min(1, p.getInt("cameraMode", 1)));
         int savedFov = p.getInt("cameraFov", 0);
         s.cameraFov = (savedFov <= 0) ? 0 : Math.max(40, Math.min(100, savedFov));
@@ -161,6 +171,8 @@ public final class SettingsStore {
                 .putInt("anisotropy", anisotropy)
                 .putInt("postFilter", postFilter)
                 .putBoolean("fxaa", fxaa)
+                .putInt("shadowQuality", shadowQuality)
+                .putInt("postFxQuality", postFxQuality)
                 .putInt("cameraMode", cameraMode)
                 .putInt("cameraFov", cameraFov)
                 .putBoolean("touchControls", touchControls)
@@ -193,7 +205,8 @@ public final class SettingsStore {
         try {
             NativeEngine.nativeApplyConfig(
                     renderScale, aspectMode, fpsLimit, vsync, frameSkip,
-                    anisotropy, postFilter, fxaa, cameraMode, cameraFov,
+                    anisotropy, postFilter, fxaa, shadowQuality, postFxQuality,
+                    cameraMode, cameraFov,
                     masterVolume, muted, audioLatency,
                     hapticTouch, gamepadRumble, consoleLanguage,
                     showFpsHud, verboseLog, unlimitedHealth, unlimitedMana);

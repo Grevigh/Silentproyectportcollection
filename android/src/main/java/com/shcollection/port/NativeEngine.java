@@ -59,7 +59,8 @@ public final class NativeEngine {
 
     public static native void nativeApplyConfig(
             int renderScale, int aspectMode, int fpsLimit, boolean vsync, boolean frameSkip,
-            int anisotropy, int postFilter, boolean fxaa, int cameraMode, int cameraFov,
+            int anisotropy, int postFilter, boolean fxaa, int shadowQuality, int postFxQuality,
+            int cameraMode, int cameraFov,
             int masterVolume, boolean muted, int audioLatency,
             boolean hapticTouch, boolean gamepadRumble, int consoleLang,
             boolean showFpsHud, boolean verboseLog,
