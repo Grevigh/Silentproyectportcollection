@@ -15,5 +15,6 @@ enum class Stage { Vertex, Pixel };
 
 void Init(const std::filesystem::path& cache_dir);
 bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t hash, std::vector<uint32_t>& spirv);
+void PrecompileAsync(std::string hlsl, const char* entry, Stage stage, uint64_t hash);
 
 }  // namespace br::shader

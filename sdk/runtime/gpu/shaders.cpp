@@ -637,6 +637,9 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
         if (!s.ps->pc_bytecode.empty()) {
             k.programmable = 1;
             k.pc_ps_hash = s.ps->pc_hash;
+            for (int i = 0; i < 4; i++) {
+                if (s.tss[size_t(i)][kTssTextureTransformFlags] & 0x100) k.proj |= 1u << i;  // D3DTTFF_PROJECTED
+            }
             return k;
         }
         const uint32_t* d = s.ps->def;
@@ -794,7 +797,7 @@ std::string PcVsHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t 
         std::string c = nsrc > 2 ? PcVsSrc(st[2], regs) : "0";
 
         if (is_addr) {
-            s += "    a0 = (int)floor((" + a + ").x);\n";
+            s += "    a0 = (int)round((" + a + ").x);\n";
             continue;
         }
         std::string rhs;
@@ -804,8 +807,8 @@ std::string PcVsHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t 
             case 3: rhs = "(" + a + " - " + b + ")"; break;  // sub
             case 4: rhs = "(" + a + " * " + b + " + " + c + ")"; break;  // mad
             case 5: rhs = "(" + a + " * " + b + ")"; break;  // mul
-            case 6: rhs = "ilu_rcp((" + a + ").x)"; break;   // rcp
-            case 7: rhs = "ilu_rsq((" + a + ").x)"; break;   // rsq
+            case 6: rhs = "(1.0 / (abs((" + a + ").x) < 1e-20 ? 1e-20 : (" + a + ").x)).xxxx"; break;  // rcp (NaN-safe)
+            case 7: rhs = "rsqrt(max(abs((" + a + ").x), 1e-20)).xxxx"; break;  // rsq (NaN-safe)
             case 8: rhs = "dot((" + a + ").xyz, (" + b + ").xyz).xxxx"; break;  // dp3
             case 9: rhs = "dot(" + a + ", " + b + ").xxxx"; break;  // dp4
             case 10: rhs = "min(" + a + ", " + b + ")"; break;  // min
@@ -902,6 +905,12 @@ std::string PcPsSrc(uint32_t tok, bool is_ps14) {
 std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
     std::string s = Common();
     s += PsHelpers();
+    s += "float4 ps_cnd(float4 a, float4 b, float4 c) {\n"
+         "    return float4(a.x > 0.5 ? b.x : c.x, a.y > 0.5 ? b.y : c.y, a.z > 0.5 ? b.z : c.z, a.w > 0.5 ? b.w : c.w);\n"
+         "}\n"
+         "float4 ps_cmp(float4 a, float4 b, float4 c) {\n"
+         "    return float4(a.x >= 0.0 ? b.x : c.x, a.y >= 0.0 ? b.y : c.y, a.z >= 0.0 ? b.z : c.z, a.w >= 0.0 ? b.w : c.w);\n"
+         "}\n";
     for (int i = 0; i < 4; i++) {
         const TexInfo& t = k.tex[i];
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
@@ -914,15 +923,31 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
     s += "    float4 r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0;\n";
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
     s += "    float4 local_c[16];\n";
-    s += "    for (int ci = 0; ci < 16; ++ci) local_c[ci] = pc[ci];\n";
+    // Direct3D 8 ps_1_1..ps_1_4 clamps pixel shader constant registers to [-1, +1]
+    s += "    for (int ci = 0; ci < 16; ++ci) local_c[ci] = clamp(pc[ci], -1.0, 1.0);\n";
 
     uint32_t ver = prog.empty() ? 0xFFFF0101u : prog[0];
     bool is_ps14 = ((ver & 0xFFu) >= 4u);
-    auto sample2d = [&](int st, const std::string& uv) -> std::string {
+    auto sample_stage = [&](int st, const std::string& uv2, const std::string& uvw3) -> std::string {
         const TexInfo& t = k.tex[st];
-        if (t.kind == kTex2D && !t.shadow) return F("tex%d.Sample(smp%d, %s)", st, st, uv.c_str());
-        if (t.kind == kTexCube) return F("tex%d.Sample(smp%d, float3(%s, 0))", st, st, uv.c_str());
-        return "float4(1,1,1,1)";
+        if (t.kind == kTex2D && !t.shadow) {
+            uint32_t bmask = ((t.flags & kTexBorderU) ? 1u : 0u) | ((t.flags & kTexBorderV) ? 2u : 0u);
+            if (bmask) {
+                const char* bc = (t.flags & kTexBorderWhite) ? "float4(1,1,1,1)"
+                               : (t.flags & kTexBorderAlpha) ? "float4(0,0,0,1)"
+                                                             : "float4(0,0,0,0)";
+                return F("border2d(tex%d, smp%d, %s, %uu, %s)", st, st, uv2.c_str(), bmask, bc);
+            }
+            return F("tex%d.Sample(smp%d, %s)", st, st, uv2.c_str());
+        }
+        if (t.kind == kTexCube || t.kind == kTex3D) {
+            return F("tex%d.Sample(smp%d, %s)", st, st, uvw3.c_str());
+        }
+        // Unbound texture stage in Direct3D 8 ps_1_x reads opaque black (0, 0, 0, 1), never white!
+        return "float4(0,0,0,1)";
+    };
+    auto sample2d = [&](int st, const std::string& uv2) -> std::string {
+        return sample_stage(st, uv2, "float3(" + uv2 + ", 0.0)");
     };
 
     // Helper reading pc[] via local_c[] so `def cN` overrides work!
@@ -948,7 +973,10 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
             if (idx + 5 > prog.size()) break;
             uint32_t cidx = prog[idx++] & 15u;
             float f[4];
-            for (int j = 0; j < 4; ++j) std::memcpy(&f[j], &prog[idx++], 4);
+            for (int j = 0; j < 4; ++j) {
+                std::memcpy(&f[j], &prog[idx++], 4);
+                f[j] = std::clamp(f[j], -1.0f, 1.0f);
+            }
             s += F("    local_c[%u] = float4(%.7g, %.7g, %.7g, %.7g);\n", cidx, f[0], f[1], f[2], f[3]);
             continue;
         }
@@ -981,10 +1009,16 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
                 if (idx >= prog.size()) break;
                 uint32_t st0 = prog[idx++];
                 uint32_t wm = (dt >> 16) & 0xFu;
-                std::string uv = "(" + ps_src(st0) + ").xy";
-                s += F("    r%u.%s = (%s).%s;\n", dreg, PcMask(wm).c_str(), sample2d(int(dreg & 3u), uv).c_str(), PcMask(wm).c_str());
+                std::string se = ps_src(st0);
+                s += F("    r%u.%s = (%s).%s;\n", dreg, PcMask(wm).c_str(),
+                       sample_stage(int(dreg & 3u), "(" + se + ").xy", "(" + se + ").xyz").c_str(),
+                       PcMask(wm).c_str());
             } else {
-                s += F("    t%u = %s;\n", dreg & 3u, sample2d(int(dreg & 3u), F("tc%u.xy", dreg & 3u)).c_str());
+                uint32_t st = dreg & 3u;
+                bool proj = ((k.proj >> st) & 1u) != 0;
+                std::string uv2 = proj ? F("(tc%u.xy / max(tc%u.w, 1e-5))", st, st) : F("tc%u.xy", st);
+                std::string uvw3 = F("tc%u.xyz", st);
+                s += F("    t%u = %s;\n", st, sample_stage(int(st), uv2, uvw3).c_str());
             }
             continue;
         }
@@ -992,7 +1026,7 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
             if (idx + 2 > prog.size()) break;
             uint32_t dt = prog[idx++], st0 = prog[idx++];
             uint32_t dreg = dt & 3u;
-            s += F("    { float2 duv = (%s).xy; float2 buv = tc%u.xy + float2(duv.x*bump[%u].x + duv.y*bump[%u].z, duv.x*bump[%u].y + duv.y*bump[%u].w); t%u = %s; }\n",
+            s += F("    { float2 duv = (%s).xy; float2 buv = tc%u.xy + float2(duv.x*bumpmat[%u].x + duv.y*bumpmat[%u].z, duv.x*bumpmat[%u].y + duv.y*bumpmat[%u].w); t%u = %s; }\n",
                    ps_src(st0).c_str(), dreg, dreg, dreg, dreg, dreg, dreg, sample2d(int(dreg), "buv").c_str());
             continue;
         }
@@ -1000,7 +1034,7 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
             if (idx + 2 > prog.size()) break;
             uint32_t dt = prog[idx++], st0 = prog[idx++];
             uint32_t dreg = dt & 3u;
-            s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), "(" + ps_src(st0) + ").ax").c_str());
+            s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), "(" + ps_src(st0) + ").wx").c_str());
             continue;
         }
         if (op == 70) {  // TEXREG2GB
@@ -1010,18 +1044,38 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
             s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), "(" + ps_src(st0) + ").yz").c_str());
             continue;
         }
-        if (op >= 71 && op <= 80) {  // TEXM3x2 / TEXM3x3 / TEXDP3 family (1 dst + 1 src)
+        if (op >= 71 && op <= 77) {  // TEXM3x2PAD..TEXM3x3VSPEC (do NOT include 80=CND!)
             if (idx + 2 > prog.size()) break;
             uint32_t dt = prog[idx++];
-            idx++;  // skip src
+            idx++;  // src0
+            if (op == 76 && idx < prog.size()) idx++;  // TEXM3x3SPEC has 2 src operands (src0 + eye const)
             uint32_t dreg = dt & 3u;
-            if (op == 72 || op == 74 || op == 76 || op == 78) {
-                s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), F("tc%u.xy", dreg)).c_str());
+            if (op == 72 || op == 74 || op == 76 || op == 77) {
+                s += F("    t%u = %s;\n", dreg, sample_stage(int(dreg), F("tc%u.xy", dreg), F("tc%u.xyz", dreg)).c_str());
+            }
+            continue;
+        }
+        if (op >= 82 && op <= 87) {  // TEXREG2RGB, TEXDP3TEX, TEXM3x2DEPTH, TEXDP3, TEXM3x3, TEXDEPTH
+            if (op == 87) {  // TEXDEPTH: 1 dst only
+                if (idx >= prog.size()) break;
+                idx++;
+                continue;
+            }
+            if (idx + 2 > prog.size()) break;
+            uint32_t dt = prog[idx++], st0 = prog[idx++];
+            uint32_t dreg = dt & 3u;
+            if (op == 82) {
+                std::string se = ps_src(st0);
+                s += F("    t%u = %s;\n", dreg, sample_stage(int(dreg), "(" + se + ").xy", "(" + se + ").xyz").c_str());
+            } else if (op == 83) {
+                s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), F("float2(saturate(dot(tc%u.xyz, (%s).xyz)), 0.0)", dreg, ps_src(st0).c_str())).c_str());
+            } else if (op == 85) {
+                s += F("    t%u = saturate(dot(tc%u.xyz, (%s).xyz)).xxxx;\n", dreg, dreg, ps_src(st0).c_str());
             }
             continue;
         }
 
-        // Standard ALU opcodes
+        // Standard ALU opcodes (including 80 = D3DSIO_CND, 88 = D3DSIO_CMP, 89 = D3DSIO_BEM/DP2ADD)
         int nsrc = 0;
         switch (op) {
             case 1: nsrc = 1; break;  // mov
@@ -1052,8 +1106,8 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
             case 8: rhs = "dot((" + a + ").xyz, (" + b + ").xyz).xxxx"; break;
             case 9: rhs = "dot(" + a + ", " + b + ").xxxx"; break;
             case 18: rhs = "lerp(" + c + ", " + b + ", " + a + ")"; break;  // lrp d, a, b, c = a*b + (1-a)*c
-            case 80: rhs = "((" + a + " > 0.5) ? " + b + " : " + c + ")"; break;  // cnd
-            case 88: rhs = "((" + a + " >= 0.0) ? " + b + " : " + c + ")"; break; // cmp
+            case 80: rhs = "ps_cnd(" + a + ", " + b + ", " + c + ")"; break;  // cnd: (a > 0.5) ? b : c
+            case 88: rhs = "ps_cmp(" + a + ", " + b + ", " + c + ")"; break;  // cmp: (a >= 0.0) ? b : c
             case 89: rhs = "(dot((" + a + ").xy, (" + b + ").xy) + (" + c + ").x).xxxx"; break;
             default: rhs = a; break;
         }
@@ -1061,13 +1115,18 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
         else if (dshift == 2) rhs = "(" + rhs + " * 4.0)";
         else if (dshift == 3) rhs = "(" + rhs + " * 8.0)";
         else if (dshift == 15) rhs = "(" + rhs + " * 0.5)";
+        else if (dshift == 14) rhs = "(" + rhs + " * 0.25)";
+        else if (dshift == 13) rhs = "(" + rhs + " * 0.125)";
+        // Direct3D 8 ps_1_1..ps_1_4 hardware clamps every instruction result to [0,1] (_sat) or [-1,1] (default)
         if (dmod & 1u) rhs = "saturate(" + rhs + ")";
+        else rhs = "clamp(" + rhs + ", -1.0, 1.0)";
 
         std::string m = PcMask(wm);
         s += F("    %s.%s = (%s).%s;\n", dst.c_str(), m.c_str(), rhs.c_str(), m.c_str());
     }
 
-    s += "    float4 outc = float4(lerp(fogin.rgb, r0.rgb, fogin.a), r0.a);\n";
+    s += "    float4 r0_out = saturate(r0);\n";
+    s += "    float4 outc = float4(lerp(fogin.rgb, r0_out.rgb, fogin.a), r0_out.a);\n";
     s += "    alphatest(outc.a);\n" + Hooks().Output() + "    return outc;\n}\n";
     return s;
 }

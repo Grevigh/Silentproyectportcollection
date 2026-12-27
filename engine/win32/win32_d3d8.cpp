@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "core/config.h"
 #include "core/log.h"
 #include "core/perf_hint.h"
 #include "gpu/backend.h"
@@ -19,6 +20,7 @@
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "kernel/memory.h"
+#include "video/shader_compiler.h"
 
 namespace win32 {
 
@@ -1235,6 +1237,15 @@ WIN32_STDCALL(Dev_Reset, 2) {
 WIN32_STDCALL(Dev_Present, 5) {
     br::perf::JoinThread();
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+#ifdef SH_GAME_SH3_PC
+    // Unlock SH3's built-in 60 FPS gameplay flag (0x00BCC63E) when user targets >= 60 FPS or Unlimited:
+    // prevents sub_005F15E0's hysteresis limiter from locking gameplay down to 30 FPS (33.3ms) / 20 FPS (50ms)
+    // whenever a single frame crosses 16.7ms, while preserving exact real-time delta-time via [0x00BCC630].
+    if (mem::IsCommitted(0x00BCC63Eu)) {
+        const uint32_t fps_cap = br::config::Current().fps_limit;
+        *static_cast<uint8_t*>(kernel::HostPtr(0x00BCC63Eu)) = (fps_cap == 0u || fps_cap >= 60u) ? 1u : 0u;
+    }
+#endif
     if (g_backend && !app::SkipRenderFrame()) {
         if (auto* bb = FindSurface(g_backbuf_com)) {
             g_backend->Present(ToGpuSurface(*bb));
@@ -1449,29 +1460,76 @@ WIN32_STDCALL(Dev_CreateCubeTexture, 7) {
         uint32_t te = edge;
         while (te > 1) { te = std::max(1u, te >> 1); levels++; }
     }
+    // Single contiguous 6-face allocation matching gpu::FaceSize(d) + gpu::LevelOffset(d, l)
+    // so VulkanBackend uploads & samples all 6 faces as a real VK_IMAGE_VIEW_TYPE_CUBE (e.g. SH3 flashlight!)
+    uint32_t hdr_levels = mf.compressed ? std::clamp(levels, 1u, 15u) : 1u;
+    std::vector<uint32_t> lvl_off(levels, 0), lvl_pitch(levels, 0), lvl_edge(levels, 1);
+    uint32_t face_data_bytes = 0;
+    for (uint32_t l = 0; l < levels; ++l) {
+        uint32_t le = std::max(1u, edge >> l);
+        lvl_edge[l] = le;
+        if (mf.compressed) {
+            uint32_t bw = std::max(1u, (le + 3u) / 4u);
+            lvl_pitch[l] = bw * mf.block_bytes;
+            lvl_off[l] = face_data_bytes;
+            face_data_bytes += lvl_pitch[l] * bw;
+        } else {
+            lvl_pitch[l] = le * mf.bpp;
+            if (l == 0) {
+                lvl_off[0] = 0;
+                face_data_bytes = lvl_pitch[0] * le;
+            }
+        }
+    }
+    uint32_t face_size = (face_data_bytes + 127u) & ~127u;
+    // Extra tail space for uncompressed mip levels >= 1 so LockRect(face, mip>=1) never aliases level 0
+    uint32_t extra_per_face = 0;
+    if (!mf.compressed && levels > 1) {
+        for (uint32_t l = 1; l < levels; ++l) {
+            lvl_off[l] = extra_per_face;
+            extra_per_face += lvl_pitch[l] * lvl_edge[l];
+        }
+        extra_per_face = (extra_per_face + 127u) & ~127u;
+    }
+    uint32_t total_bytes = std::max(256u, face_size * 6u + extra_per_face * 6u);
+    uint32_t data_va = AllocContigSmart(total_bytes, 0x1000u, "CubeTex", edge, edge);
+    if (!data_va) return D3DERR_OUTOFVIDEOMEMORY;
+    std::memset(kernel::HostPtr(data_va), 0, total_bytes);
+
+    uint32_t hdr = mem::AllocSystem(24);
+    uint32_t le_log2 = Log2U32(edge) & 0xFu;
+    W32(hdr + 0, 0x00040001u);  // D3DCOMMON_TYPE_TEXTURE
+    W32(hdr + 4, mem::PhysicalFromVirtual(data_va));
+    W32(hdr + 8, 0);
+    // bit 2 (0x04) = cubemap, dims=2 (0x20), size=0 -> pow2 cube layout read natively by gpu::Describe()
+    W32(hdr + 12, 0x00000025u | (mf.xbox_fmt << 8) | (hdr_levels << 16) | (le_log2 << 20) | (le_log2 << 24));
+    W32(hdr + 16, 0);
+    W32(hdr + 20, 0);
+
     auto tex = std::make_unique<PcTexture>();
     tex->id = AllocTexId();
+    tex->hdr_va = hdr;
+    tex->data_va = data_va;
     tex->width = edge;
     tex->height = edge;
     tex->levels = levels;
     tex->pc_fmt = pc_fmt;
     tex->xbox_fmt = mf.xbox_fmt;
+    tex->pitch = lvl_pitch[0];
     tex->usage = usage;
     tex->pool = pool;
     tex->compressed = mf.compressed;
+    tex->pow2_mip = true;
     tex->is_cube = true;
     tex->level_surf_ids.reserve(6u * levels);
-    // Allocate 6 faces x mip levels cleanly so Cube_LockRect(face, level) gets real writable surfaces
     for (uint32_t face = 0; face < 6; ++face) {
         for (uint32_t l = 0; l < levels; ++l) {
-            uint32_t le = std::max(1u, edge >> l);
-            auto* s = CreateSurfaceObj(le, le, pc_fmt, usage, pool, 0, 0, tex->id, l);
+            uint32_t surf_va = (mf.compressed || l == 0)
+                                   ? (data_va + face * face_size + lvl_off[l])
+                                   : (data_va + 6u * face_size + face * extra_per_face + lvl_off[l]);
+            auto* s = CreateSurfaceObj(lvl_edge[l], lvl_edge[l], pc_fmt, usage, pool,
+                                       surf_va, lvl_pitch[l], tex->id, l);
             if (!s) return D3DERR_OUTOFVIDEOMEMORY;
-            if (face == 0 && l == 0) {
-                tex->hdr_va = s->hdr_va;
-                tex->data_va = s->data_va;
-                tex->pitch = s->pitch;
-            }
             tex->level_surf_ids.push_back(s->id);
         }
     }
@@ -1974,7 +2032,24 @@ WIN32_STDCALL(Dev_CreateVertexShader, 5) {
     }
     g_vshaders[handle] = vs;
     W32(out_h, handle);
-    LOGI("win32/d3d8: CreateVertexShader -> 0x%X (tokens=%zu)", handle, vs->program.size());
+    if (!vs->program.empty()) {
+        uint16_t regs = 0;
+        uint64_t decode = 0;
+        for (int r = 0; r < 16; ++r) {
+            uint32_t t = vs->inputs[r].type;
+            if (!t || t == 0x02u) continue;
+            regs |= uint16_t(1u << r);
+            if (t == 0x25u || t == 0x45u) decode |= uint64_t(gpu::kDecodeInt) << (r * 4);
+        }
+        std::string src = gpu::VertexProgramHlsl(vs->program, regs, decode);
+        uint64_t seed = gpu::Hash("main", 4, 1);
+        uint64_t hash = gpu::Hash(src.data(), src.size(), seed);
+        br::shader::PrecompileAsync(std::move(src), "main", br::shader::Stage::Vertex, hash);
+    }
+    static uint32_t s_vs_logs = 0;
+    if (++s_vs_logs <= 8) {
+        LOGI("win32/d3d8: CreateVertexShader -> 0x%X (tokens=%zu)", handle, vs->program.size());
+    }
     return D3D_OK;
 }
 
@@ -2092,8 +2167,34 @@ WIN32_STDCALL(Dev_CreatePixelShader, 3) {
     ps->pc_hash = gpu::Hash(ps->pc_bytecode.data(), ps->pc_bytecode.size() * 4) | 1ull;
     g_pshaders[ps->handle] = ps;
     W32(out_h, ps->handle);
-    LOGI("win32/d3d8: CreatePixelShader -> %u (ver=0x%08X tokens=%zu)",
-         ps->handle, ps->pc_bytecode.empty() ? 0u : ps->pc_bytecode[0], ps->pc_bytecode.size());
+    if (!ps->pc_bytecode.empty()) {
+        // Pre-warm the common 2D-texture variant (and stage-3 cubemap flashlight variant if used)
+        // in the background during loading so first gameplay draw doesn't stall glslang.
+        auto prewarm_ps = [&](bool stage3_cube) {
+            gpu::PixelKey pk{};
+            pk.programmable = 1;
+            pk.pc_ps_hash = ps->pc_hash;
+            for (int i = 0; i < 4; ++i) pk.tex[i].kind = (i == 3 && stage3_cube) ? gpu::kTexCube : gpu::kTex2D;
+            std::string src = gpu::PcPixelHlsl(pk, ps->pc_bytecode);
+            uint64_t seed = gpu::Hash("main", 4, 2);
+            uint64_t hash = gpu::Hash(src.data(), src.size(), seed);
+            br::shader::PrecompileAsync(std::move(src), "main", br::shader::Stage::Pixel, hash);
+        };
+        prewarm_ps(false);
+        bool uses_t3 = false;
+        for (size_t i = 1; i + 1 < ps->pc_bytecode.size(); ++i) {
+            if ((ps->pc_bytecode[i] & 0xFFFFu) == 66u && (ps->pc_bytecode[i + 1] & 3u) == 3u) {
+                uses_t3 = true;
+                break;
+            }
+        }
+        if (uses_t3) prewarm_ps(true);
+    }
+    static uint32_t s_ps_logs = 0;
+    if (++s_ps_logs <= 8) {
+        LOGI("win32/d3d8: CreatePixelShader -> %u (ver=0x%08X tokens=%zu)",
+             ps->handle, ps->pc_bytecode.empty() ? 0u : ps->pc_bytecode[0], ps->pc_bytecode.size());
+    }
     return D3D_OK;
 }
 

@@ -936,13 +936,19 @@ WIN32_STDCALL(OutputDebugStringA, 1) { LOGI("sh3: %s", ReadCString(a[0]).c_str()
 
 WIN32_STDCALL(GetModuleHandleA, 1) { return a[0] ? g_pe_base : g_pe_base; }
 WIN32_STDCALL(LoadLibraryA, 1) {
-    LOGI("win32: LoadLibraryA('%s')", ReadCString(a[0]).c_str());
+    static std::atomic<uint32_t> s_ll_logs{0};
+    if (s_ll_logs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+        LOGI("win32: LoadLibraryA('%s')", ReadCString(a[0]).c_str());
+    }
     return 0x10000000u;
 }
 WIN32_STDCALL(FreeLibrary, 1) { return 1u; }
 WIN32_STDCALL(GetProcAddress, 2) {
     std::string fn = ReadCString(a[1]);
-    LOGI("win32: GetProcAddress('%s')", fn.c_str());
+    static std::atomic<uint32_t> s_gpa_logs{0};
+    if (s_gpa_logs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+        LOGI("win32: GetProcAddress('%s')", fn.c_str());
+    }
     for (auto& [k, v] : g_imports) {
         if (k.sym == fn) return dispatch::HostThunk(v);
     }

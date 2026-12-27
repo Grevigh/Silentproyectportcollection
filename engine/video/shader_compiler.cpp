@@ -1,10 +1,14 @@
 #include "video/shader_compiler.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <mutex>
-#include <regex>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ResourceLimits.h>
@@ -17,15 +21,59 @@ namespace br::shader {
 namespace {
 std::filesystem::path g_cache_dir;
 std::mutex g_compile_mutex;
-constexpr uint32_t kCacheRevision = 5;
+std::mutex g_mem_mutex;
+std::unordered_map<uint64_t, std::vector<uint32_t>> g_mem_cache;
+std::atomic<bool> g_initialized{false};
+constexpr uint32_t kCacheRevision = 6;
+
+struct PrecompileJob {
+    std::string hlsl;
+    std::string entry;
+    Stage stage;
+    uint64_t hash;
+};
+std::mutex g_pre_mutex;
+std::condition_variable g_pre_cv;
+std::deque<PrecompileJob> g_pre_queue;
+std::unordered_set<uint64_t> g_pre_seen;
+bool g_pre_started = false;
 
 std::string PatchHlslForGlslang(const std::string& hlsl) {
-    std::string out = hlsl;
-    for (size_t pos; (pos = out.find("1.#INF")) != std::string::npos;) {
-        out.replace(pos, 6, "asfloat(0x7F800000u)");
+    std::string out;
+    out.reserve(hlsl.size() + 256);
+    size_t pos = 0;
+    const size_t n = hlsl.size();
+    while (pos < n) {
+        size_t eol = hlsl.find('\n', pos);
+        if (eol == std::string::npos) eol = n;
+        size_t line_len = eol - pos;
+        // Fast replacement for "    <type> v<M> : ATTR<N>;" without std::regex overhead
+        size_t attr_pos = hlsl.find(" : ATTR", pos);
+        if (attr_pos != std::string::npos && attr_pos < eol) {
+            size_t num_start = attr_pos + 7;
+            size_t num_end = num_start;
+            while (num_end < eol && hlsl[num_end] >= '0' && hlsl[num_end] <= '9') ++num_end;
+            if (num_end > num_start && num_end < eol && hlsl[num_end] == ';') {
+                size_t indent_end = pos;
+                while (indent_end < attr_pos && (hlsl[indent_end] == ' ' || hlsl[indent_end] == '\t')) ++indent_end;
+                out.append(hlsl, pos, indent_end - pos);
+                out.append("[[vk::location(");
+                out.append(hlsl, num_start, num_end - num_start);
+                out.append(")]] ");
+                out.append(hlsl, indent_end, line_len - (indent_end - pos));
+            } else {
+                out.append(hlsl, pos, line_len);
+            }
+        } else {
+            out.append(hlsl, pos, line_len);
+        }
+        if (eol < n) out.push_back('\n');
+        pos = eol + 1;
     }
-    static const std::regex attr_rx(R"((\n[ \t]*)(\w+ v\d+ : ATTR(\d+);))");
-    return std::regex_replace(out, attr_rx, "$1[[vk::location($3)]] $2");
+    for (size_t p = 0; (p = out.find("1.#INF", p)) != std::string::npos; p += 20) {
+        out.replace(p, 6, "asfloat(0x7F800000u)");
+    }
+    return out;
 }
 
 std::filesystem::path CacheFile(uint64_t hash) {
@@ -35,6 +83,14 @@ std::filesystem::path CacheFile(uint64_t hash) {
 }
 
 bool LoadCached(uint64_t hash, std::vector<uint32_t>& spirv) {
+    {
+        std::lock_guard<std::mutex> lk(g_mem_mutex);
+        auto it = g_mem_cache.find(hash);
+        if (it != g_mem_cache.end()) {
+            spirv = it->second;
+            return true;
+        }
+    }
     if (g_cache_dir.empty()) return false;
     std::ifstream in(CacheFile(hash), std::ios::binary | std::ios::ate);
     if (!in) return false;
@@ -42,11 +98,21 @@ bool LoadCached(uint64_t hash, std::vector<uint32_t>& spirv) {
     if (bytes <= 0 || (bytes % 4) != 0) return false;
     spirv.resize(static_cast<size_t>(bytes) / 4);
     in.seekg(0);
-    return bool(in.read(reinterpret_cast<char*>(spirv.data()), bytes));
+    if (!in.read(reinterpret_cast<char*>(spirv.data()), bytes)) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_mem_mutex);
+        g_mem_cache.emplace(hash, spirv);
+    }
+    return true;
 }
 
 void SaveCached(uint64_t hash, const std::vector<uint32_t>& spirv) {
-    if (g_cache_dir.empty() || spirv.empty()) return;
+    if (spirv.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_mem_mutex);
+        g_mem_cache[hash] = spirv;
+    }
+    if (g_cache_dir.empty()) return;
     std::filesystem::path target = CacheFile(hash);
     std::vector<uint32_t> copy = spirv;
     // Write SPIR-V disk cache asynchronously so new shaders never stall the render thread on Android flash I/O
@@ -62,6 +128,26 @@ void SaveCached(uint64_t hash, const std::vector<uint32_t>& spirv) {
         std::filesystem::rename(tmp, target, ec);
     }).detach();
 }
+
+void PrecompileWorker() {
+    std::vector<uint32_t> spirv;
+    for (;;) {
+        PrecompileJob job;
+        {
+            std::unique_lock<std::mutex> lk(g_pre_mutex);
+            g_pre_cv.wait(lk, [] { return !g_pre_queue.empty(); });
+            job = std::move(g_pre_queue.front());
+            g_pre_queue.pop_front();
+        }
+        if (!g_initialized.load(std::memory_order_acquire)) continue;
+        // Skip fast if already compiled in memory or on disk
+        if (!LoadCached(job.hash, spirv)) {
+            Compile(job.hlsl, job.entry.c_str(), job.stage, job.hash, spirv);
+        }
+        // Yield slightly so background pre-warming never starves the game/render threads on mobile cores
+        std::this_thread::yield();
+    }
+}
 }  // namespace
 
 void Init(const std::filesystem::path& cache_dir) {
@@ -70,13 +156,40 @@ void Init(const std::filesystem::path& cache_dir) {
     std::error_code ec;
     std::filesystem::create_directories(cache_dir, ec);
     g_cache_dir = ec ? std::filesystem::path() : cache_dir;
+    g_initialized.store(true, std::memory_order_release);
     LOGI("shader: SPIR-V disk cache at %s", g_cache_dir.string().c_str());
+}
+
+void PrecompileAsync(std::string hlsl, const char* entry, Stage stage, uint64_t hash) {
+    if (!g_initialized.load(std::memory_order_acquire) || hlsl.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_mem_mutex);
+        if (g_mem_cache.find(hash) != g_mem_cache.end()) return;
+    }
+    std::lock_guard<std::mutex> lk(g_pre_mutex);
+    if (!g_pre_seen.insert(hash).second) return;
+    if (g_pre_queue.size() >= 256) return;
+    g_pre_queue.push_back({std::move(hlsl), entry ? entry : "main", stage, hash});
+    if (!g_pre_started) {
+        g_pre_started = true;
+        std::thread(PrecompileWorker).detach();
+    }
+    g_pre_cv.notify_one();
 }
 
 bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t hash, std::vector<uint32_t>& spirv) {
     if (LoadCached(hash, spirv)) return true;
 
     std::lock_guard<std::mutex> lk(g_compile_mutex);
+    // Re-check RAM cache after acquiring compile lock in case the background worker just finished it!
+    {
+        std::lock_guard<std::mutex> mlk(g_mem_mutex);
+        auto it = g_mem_cache.find(hash);
+        if (it != g_mem_cache.end()) {
+            spirv = it->second;
+            return true;
+        }
+    }
     EShLanguage lang = (stage == Stage::Vertex) ? EShLangVertex : EShLangFragment;
     std::string patched = PatchHlslForGlslang(hlsl);
     const char* src = patched.c_str();

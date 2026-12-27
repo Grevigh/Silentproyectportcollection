@@ -107,6 +107,7 @@ public final class LauncherActivity extends Activity {
 
     private AlertDialog permissionDialog;
     private AlertDialog helpDialog;
+    private AlertDialog aboutDialog;
     private AlertDialog updateDialog;
     private TextView updateBadgeBtn;
     private UpdateChecker.ReleaseInfo availableUpdate;
@@ -309,7 +310,7 @@ public final class LauncherActivity extends Activity {
         // 2. Minimal Vertical List Mode
         buildVerticalMode();
 
-        // 3. Minimal top-right corner controls: small BG + (?) Help circles (zero bar clutter)
+        // 3. Minimal top-right corner controls: small BG + (i) About + (?) Help circles (zero bar clutter)
         LinearLayout cornerRow = new LinearLayout(this);
         cornerRow.setOrientation(LinearLayout.HORIZONTAL);
         cornerRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -329,6 +330,22 @@ public final class LauncherActivity extends Activity {
         LinearLayout.LayoutParams bgLp = new LinearLayout.LayoutParams(dp(34), dp(34));
         bgLp.rightMargin = dp(8);
         cornerRow.addView(bgBtn, bgLp);
+
+        TextView aboutBtn = new TextView(this);
+        aboutBtn.setText("i");
+        aboutBtn.setTextSize(14f);
+        aboutBtn.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
+        aboutBtn.setTextColor(0xD8F8FAFC);
+        aboutBtn.setGravity(Gravity.CENTER);
+        GradientDrawable aboutCircle = new GradientDrawable();
+        aboutCircle.setShape(GradientDrawable.OVAL);
+        aboutCircle.setColor(0x800B0E14);
+        aboutCircle.setStroke(dp(1), 0x40FFFFFF);
+        aboutBtn.setBackground(aboutCircle);
+        aboutBtn.setOnClickListener(v -> showAboutDialog());
+        LinearLayout.LayoutParams aboutLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        aboutLp.rightMargin = dp(8);
+        cornerRow.addView(aboutBtn, aboutLp);
 
         TextView helpBtn = new TextView(this);
         helpBtn.setText("?");
@@ -434,9 +451,12 @@ public final class LauncherActivity extends Activity {
         dockTitleView.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
         dockTitleView.setTextColor(0xFFF8FAFC);
         dockTitleView.setLetterSpacing(0.16f);
+        dockTitleView.setSingleLine(true);
+        dockTitleView.setMaxLines(1);
         dockTitleView.setGravity(Gravity.CENTER);
         dockTitleView.setShadowLayer(8f, 0f, 2f, 0xCC000000);
-        carouselDock.addView(dockTitleView);
+        carouselDock.addView(dockTitleView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         dockPlayButton = makePlayButton();
         dockPlayButton.setOnClickListener(v -> launchSelectedGame());
@@ -706,6 +726,103 @@ public final class LauncherActivity extends Activity {
         }
         dlg.show();
         helpDialog = dlg;
+    }
+
+    // =========================================================================
+    // About Dialog (Maintainer, Engine Architecture, Tools & Credits)
+    // =========================================================================
+
+    private void showAboutDialog() {
+        if (aboutDialog != null && aboutDialog.isShowing()) return;
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(16), dp(20), dp(14));
+        GradientDrawable boxBg = new GradientDrawable();
+        boxBg.setColor(0xF50D1017);
+        boxBg.setCornerRadius(dp(14));
+        boxBg.setStroke(dp(1), 0x44FFFFFF);
+        scroll.setBackground(boxBg);
+        scroll.addView(box);
+
+        TextView head = new TextView(this);
+        head.setText("SILENT HILL COLLECTION");
+        head.setTextSize(15f);
+        head.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
+        head.setTextColor(0xFFF8FAFC);
+        head.setLetterSpacing(0.10f);
+        box.addView(head);
+
+        String curVer = UpdateChecker.getInstalledVersionName(this);
+        TextView sub = new TextView(this);
+        sub.setText("v" + curVer + "  \u00B7  Native ARM64 Static Recompilation (Vulkan 1.1+)");
+        sub.setTextSize(11f);
+        sub.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        sub.setTextColor(0xFFFCA5A5);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(3);
+        box.addView(sub, subLp);
+
+        TextView body = new TextView(this);
+        body.setText(
+                "\nMaintainer\n"
+                + "  \u2022 carmenesatar\n\n"
+                + "Included Games (No Emulator / No JIT / No BIOS)\n"
+                + "  \u2022 Silent Hill 2: Restless Dreams (Xbox XDK 3925)\n"
+                + "  \u2022 Silent Hill 3 (Windows PC PE32 / Direct3D 8)\n"
+                + "  \u2022 Silent Hill 4: The Room (Xbox XDK 5849)\n\n"
+                + "Tools & Technologies\n"
+                + "  \u2022 xbe_recomp (C++20 + Zydis) — Unified XBE & PE32 x86\u2192ARM64 Recompiler\n"
+                + "  \u2022 Vulkan 1.1+ & KhronosGroup/glslang — Unified GPU & HLSL\u2192SPIR-V\n"
+                + "  \u2022 SDL3 — Android Windowing, Gamepad API & 48 kHz Audio\n"
+                + "  \u2022 Android NDK r28 (Clang 19 · PGO + ThinLTO · 16 KB aligned)\n\n"
+                + "Credits\n"
+                + "  \u2022 Konami / Team Silent — Original creators of Silent Hill 2, 3 & 4\n"
+                + "  \u2022 License: GNU GPL-3.0"
+        );
+        body.setTextSize(11.5f);
+        body.setTextColor(0xFFD1D5DB);
+        body.setLineSpacing(dp(1.5f), 1.0f);
+        box.addView(body);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actLp.topMargin = dp(14);
+        box.addView(actions, actLp);
+
+        actions.addView(makeSmallActionBtn("GitHub", 0xFF1F2937, v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://github.com/luhaouyu/SilentHillCollection")));
+            } catch (Throwable ignored) {}
+        }));
+
+        View sp1 = new View(this);
+        actions.addView(sp1, new LinearLayout.LayoutParams(dp(8), 1));
+
+        actions.addView(makeSmallActionBtn("Cek Update", 0xFF1F2937, v -> {
+            if (aboutDialog != null) aboutDialog.dismiss();
+            checkForUpdates(true);
+        }));
+
+        View sp2 = new View(this);
+        actions.addView(sp2, new LinearLayout.LayoutParams(dp(8), 1));
+
+        actions.addView(makeSmallActionBtn("Tutup", 0xFF991B1B, v -> {
+            if (aboutDialog != null) aboutDialog.dismiss();
+        }));
+
+        AlertDialog dlg = new AlertDialog.Builder(this).setView(scroll).create();
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        }
+        dlg.show();
+        aboutDialog = dlg;
     }
 
     // =========================================================================
