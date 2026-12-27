@@ -1,6 +1,7 @@
 #include "video/shader_compiler.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -24,7 +25,8 @@ std::mutex g_compile_mutex;
 std::mutex g_mem_mutex;
 std::unordered_map<uint64_t, std::vector<uint32_t>> g_mem_cache;
 std::atomic<bool> g_initialized{false};
-constexpr uint32_t kCacheRevision = 6;
+std::atomic<int> g_fg_waiters{0};
+constexpr uint32_t kCacheRevision = 7;
 
 struct PrecompileJob {
     std::string hlsl;
@@ -129,59 +131,9 @@ void SaveCached(uint64_t hash, const std::vector<uint32_t>& spirv) {
     }).detach();
 }
 
-void PrecompileWorker() {
-    std::vector<uint32_t> spirv;
-    for (;;) {
-        PrecompileJob job;
-        {
-            std::unique_lock<std::mutex> lk(g_pre_mutex);
-            g_pre_cv.wait(lk, [] { return !g_pre_queue.empty(); });
-            job = std::move(g_pre_queue.front());
-            g_pre_queue.pop_front();
-        }
-        if (!g_initialized.load(std::memory_order_acquire)) continue;
-        // Skip fast if already compiled in memory or on disk
-        if (!LoadCached(job.hash, spirv)) {
-            Compile(job.hlsl, job.entry.c_str(), job.stage, job.hash, spirv);
-        }
-        // Yield slightly so background pre-warming never starves the game/render threads on mobile cores
-        std::this_thread::yield();
-    }
-}
-}  // namespace
-
-void Init(const std::filesystem::path& cache_dir) {
-    std::lock_guard<std::mutex> lk(g_compile_mutex);
-    glslang::InitializeProcess();
-    std::error_code ec;
-    std::filesystem::create_directories(cache_dir, ec);
-    g_cache_dir = ec ? std::filesystem::path() : cache_dir;
-    g_initialized.store(true, std::memory_order_release);
-    LOGI("shader: SPIR-V disk cache at %s", g_cache_dir.string().c_str());
-}
-
-void PrecompileAsync(std::string hlsl, const char* entry, Stage stage, uint64_t hash) {
-    if (!g_initialized.load(std::memory_order_acquire) || hlsl.empty()) return;
-    {
-        std::lock_guard<std::mutex> lk(g_mem_mutex);
-        if (g_mem_cache.find(hash) != g_mem_cache.end()) return;
-    }
-    std::lock_guard<std::mutex> lk(g_pre_mutex);
-    if (!g_pre_seen.insert(hash).second) return;
-    if (g_pre_queue.size() >= 256) return;
-    g_pre_queue.push_back({std::move(hlsl), entry ? entry : "main", stage, hash});
-    if (!g_pre_started) {
-        g_pre_started = true;
-        std::thread(PrecompileWorker).detach();
-    }
-    g_pre_cv.notify_one();
-}
-
-bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t hash, std::vector<uint32_t>& spirv) {
-    if (LoadCached(hash, spirv)) return true;
-
-    std::lock_guard<std::mutex> lk(g_compile_mutex);
-    // Re-check RAM cache after acquiring compile lock in case the background worker just finished it!
+bool CompileLocked(const std::string& hlsl, const char* entry, Stage stage, uint64_t hash,
+                   std::vector<uint32_t>& spirv) {
+    // Re-check RAM cache after acquiring compile lock in case another thread just finished it
     {
         std::lock_guard<std::mutex> mlk(g_mem_mutex);
         auto it = g_mem_cache.find(hash);
@@ -228,6 +180,71 @@ bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t h
     if (spirv.empty()) return false;
     SaveCached(hash, spirv);
     return true;
+}
+
+void PrecompileWorker() {
+    std::vector<uint32_t> spirv;
+    for (;;) {
+        PrecompileJob job;
+        {
+            std::unique_lock<std::mutex> lk(g_pre_mutex);
+            g_pre_cv.wait(lk, [] { return !g_pre_queue.empty(); });
+            job = std::move(g_pre_queue.front());
+            g_pre_queue.pop_front();
+        }
+        if (!g_initialized.load(std::memory_order_acquire)) continue;
+        // Back off immediately whenever the render thread needs glslang so background pre-warming
+        // never blocks foreground shader compilation or steals mobile CPU cycles during heavy frames.
+        while (g_fg_waiters.load(std::memory_order_acquire) > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!LoadCached(job.hash, spirv)) {
+            std::lock_guard<std::mutex> lk(g_compile_mutex);
+            CompileLocked(job.hlsl, job.entry.c_str(), job.stage, job.hash, spirv);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+}
+}  // namespace
+
+void Init(const std::filesystem::path& cache_dir) {
+    std::lock_guard<std::mutex> lk(g_compile_mutex);
+    glslang::InitializeProcess();
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir, ec);
+    g_cache_dir = ec ? std::filesystem::path() : cache_dir;
+    g_initialized.store(true, std::memory_order_release);
+    LOGI("shader: SPIR-V disk cache at %s", g_cache_dir.string().c_str());
+}
+
+void PrecompileAsync(std::string hlsl, const char* entry, Stage stage, uint64_t hash) {
+    if (!g_initialized.load(std::memory_order_acquire) || hlsl.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_mem_mutex);
+        if (g_mem_cache.find(hash) != g_mem_cache.end()) return;
+    }
+    std::lock_guard<std::mutex> lk(g_pre_mutex);
+    if (!g_pre_seen.insert(hash).second) return;
+    if (g_pre_queue.size() >= 128) return;
+    g_pre_queue.push_back({std::move(hlsl), entry ? entry : "main", stage, hash});
+    if (!g_pre_started) {
+        g_pre_started = true;
+        std::thread(PrecompileWorker).detach();
+    }
+    g_pre_cv.notify_one();
+}
+
+bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t hash, std::vector<uint32_t>& spirv) {
+    if (LoadCached(hash, spirv)) return true;
+
+    g_fg_waiters.fetch_add(1, std::memory_order_acq_rel);
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(g_compile_mutex);
+        ok = CompileLocked(hlsl, entry, stage, hash, spirv);
+    }
+    g_fg_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    return ok;
 }
 
 }  // namespace br::shader

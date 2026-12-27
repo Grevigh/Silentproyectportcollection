@@ -3556,7 +3556,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // and force a full-screen DRAM flush/reload on Mali/Adreno! (Only skip if depth is being sampled as texture.)
     if (!ds && rt && rendering_ && rend_color_ == &rt->img && rend_depth_ && s.zs.header) {
         Target* cur_ds = FindTarget(s.zs, true);
-        if (cur_ds && &cur_ds->img == rend_depth_ && cur_ds->w == rt->w && cur_ds->h == rt->h) {
+        if (cur_ds && &cur_ds->img == rend_depth_ && cur_ds->w >= rt->w && cur_ds->h >= rt->h) {
             bool zs_sampled = false;
             for (uint32_t tex_hdr : s.textures) {
                 if (tex_hdr && mem::VirtualFromPhysical(kernel::R32(tex_hdr + 4)) == cur_ds->data) {
@@ -3567,7 +3567,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             if (!zs_sampled) ds = cur_ds;
         }
     }
-    if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
+    // Direct3D 8 allows attaching a depth/stencil buffer that is larger than or equal to the render target
+    // (Vulkan permits larger attachments as long as attachment >= renderArea = rt size).
+    if (rt && ds && (ds->w < rt->w || ds->h < rt->h)) ds = nullptr;
     if (!rt && !ds) return;
     if (rt && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
     // the game's 2D is drawn narrower than a wide frame (Flatten): menus drawn over the last frame without a clear

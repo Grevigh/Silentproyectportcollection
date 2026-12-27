@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -288,9 +289,13 @@ struct PcBuffer {
 };
 
 struct StateBlock {
-    gpu::State state;
-    std::array<uint32_t, 256> pc_rs{};
-    std::array<std::array<uint32_t, 32>, 8> pc_tss{};
+    std::vector<std::pair<uint32_t, uint32_t>> rs_ops;
+    std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> tss_ops;
+    std::vector<std::pair<uint32_t, uint32_t>> tex_ops;
+    bool has_vs = false;
+    uint32_t vs_handle = 0;
+    bool has_ps = false;
+    uint32_t ps_handle = 0;
 };
 
 std::recursive_mutex g_d3d_lock;
@@ -1811,11 +1816,15 @@ WIN32_STDCALL(Dev_GetLightEnable, 3) {
 WIN32_STDCALL(Dev_SetRenderState, 3) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t rs = a[1], v = a[2];
-    if (!g_recording_sb && rs < g_pc_rs.size()) {
+    if (g_recording_sb) {
+        g_rec_sb.rs_ops.emplace_back(rs, v);
+        return D3D_OK;
+    }
+    if (rs < g_pc_rs.size()) {
         if (g_pc_rs_set[rs] && g_pc_rs[rs] == v) return D3D_OK;
         g_pc_rs_set[rs] = 1;
     }
-    ApplyPcRenderState(g_recording_sb ? g_rec_sb.state : g_state, rs, v);
+    ApplyPcRenderState(g_state, rs, v);
     return D3D_OK;
 }
 WIN32_STDCALL(Dev_GetRenderState, 3) {
@@ -1827,16 +1836,15 @@ WIN32_STDCALL(Dev_GetRenderState, 3) {
 WIN32_STDCALL(Dev_BeginStateBlock, 1) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     g_recording_sb = true;
-    g_rec_sb.state = g_state;
-    g_rec_sb.pc_rs = g_pc_rs;
-    g_rec_sb.pc_tss = g_pc_tss;
+    g_rec_sb = StateBlock{};
     return D3D_OK;
 }
 WIN32_STDCALL(Dev_EndStateBlock, 2) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     g_recording_sb = false;
     uint32_t h = g_next_sb_handle++;
-    g_state_blocks[h] = g_rec_sb;
+    g_state_blocks[h] = std::move(g_rec_sb);
+    g_rec_sb = StateBlock{};
     if (a[1]) W32(a[1], h);
     return D3D_OK;
 }
@@ -1844,17 +1852,46 @@ WIN32_STDCALL(Dev_ApplyStateBlock, 2) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     auto it = g_state_blocks.find(a[1]);
     if (it != g_state_blocks.end()) {
-        // Keep current RT/ZS/viewport/streams/textures unless captured
-        auto rt = g_state.rt, zs = g_state.zs;
-        auto vp = g_state.viewport;
-        g_state = it->second.state;
-        g_state.rt = rt;
-        g_state.zs = zs;
-        g_state.viewport = vp;
-        g_pc_rs = it->second.pc_rs;
-        g_pc_tss = it->second.pc_tss;
-        g_pc_rs_set.fill(0);
-        for (auto& st : g_pc_tss_set) st.fill(0);
+        const auto& sb = it->second;
+        for (const auto& [rs, v] : sb.rs_ops) {
+            if (rs < g_pc_rs.size()) g_pc_rs_set[rs] = 1;
+            ApplyPcRenderState(g_state, rs, v);
+        }
+        for (const auto& [st, ty, val] : sb.tss_ops) {
+            if (st < 8 && ty < 32) g_pc_tss_set[st][ty] = 1;
+            ApplyPcTexStageState(g_state, st, ty, val);
+        }
+        for (const auto& [st, tex_com] : sb.tex_ops) {
+            if (st < 8) g_bound_tex_com[st] = tex_com;
+            if (st < 4) {
+                auto* t = FindTexture(tex_com);
+                g_state.textures[st] = t ? t->hdr_va : 0;
+            }
+        }
+        if (sb.has_vs) {
+            uint32_t h = sb.vs_handle;
+            g_state.vs_handle = h;
+            if (h & 1u) {
+                auto vit = g_vshaders.find(h);
+                g_state.vs = (vit != g_vshaders.end()) ? vit->second : nullptr;
+                if (g_state.vs) {
+                    for (const auto& c : g_state.vs->constants) {
+                        if (c.first < 96) g_state.vsc[c.first + 96] = c.second;
+                    }
+                }
+            } else {
+                g_state.vs.reset();
+            }
+        }
+        if (sb.has_ps) {
+            uint32_t h = sb.ps_handle;
+            if (!h) {
+                g_state.ps.reset();
+            } else {
+                auto pit = g_pshaders.find(h);
+                g_state.ps = (pit != g_pshaders.end()) ? pit->second : nullptr;
+            }
+        }
     }
     return D3D_OK;
 }
@@ -1862,9 +1899,18 @@ WIN32_STDCALL(Dev_CaptureStateBlock, 2) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     auto it = g_state_blocks.find(a[1]);
     if (it != g_state_blocks.end()) {
-        it->second.state = g_state;
-        it->second.pc_rs = g_pc_rs;
-        it->second.pc_tss = g_pc_tss;
+        auto& sb = it->second;
+        for (auto& [rs, v] : sb.rs_ops) {
+            if (rs < g_pc_rs.size()) v = g_pc_rs[rs];
+        }
+        for (auto& [st, ty, val] : sb.tss_ops) {
+            if (st < 8 && ty < 32) val = g_pc_tss[st][ty];
+        }
+        for (auto& [st, tex_com] : sb.tex_ops) {
+            if (st < 8) tex_com = g_bound_tex_com[st];
+        }
+        if (sb.has_vs) sb.vs_handle = g_state.vs_handle;
+        if (sb.has_ps) sb.ps_handle = g_state.ps ? g_state.ps->handle : 0u;
     }
     return D3D_OK;
 }
@@ -1875,8 +1921,29 @@ WIN32_STDCALL(Dev_DeleteStateBlock, 2) {
 }
 WIN32_STDCALL(Dev_CreateStateBlock, 3) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    uint32_t sb_type = a[1];  // 1=ALL, 2=PIXELSTATE, 3=VERTEXSTATE
+    StateBlock sb;
+    for (uint32_t rs = 0; rs < g_pc_rs.size(); ++rs) {
+        if (g_pc_rs_set[rs]) sb.rs_ops.emplace_back(rs, g_pc_rs[rs]);
+    }
+    if (sb_type == 1 || sb_type == 2) {
+        for (uint32_t st = 0; st < 8; ++st) {
+            for (uint32_t ty = 0; ty < 32; ++ty) {
+                if (g_pc_tss_set[st][ty]) sb.tss_ops.emplace_back(st, ty, g_pc_tss[st][ty]);
+            }
+        }
+        sb.has_ps = true;
+        sb.ps_handle = g_state.ps ? g_state.ps->handle : 0u;
+    }
+    if (sb_type == 1) {
+        for (uint32_t st = 0; st < 8; ++st) sb.tex_ops.emplace_back(st, g_bound_tex_com[st]);
+    }
+    if (sb_type == 1 || sb_type == 3) {
+        sb.has_vs = true;
+        sb.vs_handle = g_state.vs_handle;
+    }
     uint32_t h = g_next_sb_handle++;
-    g_state_blocks[h] = {g_state, g_pc_rs, g_pc_tss};
+    g_state_blocks[h] = std::move(sb);
     if (a[2]) W32(a[2], h);
     return D3D_OK;
 }
@@ -1893,6 +1960,10 @@ WIN32_STDCALL(Dev_GetTexture, 3) {
 WIN32_STDCALL(Dev_SetTexture, 3) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t st = a[1], tex_com = a[2];
+    if (g_recording_sb) {
+        g_rec_sb.tex_ops.emplace_back(st, tex_com);
+        return D3D_OK;
+    }
     if (st < 8) {
         if (g_bound_tex_com[st] == tex_com) return D3D_OK;
         g_bound_tex_com[st] = tex_com;
@@ -1912,11 +1983,15 @@ WIN32_STDCALL(Dev_GetTextureStageState, 4) {
 WIN32_STDCALL(Dev_SetTextureStageState, 4) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t st = a[1], ty = a[2], val = a[3];
-    if (!g_recording_sb && st < 8 && ty < 32) {
+    if (g_recording_sb) {
+        g_rec_sb.tss_ops.emplace_back(st, ty, val);
+        return D3D_OK;
+    }
+    if (st < 8 && ty < 32) {
         if (g_pc_tss_set[st][ty] && g_pc_tss[st][ty] == val) return D3D_OK;
         g_pc_tss_set[st][ty] = 1;
     }
-    ApplyPcTexStageState(g_recording_sb ? g_rec_sb.state : g_state, st, ty, val);
+    ApplyPcTexStageState(g_state, st, ty, val);
     return D3D_OK;
 }
 
@@ -2032,20 +2107,6 @@ WIN32_STDCALL(Dev_CreateVertexShader, 5) {
     }
     g_vshaders[handle] = vs;
     W32(out_h, handle);
-    if (!vs->program.empty()) {
-        uint16_t regs = 0;
-        uint64_t decode = 0;
-        for (int r = 0; r < 16; ++r) {
-            uint32_t t = vs->inputs[r].type;
-            if (!t || t == 0x02u) continue;
-            regs |= uint16_t(1u << r);
-            if (t == 0x25u || t == 0x45u) decode |= uint64_t(gpu::kDecodeInt) << (r * 4);
-        }
-        std::string src = gpu::VertexProgramHlsl(vs->program, regs, decode);
-        uint64_t seed = gpu::Hash("main", 4, 1);
-        uint64_t hash = gpu::Hash(src.data(), src.size(), seed);
-        br::shader::PrecompileAsync(std::move(src), "main", br::shader::Stage::Vertex, hash);
-    }
     static uint32_t s_vs_logs = 0;
     if (++s_vs_logs <= 8) {
         LOGI("win32/d3d8: CreateVertexShader -> 0x%X (tokens=%zu)", handle, vs->program.size());
@@ -2056,6 +2117,11 @@ WIN32_STDCALL(Dev_CreateVertexShader, 5) {
 WIN32_STDCALL(Dev_SetVertexShader, 2) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t h = a[1];
+    if (g_recording_sb) {
+        g_rec_sb.has_vs = true;
+        g_rec_sb.vs_handle = h;
+        return D3D_OK;
+    }
     if (g_state.vs_handle == h) return D3D_OK;
     g_state.vs_handle = h;
     if (h & 1u) {
@@ -2201,6 +2267,11 @@ WIN32_STDCALL(Dev_CreatePixelShader, 3) {
 WIN32_STDCALL(Dev_SetPixelShader, 2) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t h = a[1];
+    if (g_recording_sb) {
+        g_rec_sb.has_ps = true;
+        g_rec_sb.ps_handle = h;
+        return D3D_OK;
+    }
     uint32_t cur = g_state.ps ? g_state.ps->handle : 0u;
     if (cur == h) return D3D_OK;
     if (!h) {

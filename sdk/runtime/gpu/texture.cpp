@@ -135,7 +135,12 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
             o[0] = o[1] = o[2] = o[3] = p[0];
             break;
         case 0x19: case 0x1F:
+#ifdef SH_GAME_SH3_PC
+            // Direct3D 8 PC D3DFMT_A8 samples (0, 0, 0, A)
+            o[0] = o[1] = o[2] = 0;
+#else
             o[0] = o[1] = o[2] = 255;
+#endif
             o[3] = p[0];
             break;
         case 0x1A: case 0x20:

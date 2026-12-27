@@ -1,8 +1,13 @@
 package com.shcollection.port;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -96,7 +101,27 @@ public final class UpdateChecker {
         final Handler mainHandler = new Handler(Looper.getMainLooper());
 
         Thread t = new Thread(() -> {
+            // 0. Fast preflight: verify OS granted INTERNET permission & device has active network
+            if (appCtx.checkSelfPermission(Manifest.permission.INTERNET) != PackageManager.PERMISSION_GRANTED) {
+                mainHandler.post(() -> callback.onError(
+                        "Izin INTERNET belum aktif di sistem — uninstall lalu install ulang APK atau aktifkan akses jaringan di Info Aplikasi."));
+                return;
+            }
+            try {
+                ConnectivityManager cm = (ConnectivityManager) appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    Network activeNet = cm.getActiveNetwork();
+                    NetworkCapabilities caps = activeNet != null ? cm.getNetworkCapabilities(activeNet) : null;
+                    if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        mainHandler.post(() -> callback.onError("Tidak ada koneksi internet aktif (Wi-Fi / Data seluler mati)."));
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
             String apiErr = null;
+            String webErr = null;
             ReleaseInfo info = null;
             String latestTag = null;
 
@@ -190,17 +215,38 @@ public final class UpdateChecker {
                             info = new ReleaseInfo(currentVer, tag, "Silent Hill Collection " + tag,
                                     notes, htmlUrl, apkUrl, 0L);
                         }
-                    } else if (apiErr == null) {
-                        apiErr = "Web HTTP " + code;
+                    } else {
+                        webErr = "Web HTTP " + code;
                     }
                 } catch (Throwable e2) {
-                    if (apiErr == null) {
-                        apiErr = e2.getClass().getSimpleName()
-                                + (e2.getMessage() != null ? ": " + e2.getMessage() : "");
-                    }
+                    webErr = e2.getClass().getSimpleName()
+                            + (e2.getMessage() != null ? ": " + e2.getMessage() : "");
                 } finally {
                     if (redir != null) redir.disconnect();
                 }
+            }
+
+            // 3. Diagnostic probe when DNS fails: test raw IP HTTPS (1.1.1.1) to distinguish
+            //    per-app OS firewall/network block vs ISP/Private DNS failure
+            if (info == null && apiErr != null && apiErr.contains("UnknownHostException")) {
+                HttpURLConnection probe = null;
+                try {
+                    probe = (HttpURLConnection) new URL("https://1.1.1.1/").openConnection();
+                    probe.setRequestMethod("HEAD");
+                    probe.setConnectTimeout(4000);
+                    probe.setReadTimeout(4000);
+                    probe.setInstanceFollowRedirects(false);
+                    int pcode = probe.getResponseCode();
+                    if (pcode > 0) {
+                        apiErr = "DNS gagal resolve github.com (cek Private DNS / AdGuard / ISP).";
+                    }
+                } catch (Throwable pe) {
+                    apiErr = "Akses internet aplikasi diblokir sistem/firewall (Info Aplikasi \u2192 Penggunaan Data / Jaringan Wi-Fi, atau uninstall lalu install ulang APK).";
+                } finally {
+                    if (probe != null) probe.disconnect();
+                }
+            } else if (info == null && apiErr != null && webErr != null && !apiErr.equals(webErr)) {
+                apiErr = apiErr + " | " + webErr;
             }
 
             if (info != null && latestTag != null) {
@@ -212,7 +258,7 @@ public final class UpdateChecker {
                     mainHandler.post(() -> callback.onUpToDate(currentVer, finalTag));
                 }
             } else {
-                final String errMsg = apiErr != null ? apiErr : "Network error";
+                final String errMsg = apiErr != null ? apiErr : (webErr != null ? webErr : "Network error");
                 mainHandler.post(() -> callback.onError(errMsg));
             }
         }, "SHC-UpdateCheck");
