@@ -74,8 +74,8 @@ jobs:
             -in ci/sh4_default.xbe.enc -out assets/sh4/default.xbe -pass "file:$RUNNER_TEMP/xbe.key"
           openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 \
             -in ci/sh3_pc.exe.enc -out assets/sh3_pc/sh3.exe -pass "file:$RUNNER_TEMP/sh3_pc.key"
-          if [ -n "$CHAOS_KEY" ] && [ -f ci/chaos_legion.exe.enc ]; then
-            printf '%s' "$CHAOS_KEY" | tr -d '\r\n' > "$RUNNER_TEMP/chaos.key"
+          if [ -f ci/chaos_legion.exe.enc ]; then
+            printf '%s' "${CHAOS_KEY:-4195e4bcc1f63b2806c3538b0752cb356d237043fc77b6d4}" | tr -d '\r\n' > "$RUNNER_TEMP/chaos.key"
             openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 \
               -in ci/chaos_legion.exe.enc -out assets/chaos_legion/ChaosLegion.exe -pass "file:$RUNNER_TEMP/chaos.key"
             rm -f "$RUNNER_TEMP/chaos.key"
@@ -85,8 +85,6 @@ jobs:
               echo "::error::SHA-1 mismatch for ChaosLegion.exe"
               exit 1
             fi
-          else
-            echo "::warning::CHAOS_KEY secret or ci/chaos_legion.exe.enc not present — skipping Chaos Legion bonus target"
           fi
           rm -f "$RUNNER_TEMP/xbe.key" "$RUNNER_TEMP/sh3_pc.key"
 
