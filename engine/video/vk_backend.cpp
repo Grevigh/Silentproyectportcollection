@@ -2438,7 +2438,11 @@ void VulkanBackend::WaitValue(uint64_t v) {
 
 // the frame's garbage freed and its pools reset, once the GPU is past it
 void VulkanBackend::ResetFrame(Frame& f) {
+    auto wt0 = std::chrono::steady_clock::now();
     WaitValue(f.value);
+    gpu::g_perf_gpu_wait_ns.fetch_add(
+        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wt0).count()),
+        std::memory_order_relaxed);
     if (f.timed) {
         f.timed = false;
         uint64_t t[2];
@@ -2572,6 +2576,7 @@ void VulkanBackend::BeginRender(Image* color, Image* depth, bool depth_writes) {
     const bool depth_ro = depth && !depth_writes && store_op_none_;
     pass_wrote_attachments_ = true;
     rendering_ = true;
+    gpu::g_perf_passes.fetch_add(1, std::memory_order_relaxed);
     rend_color_ = color;
     rend_depth_ = depth;
     rend_depth_ro_ = depth_ro;
@@ -2636,6 +2641,7 @@ void VulkanBackend::BeginRenderClear(Image* color, Image* depth, bool clear_c, b
     }
     pass_wrote_attachments_ = true;
     rendering_ = true;
+    gpu::g_perf_passes.fetch_add(1, std::memory_order_relaxed);
     rend_color_ = color;
     rend_depth_ = depth;
     Image* any = color ? color : depth;
@@ -3282,6 +3288,7 @@ void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float
 
 // a copy of the target to read while drawing to it
 Image* VulkanBackend::Feedback(Target& t) {
+    gpu::g_perf_feedback.fetch_add(1, std::memory_order_relaxed);
     if (!t.fb && !CreateImage(t.fb, t.img.fmt, t.w, t.h, 1, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                               VK_IMAGE_VIEW_TYPE_2D))
         return nullptr;
@@ -3465,6 +3472,7 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
 
 void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p,
                                   const uint32_t* colours) {
+    gpu::g_perf_tex_up.fetch_add(1, std::memory_order_relaxed);
     // Use the frame's pre-pass upload_cb whenever this texture has not yet been sampled or uploaded
     // in the current frame: avoids calling EndRender() mid-frame and prevents Mali/Adreno TBDR tile flushes!
     const uint64_t cur_frame = presents_ + 1;
@@ -4037,6 +4045,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     } else {
         vkCmdDraw(Cb(), a.draw_count, 1, 0, 0);
     }
+    gpu::g_perf_draws.fetch_add(1, std::memory_order_relaxed);
 }
 
 VkRect2D ScaledRect(const Target& t, int x0, int y0, int x1, int y1) {
@@ -4509,7 +4518,9 @@ void VulkanBackend::Present(const Surface& front) {
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
     uint32_t index = 0;
+    auto at0 = std::chrono::steady_clock::now();
     bool shown = AcquireImage(index);
+    uint64_t acq_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - at0).count());
     if (shown) {
         present_index_ = index;
         DrawFrame(t, index);
@@ -4517,6 +4528,7 @@ void VulkanBackend::Present(const Surface& front) {
     Submit(false, shown);
     present_value_[presents_ % (kFrames + 1)].store(value_);
     if (shown) {
+        auto pt0 = std::chrono::steady_clock::now();
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
         pi.pWaitSemaphores = &swap_done_[index];
@@ -4524,9 +4536,11 @@ void VulkanBackend::Present(const Surface& front) {
         pi.pSwapchains = &swap_;
         pi.pImageIndices = &index;
         VkResult r = vkQueuePresentKHR(queue_, &pi);
+        acq_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pt0).count());
         if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
         if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
     }
+    gpu::g_perf_acq_ns.fetch_add(acq_ns, std::memory_order_relaxed);
     presents_++;
     overlays_.NextFrame(presents_, float(guest_w_), float(guest_h_));
     presents_seen_.store(presents_);

@@ -61,7 +61,8 @@ std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner);
 inline std::atomic<uint64_t> g_perf_capture_ns{0}, g_perf_wait_ns{0}, g_perf_waits{0}, g_perf_render_ns{0};
 inline std::atomic<uint64_t> g_perf_wait_kind_ns[6];  // read-back, resource, fence, flush, copy, next frame
 inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read-backs the title waited for, by cause
-inline std::atomic<uint32_t> g_perf_pso_created{0};                      // total VkPipelines compiled
+inline std::atomic<uint64_t> g_perf_gpu_wait_ns{0}, g_perf_acq_ns{0};    // render thread: GPU fence wait vs swapchain acquire/present
+inline std::atomic<uint32_t> g_perf_pso_created{0}, g_perf_draws{0}, g_perf_passes{0}, g_perf_feedback{0}, g_perf_tex_up{0};
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};

@@ -163,8 +163,9 @@ void Pace() {
     static auto s_prev = clock::now();
     static uint32_t s_ticks = 0, s_rendered = 0, s_over = 0;
     static double s_sum_ms = 0, s_max_ms = 0, s_slept_ms = 0;
-    static uint64_t s_prev_ren_ns = 0, s_prev_wait_ns = 0;
-    static uint32_t s_prev_pso = 0;
+    static uint64_t s_prev_ren_ns = 0, s_prev_wait_ns = 0, s_prev_gpuw_ns = 0, s_prev_acq_ns = 0;
+    static uint64_t s_prev_wk[6] = {};
+    static uint32_t s_prev_pso = 0, s_prev_drw = 0, s_prev_rp = 0, s_prev_fb = 0, s_prev_tex = 0;
 
     const bool was_skipped = br::host::g_skip_render.load(std::memory_order_relaxed);
     br::host::RecordPresentedFrame(!was_skipped);
@@ -261,16 +262,46 @@ void Pace() {
                                              : ((cap != 0 && !use_skip && cap <= 30) ? double(cap) : 60.0);
         const uint64_t ren_ns = gpu::g_perf_render_ns.load(std::memory_order_relaxed);
         const uint64_t wait_ns = gpu::g_perf_wait_ns.load(std::memory_order_relaxed);
+        const uint64_t gpuw_ns = gpu::g_perf_gpu_wait_ns.load(std::memory_order_relaxed);
+        const uint64_t acq_ns = gpu::g_perf_acq_ns.load(std::memory_order_relaxed);
         const uint32_t pso_now = gpu::g_perf_pso_created.load(std::memory_order_relaxed);
-        const double ren_ms = double(ren_ns - s_prev_ren_ns) / (1e6 * std::max(1u, s_rendered));
-        const double wait_ms = double(wait_ns - s_prev_wait_ns) / (1e6 * std::max(1u, s_ticks));
-        const uint32_t pso_delta = pso_now - s_prev_pso;
+        const uint32_t drw_now = gpu::g_perf_draws.load(std::memory_order_relaxed);
+        const uint32_t rp_now = gpu::g_perf_passes.load(std::memory_order_relaxed);
+        const uint32_t fb_now = gpu::g_perf_feedback.load(std::memory_order_relaxed);
+        const uint32_t tex_now = gpu::g_perf_tex_up.load(std::memory_order_relaxed);
+        const double inv_ren = 1.0 / (1e6 * std::max(1u, s_rendered));
+        const double inv_tik = 1.0 / (1e6 * std::max(1u, s_ticks));
+        const double ren_ms = double(ren_ns - s_prev_ren_ns) * inv_ren;
+        const double gpuw_ms = double(gpuw_ns - s_prev_gpuw_ns) * inv_ren;
+        const double acq_ms = double(acq_ns - s_prev_acq_ns) * inv_ren;
+        const double rec_ms = std::max(0.0, ren_ms - gpuw_ms - acq_ms);
+        const double wait_ms = double(wait_ns - s_prev_wait_ns) * inv_tik;
+        double wk_ms[6];
+        for (int k = 0; k < 6; ++k) {
+            uint64_t cur = gpu::g_perf_wait_kind_ns[k].load(std::memory_order_relaxed);
+            wk_ms[k] = double(cur - s_prev_wk[k]) * inv_tik;
+            s_prev_wk[k] = cur;
+        }
+        const uint32_t pso_d = pso_now - s_prev_pso;
+        const uint32_t drw_pf = (drw_now - s_prev_drw) / std::max(1u, s_rendered);
+        const uint32_t rp_pf = (rp_now - s_prev_rp) / std::max(1u, s_rendered);
+        const uint32_t fb_pf = (fb_now - s_prev_fb) / std::max(1u, s_rendered);
+        const uint32_t tex_d = tex_now - s_prev_tex;
         s_prev_ren_ns = ren_ns;
         s_prev_wait_ns = wait_ns;
+        s_prev_gpuw_ns = gpuw_ns;
+        s_prev_acq_ns = acq_ns;
         s_prev_pso = pso_now;
-        LOGR("perf: %.1f fps (%.1f ticks/s %.0f%%) cap=%u skip=%d scale=%u%% | avg %.1f ms max %.1f ms | sleep %.1f ms | ren %.1f ms wait %.1f ms pso %u | over %u/%u",
+        s_prev_drw = drw_now;
+        s_prev_rp = rp_now;
+        s_prev_fb = fb_now;
+        s_prev_tex = tex_now;
+        LOGR("perf: %.1f fps (%.1f ticks/s %.0f%%) cap=%u skip=%d scale=%u%% | avg %.1f ms max %.1f ms | sleep %.1f ms | ren %.1f ms (gpu %.1f rec %.1f acq %.1f) | wait %.1f ms (rb=%.1f res=%.1f fnc=%.1f fls=%.1f frm=%.1f) | drw %u rp %u fb %u tex %u pso %u | over %u/%u",
              s_rendered / span, s_ticks / span, (s_ticks / span) * (100.0 / target_hz), cap, int(use_skip), cfg.render_scale,
-             s_sum_ms / s_ticks, s_max_ms, s_slept_ms / s_ticks, ren_ms, wait_ms, pso_delta, s_over, s_ticks);
+             s_sum_ms / s_ticks, s_max_ms, s_slept_ms / s_ticks,
+             ren_ms, gpuw_ms, rec_ms, acq_ms,
+             wait_ms, wk_ms[0], wk_ms[1], wk_ms[2], wk_ms[3], wk_ms[5],
+             drw_pf, rp_pf, fb_pf, tex_d, pso_d, s_over, s_ticks);
         s_win_start = done;
         s_ticks = s_rendered = s_over = 0;
         s_sum_ms = s_max_ms = s_slept_ms = 0;
