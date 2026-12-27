@@ -1139,16 +1139,16 @@ public final class LauncherActivity extends Activity {
         if (isFinishing() || isDestroyed()) return;
         if (updateDialog != null && updateDialog.isShowing()) return;
 
-        ScrollView scroll = new ScrollView(this);
+        final android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        // Header + buttons stay pinned; only the release notes scroll (capped) so the button row is never squeezed
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(16), dp(18), dp(14));
+        box.setPadding(dp(18), dp(14), dp(18), dp(14));
         GradientDrawable boxBg = new GradientDrawable();
         boxBg.setColor(0xF50D1017);
         boxBg.setCornerRadius(dp(14));
         boxBg.setStroke(dp(1), 0x55EF4444);
-        scroll.setBackground(boxBg);
-        scroll.addView(box);
+        box.setBackground(boxBg);
 
         TextView head = new TextView(this);
         head.setText("Update APK Tersedia");
@@ -1175,52 +1175,62 @@ public final class LauncherActivity extends Activity {
         notesTv.setTextSize(11.5f);
         notesTv.setTextColor(0xFFD1D5DB);
         notesTv.setLineSpacing(dp(2), 1.0f);
+        notesTv.setPadding(0, 0, dp(4), 0);
+        final int notesMaxH = (int) (dm.heightPixels * 0.40f);
+        ScrollView notesScroll = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int wSpec, int hSpec) {
+                super.onMeasure(wSpec, View.MeasureSpec.makeMeasureSpec(notesMaxH, View.MeasureSpec.AT_MOST));
+            }
+        };
+        notesScroll.setVerticalScrollBarEnabled(false);
+        notesScroll.addView(notesTv);
         LinearLayout.LayoutParams notesLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        notesLp.topMargin = dp(10);
-        box.addView(notesTv, notesLp);
+        notesLp.topMargin = dp(8);
+        box.addView(notesScroll, notesLp);
 
+        // one horizontal row: equal-weight buttons, text never wraps
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.END);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actLp.topMargin = dp(14);
+        actLp.topMargin = dp(12);
         box.addView(actions, actLp);
 
-        actions.addView(makeSmallActionBtn("Abaikan", 0xFF1F2937, v -> {
+        TextView btnSkip = makeSmallActionBtn("Abaikan", 0xFF1F2937, v -> {
             UpdateChecker.skipVersion(this, info.tagName);
             if (updateDialog != null) updateDialog.dismiss();
-        }));
-
-        View sp1 = new View(this);
-        actions.addView(sp1, new LinearLayout.LayoutParams(dp(8), 1));
-
-        actions.addView(makeSmallActionBtn("Nanti", 0xFF1F2937, v -> {
+        });
+        TextView btnLater = makeSmallActionBtn("Nanti", 0xFF1F2937, v -> {
             if (updateDialog != null) updateDialog.dismiss();
-        }));
-
-        View sp2 = new View(this);
-        actions.addView(sp2, new LinearLayout.LayoutParams(dp(8), 1));
-
-        actions.addView(makeSmallActionBtn("Release", 0xFF374151, v -> {
+        });
+        TextView btnRelease = makeSmallActionBtn("Release", 0xFF374151, v -> {
             if (updateDialog != null) updateDialog.dismiss();
             openUrlExternal(info.htmlUrl);
-        }));
-
-        View sp3 = new View(this);
-        actions.addView(sp3, new LinearLayout.LayoutParams(dp(8), 1));
-
-        actions.addView(makeSmallActionBtn("Download APK", 0xFFB91C1C, v -> {
+        });
+        TextView btnApk = makeSmallActionBtn("Download APK", 0xFFB91C1C, v -> {
             if (updateDialog != null) updateDialog.dismiss();
             openUrlExternal(info.apkDownloadUrl);
-        }));
+        });
+        TextView[] btns = {btnSkip, btnLater, btnRelease, btnApk};
+        for (int i = 0; i < btns.length; i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, i == btns.length - 1 ? 1.5f : 1f);
+            if (i > 0) lp.leftMargin = dp(8);
+            actions.addView(btns[i], lp);
+        }
 
-        AlertDialog dlg = new AlertDialog.Builder(this).setView(scroll).create();
+        AlertDialog dlg = new AlertDialog.Builder(this).setView(box).create();
         if (dlg.getWindow() != null) {
             dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
         }
         dlg.show();
+        if (dlg.getWindow() != null) {
+            int w = (int) Math.min(dm.widthPixels * 0.82f, dp(560));
+            dlg.getWindow().setLayout(w, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
         updateDialog = dlg;
     }
 
@@ -1262,6 +1272,8 @@ public final class LauncherActivity extends Activity {
         tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         tv.setTextColor(0xFFF8FAFC);
         tv.setPadding(dp(12), dp(7), dp(12), dp(7));
+        tv.setSingleLine(true);
+        tv.setGravity(Gravity.CENTER);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(8));
         bg.setColor(fillColor);
