@@ -67,6 +67,31 @@ float4 psmain(O i) : SV_Target {
 }
 )";
 
+// Single-tap gamma-LUT blit without fwidth() or nested supersampling loops (massive win on mobile TBDR GPUs)
+const char* kFastGammaBlitHlsl = R"(
+cbuffer B : register(b1) { float4 uvrect; float4 opts; };
+Texture2D img : register(t0);
+Texture2D lut : register(t1);
+SamplerState ls : register(s0);
+SamplerState ps : register(s1);
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    float2 t = float2((id << 1) & 2, id & 2);
+    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.uv = uvrect.xy + t * uvrect.zw;
+    return o;
+}
+float4 psmain(O i) : SV_Target {
+    min16float3 c = (min16float3)img.SampleLevel(ls, i.uv, 0).rgb;
+    min16float3 g = min16float3(
+        (min16float)lut.SampleLevel(ps, float2((float)c.r, 0.5), 0).r,
+        (min16float)lut.SampleLevel(ps, float2((float)c.g, 0.5), 0).g,
+        (min16float)lut.SampleLevel(ps, float2((float)c.b, 0.5), 0).b);
+    return float4((float3)g, 1.0);
+}
+)";
+
 const char* kBlitHlsl = R"(
 cbuffer B : register(b1) { float4 uvrect; float4 opts; };
 Texture2D img : register(t0);
@@ -1315,7 +1340,10 @@ void LayoutMasks(VkImageLayout l, VkPipelineStageFlags& st, VkAccessFlags& ac) {
             ac = VK_ACCESS_TRANSFER_READ_BIT;
             break;
         case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-            st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+            // Khronos Vulkan-Samples pipeline_barriers best practice for Mali/Adreno TBDR:
+            // D3D8 vs_1_1 never samples textures in vertex shaders, so omitting VERTEX_SHADER_BIT lets
+            // Mali overlap the tiler/vertex queue of pass N+1 with the fragment queue of pass N!
+            st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             ac = VK_ACCESS_SHADER_READ_BIT;
             break;
         case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
@@ -1445,8 +1473,8 @@ private:
     VkFence SubmitFence(uint64_t value);
     void PollFences();
     void ResetFrame(Frame& f);
-    void Transition(Image& im, VkImageLayout to);
-    void BeginRender(Image* color, Image* depth);
+    void Transition(Image& im, VkImageLayout to, bool discard = false);
+    void BeginRender(Image* color, Image* depth, bool depth_writes = true);
     void BeginRenderClear(Image* color, Image* depth, bool clear_c, bool clear_z, bool clear_s,
                           const float rgba[4], float z, uint32_t stencil);
     void EndRender();
@@ -1674,6 +1702,8 @@ private:
 #endif
     uint64_t view_gen_ = 1;  // bumped only when a sampled VkImageView is destroyed
     bool pass_wrote_attachments_ = false;  // avoids redundant GMEM flush barriers on Adreno/Mali TBDR
+    bool store_op_none_ = false;           // VK_ATTACHMENT_STORE_OP_NONE for read-only depth passes (DXVK 2.6.1 TBDR opt)
+    bool rend_depth_ro_ = false;           // current pass opened with read-only depth (STORE_OP_NONE)
 
     std::unordered_map<uint64_t, VkShaderModule> modules_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;
@@ -1709,9 +1739,6 @@ private:
     uint32_t time_bits_ = 0;  // the queue's valid timestamp bits, 0 without timestamps
     double gpu_ns_ = 0;       // GPU time of the command buffers done since the load was last worked out
 };
-
-// percent of the time the GPU was running the frames' commands, -1 without timestamps; host::VulkanGpuLoad
-std::atomic<float> g_gpu_load{-1};
 
 #define VK_CHECK(x)                                                    \
     do {                                                               \
@@ -1838,6 +1865,17 @@ bool VulkanBackend::PickDevice() {
                 want(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
                 want(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
             }
+            bool store_none = (api >= VK_API_VERSION_1_3);
+            if (!store_none) {
+                if (HasExtension(ext, "VK_KHR_load_store_op_none")) {
+                    dev_exts_.push_back("VK_KHR_load_store_op_none");
+                    store_none = true;
+                } else if (HasExtension(ext, "VK_EXT_load_store_op_none")) {
+                    dev_exts_.push_back("VK_EXT_load_store_op_none");
+                    store_none = true;
+                }
+            }
+            store_op_none_ = store_none;
             dynamic_ = dynamic;
             // the 1.1 drivers' timeline extension lost the device on the first submit (Mali-G76): fences there
             timeline_ok_ = api >= VK_API_VERSION_1_2;
@@ -2137,6 +2175,8 @@ bool VulkanBackend::CreateFixedImages() {
     // post-filter, or shadow pass has zero glslang / vkCreateGraphicsPipelines stutter during gameplay!
     FullScreenPipeline(kBlitHlsl, "psmain", kBgra, VK_FORMAT_UNDEFINED, false);
     FullScreenPipeline(kBlitHlsl, "psmain", kBgra, VK_FORMAT_UNDEFINED, true);
+    FullScreenPipeline(kFastBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
+    FullScreenPipeline(kFastGammaBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
     FullScreenPipeline(kBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
     FullScreenPipeline(kFastBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
     FullScreenPipeline(kPresentHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
@@ -2444,15 +2484,19 @@ void VulkanBackend::Submit(bool wait, bool present) {
     }
 }
 
-void VulkanBackend::Transition(Image& im, VkImageLayout to) {
-    if (im.layout == to) return;
+void VulkanBackend::Transition(Image& im, VkImageLayout to, bool discard) {
+    if (im.layout == to && !discard) return;
     EndRender();
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     VkPipelineStageFlags src, dst;
     LayoutMasks(im.layout, src, b.srcAccessMask);
     LayoutMasks(to, dst, b.dstAccessMask);
     if (im.layout == VK_IMAGE_LAYOUT_UNDEFINED) src = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-    b.oldLayout = im.layout;
+    // Khronos Vulkan-Samples layout_transitions: when old contents will be completely overwritten
+    // (e.g. full-screen LOAD_OP_CLEAR), passing oldLayout = UNDEFINED lets Mali/Adreno skip
+    // preserving/decompressing stale AFBC/UBWC tile metadata while keeping execution ordering!
+    b.oldLayout = discard ? VK_IMAGE_LAYOUT_UNDEFINED : im.layout;
+    if (discard) b.srcAccessMask = 0;
     b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = im.image;
@@ -2464,9 +2508,9 @@ void VulkanBackend::Transition(Image& im, VkImageLayout to) {
 }
 
 // a rendering over the whole of the attachments, which keep what they hold; the one under way carries on when it
-// has the same ones
-void VulkanBackend::BeginRender(Image* color, Image* depth) {
-    if (rendering_ && color == rend_color_ && depth == rend_depth_) return;
+// has the same ones (unless a read-only depth pass is upgraded to depth-writing)
+void VulkanBackend::BeginRender(Image* color, Image* depth, bool depth_writes) {
+    if (rendering_ && color == rend_color_ && depth == rend_depth_ && (!depth || !depth_writes || !rend_depth_ro_)) return;
     EndRender();
     bool transitioned = false;
     if (color && color->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
@@ -2488,15 +2532,17 @@ void VulkanBackend::BeginRender(Image* color, Image* depth) {
                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
         vkCmdPipelineBarrier(Cb(), st, st, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
+    const bool depth_ro = depth && !depth_writes && store_op_none_;
     pass_wrote_attachments_ = true;
     rendering_ = true;
     rend_color_ = color;
     rend_depth_ = depth;
+    rend_depth_ro_ = depth_ro;
     if (!dynamic_) {
         Image* any = color ? color : depth;
         VkFormat cf = color ? color->fmt : VK_FORMAT_UNDEFINED, df = depth ? depth->fmt : VK_FORMAT_UNDEFINED;
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        bi.renderPass = Pass(cf, df);
+        bi.renderPass = Pass(cf, df, depth_ro ? 16u : 0u);
         bi.framebuffer = Framebuffer(cf, df, color ? color->attach : VK_NULL_HANDLE, depth ? depth->attach : VK_NULL_HANDLE,
                                      any->w, any->h);
         bi.renderArea = {{0, 0}, {any->w, any->h}};
@@ -2521,7 +2567,7 @@ void VulkanBackend::BeginRender(Image* color, Image* depth) {
         da.imageView = depth->attach;
         da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.storeOp = depth_ro ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
         ri.pDepthAttachment = &da;
         if (depth->stencil) ri.pStencilAttachment = &da;
     }
@@ -2533,11 +2579,12 @@ void VulkanBackend::BeginRenderClear(Image* color, Image* depth, bool clear_c, b
     EndRender();
     bool transitioned = false;
     if (color && color->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-        Transition(*color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        Transition(*color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, clear_c);
         transitioned = true;
     }
     if (depth && depth->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-        Transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        const bool discard_ds = clear_z && (!depth->stencil || clear_s);
+        Transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, discard_ds);
         transitioned = true;
     }
     if (pass_wrote_attachments_ && !transitioned) {
@@ -2617,6 +2664,7 @@ void VulkanBackend::EndRender() {
         vkCmdEndRenderPass(Cb());
     rendering_ = false;
     rend_color_ = rend_depth_ = nullptr;
+    rend_depth_ro_ = false;
     bound_pipe_ = VK_NULL_HANDLE;
     bound_blend_valid_ = false;
     bound_stencil_valid_ = false;
@@ -2634,6 +2682,7 @@ VkRenderPass VulkanBackend::Pass(VkFormat color, VkFormat depth, uint32_t clear_
     const bool clear_z = (clear_mask & 2u) != 0;
     const bool clear_s = (clear_mask & 4u) != 0;
     const bool discard_c = (clear_mask & 8u) != 0;
+    const bool store_none_z = (clear_mask & 16u) != 0;
     VkAttachmentDescription at[2] = {};
     VkAttachmentReference cr{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkAttachmentReference dr{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
@@ -2652,9 +2701,10 @@ VkRenderPass VulkanBackend::Pass(VkFormat color, VkFormat depth, uint32_t clear_
         sp.pColorAttachments = &cr;
     }
     if (depth != VK_FORMAT_UNDEFINED) {
+        VkAttachmentStoreOp ds_store = store_none_z ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
         at[n] = {0, depth, VK_SAMPLE_COUNT_1_BIT, clear_z ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-                 VK_ATTACHMENT_STORE_OP_STORE, clear_s ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-                 VK_ATTACHMENT_STORE_OP_STORE,
+                 ds_store, clear_s ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+                 ds_store,
                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         dr.attachment = n++;
         sp.pDepthStencilAttachment = &dr;
@@ -3156,7 +3206,9 @@ void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float
     float c[8] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3], o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f,
                   float(o.taps), o.mul};
     Alloc cb = Constants(c, sizeof(c));
-    VkPipeline pipe = FullScreenPipeline(kBlitHlsl, "psmain", dst.fmt, VK_FORMAT_UNDEFINED, o.over);
+    const bool simple_blit = (o.taps <= 1 && !o.alpha && !o.over && o.mul == 1.0f);
+    const char* blit_src = simple_blit ? (o.gamma ? kFastGammaBlitHlsl : kFastBlitHlsl) : kBlitHlsl;
+    VkPipeline pipe = FullScreenPipeline(blit_src, "psmain", dst.fmt, VK_FORMAT_UNDEFINED, o.over);
     if (!pipe) return;
     Transition(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -3801,7 +3853,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     VkDescriptorSet set = Set(stages.view, samplers);
 
     // the rendering
-    BeginRender(draw_rt_ ? &draw_rt_->img : nullptr, draw_ds_ ? &draw_ds_->img : nullptr);
+    const bool depth_writes = draw_ds_ && (k.zwrite || k.sten);
+    BeginRender(draw_rt_ ? &draw_rt_->img : nullptr, draw_ds_ ? &draw_ds_->img : nullptr, depth_writes);
     if (draw_rt_) draw_rt_->drawn = true;
     if (draw_ds_ && want_ds) draw_ds_->drawn = true;
     if (pipe != bound_pipe_) {
@@ -3898,7 +3951,7 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
                         ((flags & kClearStencil) && t.img.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         if (!ca.aspectMask) return;
         ca.clearValue.depthStencil = {std::clamp(z, 0.0f, 1.0f), stencil & 0xFF};
-        if (!(rendering_ && rend_depth_ == &t.img)) BeginRender(nullptr, &t.img);
+        if (!(rendering_ && rend_depth_ == &t.img && !rend_depth_ro_)) BeginRender(nullptr, &t.img, true);
     } else {
         // pixels the CPU wrote before this clear go in first, a later upload would paint over the clear
         if (LatchCpuWrite(t)) UploadTarget(t, s.rt);
@@ -3920,7 +3973,7 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
 
     // Mobile TBDR optimization: if clearing depth/stencil mid-pass while already rendering to (color, ds),
     // clear depth in-place via vkCmdClearAttachments instead of splitting the tile render pass.
-    if (!rt && ds && rendering_ && rend_depth_ == &ds->img) {
+    if (!rt && ds && rendering_ && rend_depth_ == &ds->img && !rend_depth_ro_) {
         ClearTarget(*ds, s, count, rects, flags, color, z, stencil);
         return;
     }
@@ -4173,7 +4226,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         c[13] = fxaa ? 1.0f : 0.0f;
     }
     Alloc cbuf = Constants(c, sizeof(c));
-    const char* blit_src = post ? kPresentHlsl : (gamma_ ? kBlitHlsl : kFastBlitHlsl);
+    const char* blit_src = post ? kPresentHlsl : (gamma_ ? kFastGammaBlitHlsl : kFastBlitHlsl);
     VkPipeline pipe = t ? FullScreenPipeline(blit_src, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false)
                         : VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;

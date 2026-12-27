@@ -26,7 +26,7 @@ std::mutex g_mem_mutex;
 std::unordered_map<uint64_t, std::vector<uint32_t>> g_mem_cache;
 std::atomic<bool> g_initialized{false};
 std::atomic<int> g_fg_waiters{0};
-constexpr uint32_t kCacheRevision = 7;
+constexpr uint32_t kCacheRevision = 8;
 
 struct PrecompileJob {
     std::string hlsl;

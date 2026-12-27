@@ -1330,6 +1330,9 @@ WIN32_STDCALL(Dev_CreateTexture, 8) {
     uint32_t w = std::max(1u, a[1]), h = std::max(1u, a[2]);
     uint32_t levels = a[3], usage = a[4], pc_fmt = a[5], pool = a[6], out_pp = a[7];
     if (!out_pp) return D3DERR_INVALIDCALL;
+    // Enforce reported D3DCAPS8 MaxTextureWidth/Height = 2048 so Display Options probes (e.g. 4096x2048)
+    // fail gracefully instead of attempting a 64 MB contiguous guest heap allocation.
+    if (w > 2048u || h > 2048u) return D3DERR_OUTOFVIDEOMEMORY;
 
     MappedFmt mf{};
     if (!MapPcFormat(pc_fmt, mf)) {
@@ -1637,6 +1640,7 @@ WIN32_STDCALL(Dev_CreateIndexBuffer, 6) {
 
 WIN32_STDCALL(Dev_CreateRenderTarget, 7) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    if (a[1] > 2048u || a[2] > 2048u) return D3DERR_OUTOFVIDEOMEMORY;
     auto s = CreateSurfaceObj(a[1], a[2], a[3], 1 /*RENDERTARGET*/, 0);
     if (!s || !a[6]) return D3DERR_OUTOFVIDEOMEMORY;
     W32(a[6], s->com_va);
@@ -1645,6 +1649,7 @@ WIN32_STDCALL(Dev_CreateRenderTarget, 7) {
 
 WIN32_STDCALL(Dev_CreateDepthStencilSurface, 6) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    if (a[1] > 2048u || a[2] > 2048u) return D3DERR_OUTOFVIDEOMEMORY;
     auto s = CreateSurfaceObj(a[1], a[2], a[3], 2 /*DEPTHSTENCIL*/, 0);
     if (!s || !a[5]) return D3DERR_OUTOFVIDEOMEMORY;
     W32(a[5], s->com_va);

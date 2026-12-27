@@ -3,6 +3,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "app/app.h"
 #include "core/config.h"
@@ -121,6 +124,327 @@ X86_FUNC(sub_0060DA50) {
     kernel::W32(0x070E67ACu, FloatBits(dt));
     kernel::W32(0x070E67C4u, FloatBits(fps_f));
 }
+
+// ============================================================================
+// Crash guards: Display Options viewport getters (0x004168E0 / 0x004168F0)
+// Prevent divide-by-zero at 0x00600A25 / 0x00600A39 if [0x72C780]/[0x72C784] == 0.
+// ============================================================================
+X86_FUNC(sub_004168E0) {
+    uint32_t w = X86_MEM32(0x72C780u);
+    ctx.eax = w ? w : 640u;
+    ctx.esp += 4u;
+}
+
+X86_FUNC(sub_004168F0) {
+    uint32_t h = X86_MEM32(0x72C784u);
+    ctx.eax = h ? h : 480u;
+    ctx.esp += 4u;
+}
+
+// ============================================================================
+// Native ARM64 NEON / C++ Overrides for SH3's Hottest Emulated x87 & CRT Paths
+// ============================================================================
+namespace {
+
+inline void NativeMatMul(float* dst, const float* a, const float* b) {
+    float r[16];
+#if defined(__aarch64__)
+    float32x4_t b0 = vld1q_f32(b + 0);
+    float32x4_t b1 = vld1q_f32(b + 4);
+    float32x4_t b2 = vld1q_f32(b + 8);
+    float32x4_t b3 = vld1q_f32(b + 12);
+    for (int i = 0; i < 4; ++i) {
+        float32x4_t ai = vld1q_f32(a + i * 4);
+        float32x4_t acc = vmulq_laneq_f32(b0, ai, 0);
+        acc = vfmaq_laneq_f32(acc, b1, ai, 1);
+        acc = vfmaq_laneq_f32(acc, b2, ai, 2);
+        acc = vfmaq_laneq_f32(acc, b3, ai, 3);
+        vst1q_f32(r + i * 4, acc);
+    }
+#else
+    for (int i = 0; i < 4; ++i) {
+        const float* ai = a + i * 4;
+        for (int j = 0; j < 4; ++j) {
+            r[i * 4 + j] = ai[0] * b[j] + ai[1] * b[4 + j] + ai[2] * b[8 + j] + ai[3] * b[12 + j];
+        }
+    }
+#endif
+    std::memcpy(dst, r, sizeof(r));
+}
+
+inline void NativeMatMulTranspose(float* dst, const float* a, const float* b) {
+    float r[16];
+#if defined(__aarch64__)
+    float32x4_t b0 = vld1q_f32(b + 0);
+    float32x4_t b1 = vld1q_f32(b + 4);
+    float32x4_t b2 = vld1q_f32(b + 8);
+    float32x4_t b3 = vld1q_f32(b + 12);
+    float32x4_t row[4];
+    for (int i = 0; i < 4; ++i) {
+        float32x4_t ai = vld1q_f32(a + i * 4);
+        float32x4_t acc = vmulq_laneq_f32(b0, ai, 0);
+        acc = vfmaq_laneq_f32(acc, b1, ai, 1);
+        acc = vfmaq_laneq_f32(acc, b2, ai, 2);
+        acc = vfmaq_laneq_f32(acc, b3, ai, 3);
+        row[i] = acc;
+    }
+    float32x4x2_t t0 = vtrnq_f32(row[0], row[1]);
+    float32x4x2_t t1 = vtrnq_f32(row[2], row[3]);
+    vst1q_f32(r + 0, vcombine_f32(vget_low_f32(t0.val[0]), vget_low_f32(t1.val[0])));
+    vst1q_f32(r + 4, vcombine_f32(vget_low_f32(t0.val[1]), vget_low_f32(t1.val[1])));
+    vst1q_f32(r + 8, vcombine_f32(vget_high_f32(t0.val[0]), vget_high_f32(t1.val[0])));
+    vst1q_f32(r + 12, vcombine_f32(vget_high_f32(t0.val[1]), vget_high_f32(t1.val[1])));
+#else
+    for (int i = 0; i < 4; ++i) {
+        const float* ai = a + i * 4;
+        for (int j = 0; j < 4; ++j) {
+            r[j * 4 + i] = ai[0] * b[j] + ai[1] * b[4 + j] + ai[2] * b[8 + j] + ai[3] * b[12 + j];
+        }
+    }
+#endif
+    std::memcpy(dst, r, sizeof(r));
+}
+
+inline void NativeMatTranspose(float* dst, const float* m) {
+    float r[16];
+#if defined(__aarch64__)
+    float32x4_t r0 = vld1q_f32(m + 0);
+    float32x4_t r1 = vld1q_f32(m + 4);
+    float32x4_t r2 = vld1q_f32(m + 8);
+    float32x4_t r3 = vld1q_f32(m + 12);
+    float32x4x2_t t0 = vtrnq_f32(r0, r1);
+    float32x4x2_t t1 = vtrnq_f32(r2, r3);
+    vst1q_f32(r + 0, vcombine_f32(vget_low_f32(t0.val[0]), vget_low_f32(t1.val[0])));
+    vst1q_f32(r + 4, vcombine_f32(vget_low_f32(t0.val[1]), vget_low_f32(t1.val[1])));
+    vst1q_f32(r + 8, vcombine_f32(vget_high_f32(t0.val[0]), vget_high_f32(t1.val[0])));
+    vst1q_f32(r + 12, vcombine_f32(vget_high_f32(t0.val[1]), vget_high_f32(t1.val[1])));
+#else
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) r[i * 4 + j] = m[j * 4 + i];
+#endif
+    std::memcpy(dst, r, sizeof(r));
+}
+
+inline void NativeVec4Transform(float* dst, const float* v, const float* m) {
+    float r[4];
+#if defined(__aarch64__)
+    float32x4_t vv = vld1q_f32(v);
+    float32x4_t acc = vmulq_laneq_f32(vld1q_f32(m + 0), vv, 0);
+    acc = vfmaq_laneq_f32(acc, vld1q_f32(m + 4), vv, 1);
+    acc = vfmaq_laneq_f32(acc, vld1q_f32(m + 8), vv, 2);
+    acc = vfmaq_laneq_f32(acc, vld1q_f32(m + 12), vv, 3);
+    vst1q_f32(r, acc);
+#else
+    float x = v[0], y = v[1], z = v[2], w = v[3];
+    for (int j = 0; j < 4; ++j) r[j] = x * m[j] + y * m[4 + j] + z * m[8 + j] + w * m[12 + j];
+#endif
+    std::memcpy(dst, r, sizeof(r));
+}
+
+inline void NativeVec3Transform(float* dst, const float* v, const float* m) {
+    float r[4];
+    float x = v[0], y = v[1], z = v[2];
+#if defined(__aarch64__)
+    float32x4_t acc = vld1q_f32(m + 12);
+    acc = vfmaq_n_f32(acc, vld1q_f32(m + 0), x);
+    acc = vfmaq_n_f32(acc, vld1q_f32(m + 4), y);
+    acc = vfmaq_n_f32(acc, vld1q_f32(m + 8), z);
+    vst1q_f32(r, acc);
+#else
+    for (int j = 0; j < 4; ++j) r[j] = x * m[j] + y * m[4 + j] + z * m[8 + j] + m[12 + j];
+#endif
+    std::memcpy(dst, r, sizeof(r));
+}
+
+inline void NativeVec3TransformNormal(float* dst, const float* v, const float* m) {
+    float r[3];
+    float x = v[0], y = v[1], z = v[2];
+#if defined(__aarch64__)
+    float32x4_t acc = vmulq_n_f32(vld1q_f32(m + 0), x);
+    acc = vfmaq_n_f32(acc, vld1q_f32(m + 4), y);
+    acc = vfmaq_n_f32(acc, vld1q_f32(m + 8), z);
+    float tmp[4];
+    vst1q_f32(tmp, acc);
+    r[0] = tmp[0]; r[1] = tmp[1]; r[2] = tmp[2];
+#else
+    r[0] = x * m[0] + y * m[4] + z * m[8];
+    r[1] = x * m[1] + y * m[5] + z * m[9];
+    r[2] = x * m[2] + y * m[6] + z * m[10];
+#endif
+    std::memcpy(dst, r, sizeof(r));
+}
+
+inline bool NativeMatInverse(float* dst, float* out_det, const float* mf) {
+    double m[16];
+    for (int i = 0; i < 16; ++i) m[i] = double(mf[i]);
+    double inv[16];
+    inv[0]  =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4]  = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8]  =  m[4]*m[9]*m[15]  - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14]  + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+
+    inv[1]  = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5]  =  m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9]  = -m[0]*m[9]*m[15]  + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] =  m[0]*m[9]*m[14]  - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+
+    inv[2]  =  m[1]*m[6]*m[15]  - m[1]*m[7]*m[14]  - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7]  - m[13]*m[3]*m[6];
+    inv[6]  = -m[0]*m[6]*m[15]  + m[0]*m[7]*m[14]  + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7]  + m[12]*m[3]*m[6];
+    inv[10] =  m[0]*m[5]*m[15]  - m[0]*m[7]*m[13]  - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7]  - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14]  + m[0]*m[6]*m[13]  + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6]  + m[12]*m[2]*m[5];
+
+    inv[3]  = -m[1]*m[6]*m[11]  + m[1]*m[7]*m[10]  + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7]   + m[9]*m[3]*m[6];
+    inv[7]  =  m[0]*m[6]*m[11]  - m[0]*m[7]*m[10]  - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7]   - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11]  + m[0]*m[7]*m[9]   + m[4]*m[1]*m[11] - m[4]*m[3]*m[9]  - m[8]*m[1]*m[7]   + m[8]*m[3]*m[5];
+    inv[15] =  m[0]*m[5]*m[10]  - m[0]*m[6]*m[9]   - m[4]*m[1]*m[10] + m[4]*m[2]*m[9]  + m[8]*m[1]*m[6]   - m[8]*m[2]*m[5];
+
+    double det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (out_det) *out_det = float(det);
+    float inv_det = float(1.0 / det);
+    if (!std::isfinite(inv_det)) return false;
+    float r[16];
+    for (int i = 0; i < 16; ++i) r[i] = float(inv[i] * double(inv_det));
+    std::memcpy(dst, r, sizeof(r));
+    return true;
+}
+
+}  // namespace
+
+// _ftol (1,439 call sites): pop x87 st(0), truncate toward zero to signed 64-bit in edx:eax
+X86_FUNC(sub_00662C40) {
+    double v = X87_ST(0);
+    x87_pop(ctx);
+    int64_t r;
+    if (v >= -9223372036854775808.0 && v < 9223372036854775808.0) {
+        r = static_cast<int64_t>(v);
+    } else {
+        r = INT64_MIN;
+    }
+    ctx.eax = static_cast<uint32_t>(static_cast<uint64_t>(r));
+    ctx.edx = static_cast<uint32_t>(static_cast<uint64_t>(r) >> 32);
+    ctx.esp += 4u;
+}
+
+// 16-byte vector/quaternion copy helpers (1,594 call sites combined, cdecl: dst=[esp+4], src=[esp+8])
+X86_FUNC(sub_0060BF30) {
+    uint32_t dst = X86_MEM32(ctx.esp + 4u);
+    uint32_t src = X86_MEM32(ctx.esp + 8u);
+    std::memcpy(base + dst, base + src, 16);
+    ctx.esp += 4u;
+}
+
+X86_FUNC(sub_00678050) {
+    uint32_t dst = X86_MEM32(ctx.esp + 4u);
+    uint32_t src = X86_MEM32(ctx.esp + 8u);
+    std::memcpy(base + dst, base + src, 16);
+    ctx.esp += 4u;
+}
+
+// D3DXVec4Transform(pOut, pV, pM) — stdcall, ret 0x0C
+X86_FUNC(sub_0062ADE6) {
+    uint32_t pOut = X86_MEM32(ctx.esp + 4u);
+    uint32_t pV   = X86_MEM32(ctx.esp + 8u);
+    uint32_t pM   = X86_MEM32(ctx.esp + 12u);
+    float v[4], m[16], r[4];
+    std::memcpy(v, base + pV, sizeof(v));
+    std::memcpy(m, base + pM, sizeof(m));
+    NativeVec4Transform(r, v, m);
+    std::memcpy(base + pOut, r, sizeof(r));
+    ctx.eax = pOut;
+    ctx.esp += 16u;
+}
+X86_FUNC(sub_0062ADE0) { sub_0062ADE6(ctx, base); }
+
+// D3DXMatrixMultiply(pOut, pM1, pM2) — stdcall, ret 0x0C
+X86_FUNC(sub_0062AFA2) {
+    uint32_t pOut = X86_MEM32(ctx.esp + 4u);
+    uint32_t pM1  = X86_MEM32(ctx.esp + 8u);
+    uint32_t pM2  = X86_MEM32(ctx.esp + 12u);
+    float m1[16], m2[16], r[16];
+    std::memcpy(m1, base + pM1, sizeof(m1));
+    std::memcpy(m2, base + pM2, sizeof(m2));
+    NativeMatMul(r, m1, m2);
+    std::memcpy(base + pOut, r, sizeof(r));
+    ctx.eax = pOut;
+    ctx.esp += 16u;
+}
+X86_FUNC(sub_0062AF9C) { sub_0062AFA2(ctx, base); }
+
+// D3DXMatrixMultiplyTranspose(pOut, pM1, pM2) — stdcall, ret 0x0C
+X86_FUNC(sub_0062B26B) {
+    uint32_t pOut = X86_MEM32(ctx.esp + 4u);
+    uint32_t pM1  = X86_MEM32(ctx.esp + 8u);
+    uint32_t pM2  = X86_MEM32(ctx.esp + 12u);
+    float m1[16], m2[16], r[16];
+    std::memcpy(m1, base + pM1, sizeof(m1));
+    std::memcpy(m2, base + pM2, sizeof(m2));
+    NativeMatMulTranspose(r, m1, m2);
+    std::memcpy(base + pOut, r, sizeof(r));
+    ctx.eax = pOut;
+    ctx.esp += 16u;
+}
+X86_FUNC(sub_0062B265) { sub_0062B26B(ctx, base); }
+
+// D3DXMatrixTranspose(pOut, pM) — stdcall, ret 0x08
+X86_FUNC(sub_0062B1EB) {
+    uint32_t pOut = X86_MEM32(ctx.esp + 4u);
+    uint32_t pM   = X86_MEM32(ctx.esp + 8u);
+    float m[16], r[16];
+    std::memcpy(m, base + pM, sizeof(m));
+    NativeMatTranspose(r, m);
+    std::memcpy(base + pOut, r, sizeof(r));
+    ctx.eax = pOut;
+    ctx.esp += 12u;
+}
+X86_FUNC(sub_0062B1E5) { sub_0062B1EB(ctx, base); }
+
+// D3DXVec3TransformNormal(pOut, pV, pM) — stdcall, ret 0x0C
+X86_FUNC(sub_0062A8A3) {
+    uint32_t pOut = X86_MEM32(ctx.esp + 4u);
+    uint32_t pV   = X86_MEM32(ctx.esp + 8u);
+    uint32_t pM   = X86_MEM32(ctx.esp + 12u);
+    float v[3], m[16], r[3];
+    std::memcpy(v, base + pV, sizeof(v));
+    std::memcpy(m, base + pM, sizeof(m));
+    NativeVec3TransformNormal(r, v, m);
+    std::memcpy(base + pOut, r, sizeof(r));
+    ctx.eax = pOut;
+    ctx.esp += 16u;
+}
+X86_FUNC(sub_0062A89D) { sub_0062A8A3(ctx, base); }
+
+// D3DXVec3Transform(pOut, pV, pM) — 3-float in (w=1) -> 4-float out, stdcall, ret 0x0C
+X86_FUNC(sub_0062D749) {
+    uint32_t pOut = X86_MEM32(ctx.esp + 4u);
+    uint32_t pV   = X86_MEM32(ctx.esp + 8u);
+    uint32_t pM   = X86_MEM32(ctx.esp + 12u);
+    float v[3], m[16], r[4];
+    std::memcpy(v, base + pV, sizeof(v));
+    std::memcpy(m, base + pM, sizeof(m));
+    NativeVec3Transform(r, v, m);
+    std::memcpy(base + pOut, r, sizeof(r));
+    ctx.eax = pOut;
+    ctx.esp += 16u;
+}
+
+// D3DXMatrixInverse(pOut, pDeterminant, pM) — stdcall, ret 0x0C
+X86_FUNC(sub_0062B4B4) {
+    uint32_t pOut = X86_MEM32(ctx.esp + 4u);
+    uint32_t pDet = X86_MEM32(ctx.esp + 8u);
+    uint32_t pM   = X86_MEM32(ctx.esp + 12u);
+    float m[16], r[16], det = 0.0f;
+    std::memcpy(m, base + pM, sizeof(m));
+    bool ok = NativeMatInverse(r, pDet ? &det : nullptr, m);
+    if (pDet) std::memcpy(base + pDet, &det, sizeof(det));
+    if (ok) {
+        std::memcpy(base + pOut, r, sizeof(r));
+        ctx.eax = pOut;
+    } else {
+        ctx.eax = 0u;
+    }
+    ctx.esp += 16u;
+}
+X86_FUNC(sub_0062B4AE) { sub_0062B4B4(ctx, base); }
 
 namespace app {
 

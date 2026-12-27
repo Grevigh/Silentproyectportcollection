@@ -278,23 +278,23 @@ struct Ps {
     std::string Var(uint32_t reg) {
         uint32_t flags = k.count >> 8;  // PS_COMBINERCOUNT flags: 0x10 unique C0 per stage, 0x100 unique C1
         switch (reg) {
-            case 0: return "float4(0,0,0,0)";
-            case 1: return F("pc[%d]", stage == 8 ? 16 : ((flags & 0x10) ? stage * 2 : 0));
-            case 2: return F("pc[%d]", stage == 8 ? 17 : ((flags & 0x100) ? stage * 2 + 1 : 1));
+            case 0: return "min16float4(0,0,0,0)";
+            case 1: return F("((min16float4)pc[%d])", stage == 8 ? 16 : ((flags & 0x10) ? stage * 2 : 0));
+            case 2: return F("((min16float4)pc[%d])", stage == 8 ? 17 : ((flags & 0x100) ? stage * 2 + 1 : 1));
             case 3: return "fogin";
             case 4: return "v0";
             case 5: return "v1";
-            case 8: return "t0";
-            case 9: return "t1";
-            case 10: return "t2";
-            case 11: return "t3";
+            case 8: return "((min16float4)t0)";
+            case 9: return "((min16float4)t1)";
+            case 10: return "((min16float4)t2)";
+            case 11: return "((min16float4)t3)";
             case 12: return "r0";
             case 13: return "r1";
             case 14:
-                return F("%s(float4(%s.rgb + %s.rgb, 0))", clamp_sum ? "saturate" : "", inv_v1 ? "(1 - v1)" : "v1",
-                         inv_r0 ? "(1 - r0)" : "r0");
-            case 15: return "float4(" + e + " * " + f + ", 0)";
-            default: return "float4(0,0,0,0)";
+                return F("%s(min16float4(%s.rgb + %s.rgb, (min16float)0))", clamp_sum ? "saturate" : "",
+                         inv_v1 ? "((min16float)1 - v1)" : "v1", inv_r0 ? "((min16float)1 - r0)" : "r0");
+            case 15: return "min16float4(" + e + " * " + f + ", (min16float)0)";
+            default: return "min16float4(0,0,0,0)";
         }
     }
 
@@ -304,12 +304,12 @@ struct Ps {
         else r += in.chan ? ".a" : ".b";
         switch (in.mod) {
             // PS_INPUTMAPPING
-            case 0x00: return "max(" + r + ", 0)";
-            case 0x20: return "(1 - saturate(" + r + "))";
-            case 0x40: return "(2 * max(" + r + ", 0) - 1)";
-            case 0x60: return "(-2 * max(" + r + ", 0) + 1)";
-            case 0x80: return "(max(" + r + ", 0) - 0.5)";
-            case 0xA0: return "(-max(" + r + ", 0) + 0.5)";
+            case 0x00: return "max(" + r + ", (min16float)0)";
+            case 0x20: return "((min16float)1 - saturate(" + r + "))";
+            case 0x40: return "((min16float)2 * max(" + r + ", (min16float)0) - (min16float)1)";
+            case 0x60: return "((min16float)-2 * max(" + r + ", (min16float)0) + (min16float)1)";
+            case 0x80: return "(max(" + r + ", (min16float)0) - (min16float)0.5)";
+            case 0xA0: return "(-max(" + r + ", (min16float)0) + (min16float)0.5)";
             case 0xC0: return r;
             default: return "-" + r;
         }
@@ -318,11 +318,11 @@ struct Ps {
     static std::string Map(const std::string& v, uint32_t m) {
         switch (m) {
             // PS_COMBINEROUTPUT bias and shift
-            case 0x08: return "(" + v + " - 0.5)";
-            case 0x10: return "(" + v + " * 2)";
-            case 0x18: return "((" + v + " - 0.5) * 2)";
-            case 0x20: return "(" + v + " * 4)";
-            case 0x30: return "(" + v + " / 2)";
+            case 0x08: return "(" + v + " - (min16float)0.5)";
+            case 0x10: return "(" + v + " * (min16float)2)";
+            case 0x18: return "((" + v + " - (min16float)0.5) * (min16float)2)";
+            case 0x20: return "(" + v + " * (min16float)4)";
+            case 0x30: return "(" + v + " * (min16float)0.5)";
             default: return v;
         }
     }
@@ -348,19 +348,19 @@ struct Ps {
         // fl: 1 cd dot, 2 ab dot, 4 mux, 0x38 mapping, 0x40 and 0x80 blue to alpha
         uint32_t cd_dst = output & 0xF, ab_dst = (output >> 4) & 0xF, sum_dst = (output >> 8) & 0xF, fl = output >> 12;
         const char* m = alpha ? "a" : "rgb";
-        const char* T = alpha ? "float" : "float3";
+        const char* T = alpha ? "min16float" : "min16float3";
         const char* n = alpha ? "a" : "c";
         std::string A = Input(a, alpha), B = Input(b, alpha), C = Input(c, alpha), D = Input(d, alpha);
         std::string ab = (fl & 2) ? "dot(" + A + ", " + B + ")" : "(" + A + " * " + B + ")";
         std::string cd = (fl & 1) ? "dot(" + C + ", " + D + ")" : "(" + C + " * " + D + ")";
         uint32_t map = fl & 0x38;
-        code += F("%s ab%s = clamp((%s)%s, -1, 1);\n", T, n, T, Map(ab, map).c_str());
-        code += F("%s cd%s = clamp((%s)%s, -1, 1);\n", T, n, T, Map(cd, map).c_str());
+        code += F("%s ab%s = clamp((%s)%s, (min16float)-1, (min16float)1);\n", T, n, T, Map(ab, map).c_str());
+        code += F("%s cd%s = clamp((%s)%s, (min16float)-1, (min16float)1);\n", T, n, T, Map(cd, map).c_str());
         std::string sum = (fl & 4) ? F("((%s) ? (%s)%s : (%s)%s)",
-                                       ((k.count >> 8) & 1) ? "r0.a >= 0.5" : "(uint(r0.a * 255) & 1) == 1", T,
+                                       ((k.count >> 8) & 1) ? "r0.a >= (min16float)0.5" : "(uint((float)r0.a * 255.0) & 1) == 1", T,
                                        cd.c_str(), T, ab.c_str())
                                    : "(" + ab + " + " + cd + ")";
-        code += F("%s ms%s = clamp((%s)%s, -1, 1);\n", T, n, T, Map(sum, map).c_str());
+        code += F("%s ms%s = clamp((%s)%s, (min16float)-1, (min16float)1);\n", T, n, T, Map(sum, map).c_str());
         std::string post;
         if (const char* r = Dest(ab_dst)) {
             post += F("%s.%s = ab%s;\n", r, m, n);
@@ -522,13 +522,13 @@ std::string FfArg(uint32_t a, int stage, bool alpha) {
         case 0: v = "v0"; break;
         case 1: v = "cur"; break;
         case 2: v = F("t%d", stage); break;
-        case 3: v = "tfactor"; break;
+        case 3: v = "(min16float4)tfactor"; break;
         case 4: v = "v1"; break;
         case 5: v = "tmp"; break;
         default: v = "cur"; break;
     }
     if (a & 0x20) v = "(" + v + ").aaaa";
-    if (a & 0x10) v = "(1 - " + v + ")";
+    if (a & 0x10) v = "((min16float)1 - " + v + ")";
     return "(" + v + ")" + (alpha ? ".a" : ".rgb");
 }
 
@@ -538,24 +538,25 @@ std::string FfOp(uint32_t op, const std::string& a1, const std::string& a2, cons
         case 2: return a1;
         case 3: return a2;
         case 4: return a1 + " * " + a2;
-        case 5: return a1 + " * " + a2 + " * 2";
-        case 6: return a1 + " * " + a2 + " * 4";
+        case 5: return a1 + " * " + a2 + " * (min16float)2";
+        case 6: return a1 + " * " + a2 + " * (min16float)4";
         case 7: return a1 + " + " + a2;
-        case 8: return a1 + " + " + a2 + " - 0.5";
-        case 9: return "(" + a1 + " + " + a2 + " - 0.5) * 2";
+        case 8: return a1 + " + " + a2 + " - (min16float)0.5";
+        case 9: return "(" + a1 + " + " + a2 + " - (min16float)0.5) * (min16float)2";
         case 10: return a1 + " - " + a2;
-        case 11: return a1 + " + " + a2 + " * (1 - " + a1 + ")";
+        case 11: return a1 + " + " + a2 + " * ((min16float)1 - " + a1 + ")";
         case 12: return "lerp(" + a2 + ", " + a1 + ", v0.a)";
         case 13: return "lerp(" + a2 + ", " + a1 + ", cur.a)";
         case 14: return F("lerp(%s, %s, t%d.a)", a2.c_str(), a1.c_str(), stage);
-        case 15: return "lerp(" + a2 + ", " + a1 + ", tfactor.a)";
-        case 16: return F("%s + %s * (1 - t%d.a)", a1.c_str(), a2.c_str(), stage);
+        case 15: return "lerp(" + a2 + ", " + a1 + ", (min16float)tfactor.a)";
+        case 16: return F("%s + %s * ((min16float)1 - t%d.a)", a1.c_str(), a2.c_str(), stage);
         case 18: return alpha ? a1 : a1 + " + " + a2 + " * " + a1.substr(0, a1.size() - 4) + ".a";
         case 19: return alpha ? a1 : a1 + " * " + a2 + " + " + a1.substr(0, a1.size() - 4) + ".a";
-        case 20: return alpha ? a1 : a1 + " + " + a2 + " * (1 - " + a1.substr(0, a1.size() - 4) + ".a)";
-        case 21: return alpha ? a1 : "(1 - " + a1 + ") * " + a2 + " + " + a1.substr(0, a1.size() - 4) + ".a";
-        case 22: return F("saturate(dot((%s - 0.5) * 2, (%s - 0.5) * 2))", alpha ? ("float3(" + a1 + ",0,0)").c_str() : a1.c_str(),
-                          alpha ? ("float3(" + a2 + ",0,0)").c_str() : a2.c_str());
+        case 20: return alpha ? a1 : a1 + " + " + a2 + " * ((min16float)1 - " + a1.substr(0, a1.size() - 4) + ".a)";
+        case 21: return alpha ? a1 : "((min16float)1 - " + a1 + ") * " + a2 + " + " + a1.substr(0, a1.size() - 4) + ".a";
+        case 22: return F("saturate(dot((%s - (min16float)0.5) * (min16float)2, (%s - (min16float)0.5) * (min16float)2))",
+                          alpha ? ("min16float3(" + a1 + ",0,0)").c_str() : a1.c_str(),
+                          alpha ? ("min16float3(" + a2 + ",0,0)").c_str() : a2.c_str());
         case 23: return a0 + " + " + a1 + " * " + a2;
         case 24: return "lerp(" + a2 + ", " + a1 + ", " + a0 + ")";
         default: return alpha ? "cur.a" : "cur.rgb";
@@ -880,22 +881,36 @@ std::string PcPsRegName(uint32_t tok, bool is_ps14) {
     }
 }
 
-std::string PcPsSrc(uint32_t tok, bool is_ps14) {
-    std::string base = PcPsRegName(tok, is_ps14);
+std::string PcPsSrc16(uint32_t tok, bool is_ps14, const bool def_used[16], const float def_val[16][4]) {
+    uint32_t rnum = tok & 0x7FFu;
+    uint32_t rtype = ((tok >> 28) & 0x7u) | ((tok >> 8) & 0x18u);
+    std::string base;
+    if (rtype == 2) {
+        uint32_t cidx = rnum & 15u;
+        if (def_used[cidx]) {
+            base = F("min16float4(%.7g, %.7g, %.7g, %.7g)", def_val[cidx][0], def_val[cidx][1], def_val[cidx][2], def_val[cidx][3]);
+        } else {
+            base = F("clamp((min16float4)pc[%u], (min16float)-1.0, (min16float)1.0)", cidx);
+        }
+    } else if (rtype == 3 && is_ps14) {
+        base = F("(min16float4)tc%u", rnum & 3u);
+    } else {
+        base = PcPsRegName(tok, is_ps14);
+    }
     uint32_t sw = (tok >> 16) & 0xFFu;
     uint32_t mod = (tok >> 24) & 0xFu;
     std::string e = "(" + base + ")." + PcSwiz(sw);
     switch (mod) {
-        case 1: return "(-" + e + ")";                     // NEG
-        case 2: return "(" + e + " - 0.5)";                // BIAS
-        case 3: return "(-(" + e + " - 0.5))";             // BIASNEG
-        case 4: return "((" + e + " - 0.5) * 2.0)";        // SIGN (bx2)
-        case 5: return "(-(" + e + " - 0.5) * 2.0)";       // SIGNNEG
-        case 6: return "(1.0 - saturate(" + e + "))";      // COMP
-        case 7: return "(" + e + " * 2.0)";                // X2
-        case 8: return "(-" + e + " * 2.0)";               // X2NEG
-        case 9: return "(" + e + " / max((" + base + ").z, 1e-5))";   // DZ
-        case 10: return "(" + e + " / max((" + base + ").w, 1e-5))";  // DW
+        case 1: return "(-" + e + ")";                                      // NEG
+        case 2: return "(" + e + " - (min16float)0.5)";                      // BIAS
+        case 3: return "(-(" + e + " - (min16float)0.5))";                   // BIASNEG
+        case 4: return "((" + e + " - (min16float)0.5) * (min16float)2.0)"; // SIGN (bx2)
+        case 5: return "(-(" + e + " - (min16float)0.5) * (min16float)2.0)";// SIGNNEG
+        case 6: return "((min16float)1.0 - saturate(" + e + "))";           // COMP
+        case 7: return "(" + e + " * (min16float)2.0)";                      // X2
+        case 8: return "(-" + e + " * (min16float)2.0)";                     // X2NEG
+        case 9: return "(" + e + " / max((" + base + ").z, (min16float)1e-4))";   // DZ
+        case 10: return "(" + e + " / max((" + base + ").w, (min16float)1e-4))";  // DW
         default: return e;
     }
 }
@@ -905,11 +920,13 @@ std::string PcPsSrc(uint32_t tok, bool is_ps14) {
 std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
     std::string s = Common();
     s += PsHelpers();
-    s += "float4 ps_cnd(float4 a, float4 b, float4 c) {\n"
-         "    return float4(a.x > 0.5 ? b.x : c.x, a.y > 0.5 ? b.y : c.y, a.z > 0.5 ? b.z : c.z, a.w > 0.5 ? b.w : c.w);\n"
+    s += "min16float4 ps_cnd(min16float4 a, min16float4 b, min16float4 c) {\n"
+         "    return min16float4(a.x > (min16float)0.5 ? b.x : c.x, a.y > (min16float)0.5 ? b.y : c.y,\n"
+         "                       a.z > (min16float)0.5 ? b.z : c.z, a.w > (min16float)0.5 ? b.w : c.w);\n"
          "}\n"
-         "float4 ps_cmp(float4 a, float4 b, float4 c) {\n"
-         "    return float4(a.x >= 0.0 ? b.x : c.x, a.y >= 0.0 ? b.y : c.y, a.z >= 0.0 ? b.z : c.z, a.w >= 0.0 ? b.w : c.w);\n"
+         "min16float4 ps_cmp(min16float4 a, min16float4 b, min16float4 c) {\n"
+         "    return min16float4(a.x >= (min16float)0.0 ? b.x : c.x, a.y >= (min16float)0.0 ? b.y : c.y,\n"
+         "                       a.z >= (min16float)0.0 ? b.z : c.z, a.w >= (min16float)0.0 ? b.w : c.w);\n"
          "}\n";
     for (int i = 0; i < 4; i++) {
         const TexInfo& t = k.tex[i];
@@ -918,13 +935,13 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
     }
     s += "float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n";
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
-    s += "    float4 v0 = i.d0, v1 = i.d1;\n";
-    s += "    float4 t0 = 0, t1 = 0, t2 = 0, t3 = 0;\n";
-    s += "    float4 r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0;\n";
-    s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
-    s += "    float4 local_c[16];\n";
-    // Direct3D 8 ps_1_1..ps_1_4 clamps pixel shader constant registers to [-1, +1]
-    s += "    for (int ci = 0; ci < 16; ++ci) local_c[ci] = clamp(pc[ci], -1.0, 1.0);\n";
+    s += "    min16float4 v0 = (min16float4)i.d0, v1 = (min16float4)i.d1;\n";
+    s += "    min16float4 t0 = (min16float4)0, t1 = (min16float4)0, t2 = (min16float4)0, t3 = (min16float4)0;\n";
+    s += "    min16float4 r0 = (min16float4)0, r1 = (min16float4)0, r2 = (min16float4)0, r3 = (min16float4)0, r4 = (min16float4)0, r5 = (min16float4)0;\n";
+    s += "    min16float4 fogin = min16float4((min16float3)fogcolor.rgb, (min16float)saturate(i.fogamt));\n";
+
+    bool def_used[16] = {};
+    float def_val[16][4] = {};
 
     uint32_t ver = prog.empty() ? 0xFFFF0101u : prog[0];
     bool is_ps14 = ((ver & 0xFFu) >= 4u);
@@ -936,29 +953,22 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
                 const char* bc = (t.flags & kTexBorderWhite) ? "float4(1,1,1,1)"
                                : (t.flags & kTexBorderAlpha) ? "float4(0,0,0,1)"
                                                              : "float4(0,0,0,0)";
-                return F("border2d(tex%d, smp%d, %s, %uu, %s)", st, st, uv2.c_str(), bmask, bc);
+                return F("(min16float4)border2d(tex%d, smp%d, %s, %uu, %s)", st, st, uv2.c_str(), bmask, bc);
             }
-            return F("tex%d.Sample(smp%d, %s)", st, st, uv2.c_str());
+            return F("(min16float4)tex%d.Sample(smp%d, %s)", st, st, uv2.c_str());
         }
         if (t.kind == kTexCube || t.kind == kTex3D) {
-            return F("tex%d.Sample(smp%d, %s)", st, st, uvw3.c_str());
+            return F("(min16float4)tex%d.Sample(smp%d, %s)", st, st, uvw3.c_str());
         }
         // Unbound texture stage in Direct3D 8 ps_1_x reads opaque black (0, 0, 0, 1), never white!
-        return "float4(0,0,0,1)";
+        return "min16float4(0,0,0,1)";
     };
     auto sample2d = [&](int st, const std::string& uv2) -> std::string {
         return sample_stage(st, uv2, "float3(" + uv2 + ", 0.0)");
     };
 
-    // Helper reading pc[] via local_c[] so `def cN` overrides work!
     auto ps_src = [&](uint32_t tok) -> std::string {
-        std::string e = PcPsSrc(tok, is_ps14);
-        size_t pos = 0;
-        while ((pos = e.find("pc[", pos)) != std::string::npos) {
-            e.replace(pos, 3, "local_c[");
-            pos += 8;
-        }
-        return e;
+        return PcPsSrc16(tok, is_ps14, def_used, def_val);
     };
 
     size_t idx = 1;
@@ -969,15 +979,15 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
         if (op == 0xFFFEu) { idx += (op_tok >> 16) & 0x7FFFu; continue; }
         if (op == 0 || op == 0xFFFDu) continue;  // NOP / PHASE
 
-        if (op == 81) {  // DEF cN, x, y, z, w
+        if (op == 81) {  // DEF cN, x, y, z, w — fold into compile-time constant (eliminates local_c[16] register spill)
             if (idx + 5 > prog.size()) break;
             uint32_t cidx = prog[idx++] & 15u;
-            float f[4];
+            def_used[cidx] = true;
             for (int j = 0; j < 4; ++j) {
-                std::memcpy(&f[j], &prog[idx++], 4);
-                f[j] = std::clamp(f[j], -1.0f, 1.0f);
+                float fv = 0.0f;
+                std::memcpy(&fv, &prog[idx++], 4);
+                def_val[cidx][j] = std::clamp(fv, -1.0f, 1.0f);
             }
-            s += F("    local_c[%u] = float4(%.7g, %.7g, %.7g, %.7g);\n", cidx, f[0], f[1], f[2], f[3]);
             continue;
         }
         if (op == 64) {  // TEXCOORD / TEXCRD
@@ -991,14 +1001,14 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
                        ps_src(st0).c_str(), PcMask(wm).c_str());
             } else {
                 uint32_t dreg = dt & 3u;
-                s += F("    t%u = saturate(tc%u);\n", dreg, dreg);
+                s += F("    t%u = (min16float4)saturate(tc%u);\n", dreg, dreg);
             }
             continue;
         }
         if (op == 65) {  // TEXKILL
             if (idx >= prog.size()) break;
             uint32_t dt = prog[idx++];
-            s += F("    clip((%s).xyz);\n", PcPsRegName(dt, is_ps14).c_str());
+            s += F("    clip((float3)(%s).xyz);\n", PcPsRegName(dt, is_ps14).c_str());
             continue;
         }
         if (op == 66) {  // TEX / TEXLD
@@ -1011,7 +1021,7 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
                 uint32_t wm = (dt >> 16) & 0xFu;
                 std::string se = ps_src(st0);
                 s += F("    r%u.%s = (%s).%s;\n", dreg, PcMask(wm).c_str(),
-                       sample_stage(int(dreg & 3u), "(" + se + ").xy", "(" + se + ").xyz").c_str(),
+                       sample_stage(int(dreg & 3u), "(float2)(" + se + ").xy", "(float3)(" + se + ").xyz").c_str(),
                        PcMask(wm).c_str());
             } else {
                 uint32_t st = dreg & 3u;
@@ -1026,7 +1036,7 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
             if (idx + 2 > prog.size()) break;
             uint32_t dt = prog[idx++], st0 = prog[idx++];
             uint32_t dreg = dt & 3u;
-            s += F("    { float2 duv = (%s).xy; float2 buv = tc%u.xy + float2(duv.x*bumpmat[%u].x + duv.y*bumpmat[%u].z, duv.x*bumpmat[%u].y + duv.y*bumpmat[%u].w); t%u = %s; }\n",
+            s += F("    { float2 duv = (float2)(%s).xy; float2 buv = tc%u.xy + float2(duv.x*bumpmat[%u].x + duv.y*bumpmat[%u].z, duv.x*bumpmat[%u].y + duv.y*bumpmat[%u].w); t%u = %s; }\n",
                    ps_src(st0).c_str(), dreg, dreg, dreg, dreg, dreg, dreg, sample2d(int(dreg), "buv").c_str());
             continue;
         }
@@ -1034,14 +1044,14 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
             if (idx + 2 > prog.size()) break;
             uint32_t dt = prog[idx++], st0 = prog[idx++];
             uint32_t dreg = dt & 3u;
-            s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), "(" + ps_src(st0) + ").wx").c_str());
+            s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), "(float2)(" + ps_src(st0) + ").wx").c_str());
             continue;
         }
         if (op == 70) {  // TEXREG2GB
             if (idx + 2 > prog.size()) break;
             uint32_t dt = prog[idx++], st0 = prog[idx++];
             uint32_t dreg = dt & 3u;
-            s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), "(" + ps_src(st0) + ").yz").c_str());
+            s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), "(float2)(" + ps_src(st0) + ").yz").c_str());
             continue;
         }
         if (op >= 71 && op <= 77) {  // TEXM3x2PAD..TEXM3x3VSPEC (do NOT include 80=CND!)
@@ -1066,11 +1076,11 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
             uint32_t dreg = dt & 3u;
             if (op == 82) {
                 std::string se = ps_src(st0);
-                s += F("    t%u = %s;\n", dreg, sample_stage(int(dreg), "(" + se + ").xy", "(" + se + ").xyz").c_str());
+                s += F("    t%u = %s;\n", dreg, sample_stage(int(dreg), "(float2)(" + se + ").xy", "(float3)(" + se + ").xyz").c_str());
             } else if (op == 83) {
-                s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), F("float2(saturate(dot(tc%u.xyz, (%s).xyz)), 0.0)", dreg, ps_src(st0).c_str())).c_str());
+                s += F("    t%u = %s;\n", dreg, sample2d(int(dreg), F("float2(saturate(dot(tc%u.xyz, (float3)(%s).xyz)), 0.0)", dreg, ps_src(st0).c_str())).c_str());
             } else if (op == 85) {
-                s += F("    t%u = saturate(dot(tc%u.xyz, (%s).xyz)).xxxx;\n", dreg, dreg, ps_src(st0).c_str());
+                s += F("    t%u = (min16float4)saturate(dot(tc%u.xyz, (float3)(%s).xyz)).xxxx;\n", dreg, dreg, ps_src(st0).c_str());
             }
             continue;
         }
@@ -1093,8 +1103,8 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
         uint32_t dmod = (dt >> 20) & 0xFu;
         uint32_t dshift = (dt >> 24) & 0xFu;
         std::string a = ps_src(st[0]);
-        std::string b = nsrc > 1 ? ps_src(st[1]) : "0";
-        std::string c = nsrc > 2 ? ps_src(st[2]) : "0";
+        std::string b = nsrc > 1 ? ps_src(st[1]) : "(min16float4)0";
+        std::string c = nsrc > 2 ? ps_src(st[2]) : "(min16float4)0";
 
         std::string rhs;
         switch (op) {
@@ -1111,23 +1121,23 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
             case 89: rhs = "(dot((" + a + ").xy, (" + b + ").xy) + (" + c + ").x).xxxx"; break;
             default: rhs = a; break;
         }
-        if (dshift == 1) rhs = "(" + rhs + " * 2.0)";
-        else if (dshift == 2) rhs = "(" + rhs + " * 4.0)";
-        else if (dshift == 3) rhs = "(" + rhs + " * 8.0)";
-        else if (dshift == 15) rhs = "(" + rhs + " * 0.5)";
-        else if (dshift == 14) rhs = "(" + rhs + " * 0.25)";
-        else if (dshift == 13) rhs = "(" + rhs + " * 0.125)";
+        if (dshift == 1) rhs = "(" + rhs + " * (min16float)2.0)";
+        else if (dshift == 2) rhs = "(" + rhs + " * (min16float)4.0)";
+        else if (dshift == 3) rhs = "(" + rhs + " * (min16float)8.0)";
+        else if (dshift == 15) rhs = "(" + rhs + " * (min16float)0.5)";
+        else if (dshift == 14) rhs = "(" + rhs + " * (min16float)0.25)";
+        else if (dshift == 13) rhs = "(" + rhs + " * (min16float)0.125)";
         // Direct3D 8 ps_1_1..ps_1_4 hardware clamps every instruction result to [0,1] (_sat) or [-1,1] (default)
         if (dmod & 1u) rhs = "saturate(" + rhs + ")";
-        else rhs = "clamp(" + rhs + ", -1.0, 1.0)";
+        else rhs = "clamp(" + rhs + ", (min16float)-1.0, (min16float)1.0)";
 
         std::string m = PcMask(wm);
         s += F("    %s.%s = (%s).%s;\n", dst.c_str(), m.c_str(), rhs.c_str(), m.c_str());
     }
 
-    s += "    float4 r0_out = saturate(r0);\n";
-    s += "    float4 outc = float4(lerp(fogin.rgb, r0_out.rgb, fogin.a), r0_out.a);\n";
-    s += "    alphatest(outc.a);\n" + Hooks().Output() + "    return outc;\n}\n";
+    s += "    min16float4 r0_out = saturate(r0);\n";
+    s += "    min16float4 outc = min16float4(lerp(fogin.rgb, r0_out.rgb, fogin.a), r0_out.a);\n";
+    s += "    alphatest((float)outc.a);\n" + Hooks().Output() + "    return (float4)outc;\n}\n";
     return s;
 }
 
@@ -1337,17 +1347,18 @@ std::string PixelHlsl(const PixelKey& k) {
     }
     s += F("float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n");
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
-    s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
+    s += k.two_sided ? "    min16float4 v0 = (min16float4)(front ? i.d0 : i.b0), v1 = (min16float4)(front ? i.d1 : i.b1);\n"
+                     : "    min16float4 v0 = (min16float4)i.d0, v1 = (min16float4)i.d1;\n";
     // On NV2A, D3DRS_SPECULARENABLE only gates the fixed-function pixel pipeline's specular add;
     // programmable pixel shaders always read raw v1 from the vertex shader (e.g. SH2 fog in v1.a & lighting in v1.rgb).
-    if (!k.programmable) s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
+    if (!k.programmable) s += "    if (misc.w == 0) v1 = min16float4(0, 0, 0, 1);\n";
     s += "    float pfog = saturate(i.fogamt);\n";
     s += "    if (i.fogcoeff.z > 0.5 && (i.fogcoeff.z > 1.5 || fogp.w == 4) && i.fogray.z > 0.001) {\n";
     s += "        float finv = rsqrt(max(dot(i.fogray * i.fogray, float3(0.285, 0.160, 1.0)), 1.0));\n";
     s += "        pfog = saturate(i.fogcoeff.x + i.fogcoeff.y * finv);\n";
     s += "    }\n";
-    s += "    if (i.fogcoeff.z > 1.5) v1.a = pfog;\n";
-    s += "    float4 fogin = float4(fogcolor.rgb, i.fogcoeff.z > 1.5 ? saturate(i.fogamt) : pfog);\n";
+    s += "    if (i.fogcoeff.z > 1.5) v1.a = (min16float)pfog;\n";
+    s += "    min16float4 fogin = min16float4((min16float3)fogcolor.rgb, (min16float)(i.fogcoeff.z > 1.5 ? saturate(i.fogamt) : pfog));\n";
     std::string body;
     if (k.programmable) {
         for (int i = 0; i < 4; i++) {
@@ -1360,7 +1371,7 @@ std::string PixelHlsl(const PixelKey& k) {
             if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
         }
         uint32_t mode0 = k.tex_modes & 0x1F;
-        body += F("float4 r0 = float4(0, 0, 0, %s), r1 = 0;\n", mode0 ? "t0.a" : "1");
+        body += F("min16float4 r0 = min16float4(0, 0, 0, %s), r1 = (min16float4)0;\n", mode0 ? "(min16float)t0.a" : "(min16float)1");
         Ps ps{k};
         uint32_t n = std::min<uint32_t>(k.count & 0xFF, 8);
         for (uint32_t st = 0; st < n; st++) {
@@ -1382,14 +1393,14 @@ std::string PixelHlsl(const PixelKey& k) {
             std::string A = ps.Input(ParseIn(k.final_abcd >> 24), false), B = ps.Input(ParseIn((k.final_abcd >> 16) & 0xFF), false),
                         C = ps.Input(ParseIn((k.final_abcd >> 8) & 0xFF), false), D = ps.Input(ParseIn(k.final_abcd & 0xFF), false),
                         G = ps.Input(ParseIn((k.final_efg >> 8) & 0xFF), true);
-            body += "float4 outc;\n";
+            body += "min16float4 outc;\n";
             body += "outc.rgb = " + D + " + lerp(" + C + ", " + B + ", " + A + ");\n";
             body += "outc.a = " + G + ";\n";
         } else {
-            body += "float4 outc = float4(lerp(fogin.rgb, r0.rgb, fogin.a), r0.a);\n";
+            body += "min16float4 outc = min16float4(lerp(fogin.rgb, r0.rgb, fogin.a), r0.a);\n";
         }
     } else {
-        body += "float4 cur = v0, tmp = 0;\n";
+        body += "min16float4 cur = v0, tmp = (min16float4)0;\n";
         for (int i = 0; i < 4; i++) {
             const uint32_t* f = k.ff[i];
             if (f[0] <= 1) break;
@@ -1404,36 +1415,36 @@ std::string PixelHlsl(const PixelKey& k) {
             std::string uv = TexUv(t, i, raw_uv);
             std::string cube;
             if (t.shadow)
-                body += F("float4 t%d = shadow(tex%d, smp%d, ", i, i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
+                body += F("min16float4 t%d = (min16float4)shadow(tex%d, smp%d, ", i, i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
                         F(", tc%d.z / tc%d.w, %d, i.pos.xy, texsize[%d].xy);\n", i, i, t.shadow, i);
             else if (t.kind == kTex2D && (t.flags & kTexWide))
-                body += F("float4 t%d = spreadtap(tex%d, smp%d, %s, spread[%d], %s);\n", i, i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
+                body += F("min16float4 t%d = (min16float4)spreadtap(tex%d, smp%d, %s, spread[%d], %s);\n", i, i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
             else if (t.kind == kTex2D && bmask) {
                 const char* bc = (t.flags & kTexBorderWhite) ? "float4(1,1,1,1)"
                                : (t.flags & kTexBorderAlpha) ? "float4(0,0,0,1)"
                                                              : "float4(0,0,0,0)";
-                body += F("float4 t%d = border2d(tex%d, smp%d, %s, %uu, %s);\n", i, i, i, uv.c_str(), bmask, bc);
+                body += F("min16float4 t%d = (min16float4)border2d(tex%d, smp%d, %s, %uu, %s);\n", i, i, i, uv.c_str(), bmask, bc);
             }
-            else if (t.kind == kTex2D) body += F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
-            else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
-            else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
-            else body += F("float4 t%d = float4(1,1,1,1);\n", i);
+            else if (t.kind == kTex2D) body += F("min16float4 t%d = (min16float4)tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
+            else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("min16float4 t%d = (min16float4)(%s);\n", i, cube.c_str());
+            else if (t.kind) body += F("min16float4 t%d = (min16float4)tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
+            else body += F("min16float4 t%d = min16float4(1,1,1,1);\n", i);
             body += Hooks().Fetched(t, i);
-            if ((k.alphakill >> i) & 1) body += F("if (t%d.a == 0) discard;\n", i);
+            if ((k.alphakill >> i) & 1) body += F("if (t%d.a == (min16float)0) discard;\n", i);
             const char* dst = f[8] == 5 ? "tmp" : "cur";
             std::string rgb = FfOp(f[0], FfArg(f[1], i, false), FfArg(f[2], i, false), FfArg(f[3], i, false), i, false);
             std::string a = f[4] <= 1 ? std::string("cur.a") : FfOp(f[4], FfArg(f[5], i, true), FfArg(f[6], i, true), FfArg(f[7], i, true), i, true);
-            body += F("{ float3 c3 = saturate(%s); float c1 = saturate(%s); %s = float4(c3, c1); }\n", rgb.c_str(), a.c_str(), dst);
+            body += F("{ min16float3 c3 = saturate((min16float3)(%s)); min16float c1 = saturate((min16float)(%s)); %s = min16float4(c3, c1); }\n", rgb.c_str(), a.c_str(), dst);
             // On NV2A hardware, r0 (D3DTA_CURRENT in stages >= 1) is pre-initialized to (0,0,0, t0.a).
             // Stage 0 reads v0 for D3DTA_CURRENT, so if stage 0 writes to TEMP (r1), r0 still holds (0,0,0, t0.a).
             if (i == 0 && f[8] == 5) {
-                body += t.kind ? "cur = float4(0, 0, 0, t0.a);\n" : "cur = float4(0, 0, 0, 1);\n";
+                body += t.kind ? "cur = min16float4(0, 0, 0, t0.a);\n" : "cur = min16float4(0, 0, 0, 1);\n";
             }
         }
         body += "cur.rgb = saturate(cur.rgb + v1.rgb);\n";
-        body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
+        body += "min16float4 outc = min16float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
-    body += "alphatest(outc.a);\n" + Hooks().Output() + "return outc;\n}\n";
+    body += "alphatest((float)outc.a);\n" + Hooks().Output() + "return (float4)outc;\n}\n";
     s += body;
     return k.quad ? QuadHlsl(std::move(s)) : s;
 }

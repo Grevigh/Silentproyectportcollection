@@ -10,6 +10,7 @@
 #include "core/config.h"
 #include "core/log.h"
 #include "core/storage.h"
+#include "gpu/backend.h"
 
 namespace br::host {
 
@@ -239,9 +240,16 @@ void Pace() {
     if (span >= 2.0) {
         const double target_hz = (cap > 60u) ? double(cap)
                                              : ((cap != 0 && !use_skip && cap <= 30) ? double(cap) : 60.0);
-        LOGR("perf: %.1f fps (%.1f ticks/s %.0f%%) cap=%u skip=%d scale=%u%% | avg %.1f ms max %.1f ms | sleep %.1f ms | over %u/%u",
-             s_rendered / span, s_ticks / span, (s_ticks / span) * (100.0 / target_hz), cap, int(use_skip), cfg.render_scale,
-             s_sum_ms / s_ticks, s_max_ms, s_slept_ms / s_ticks, s_over, s_ticks);
+        const float gpu_pct = gpu::g_gpu_load.load(std::memory_order_relaxed);
+        if (gpu_pct >= 0.0f) {
+            LOGR("perf: %.1f fps (%.1f ticks/s %.0f%%) cap=%u skip=%d scale=%u%% | avg %.1f ms max %.1f ms | sleep %.1f ms | gpu %.0f%% | over %u/%u",
+                 s_rendered / span, s_ticks / span, (s_ticks / span) * (100.0 / target_hz), cap, int(use_skip), cfg.render_scale,
+                 s_sum_ms / s_ticks, s_max_ms, s_slept_ms / s_ticks, gpu_pct, s_over, s_ticks);
+        } else {
+            LOGR("perf: %.1f fps (%.1f ticks/s %.0f%%) cap=%u skip=%d scale=%u%% | avg %.1f ms max %.1f ms | sleep %.1f ms | over %u/%u",
+                 s_rendered / span, s_ticks / span, (s_ticks / span) * (100.0 / target_hz), cap, int(use_skip), cfg.render_scale,
+                 s_sum_ms / s_ticks, s_max_ms, s_slept_ms / s_ticks, s_over, s_ticks);
+        }
         s_win_start = done;
         s_ticks = s_rendered = s_over = 0;
         s_sum_ms = s_max_ms = s_slept_ms = 0;

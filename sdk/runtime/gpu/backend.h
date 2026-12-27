@@ -64,5 +64,7 @@ inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};
+// Percent of wall time the GPU was executing frames' command buffers (-1 if timestamps unavailable)
+inline std::atomic<float> g_gpu_load{-1.0f};
 
 }  // namespace gpu
