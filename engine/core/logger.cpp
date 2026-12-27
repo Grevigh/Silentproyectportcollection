@@ -45,6 +45,8 @@ namespace fs = std::filesystem;
 constexpr const char* kLogPrefix = "silenthill4";
 #elif defined(SH_GAME_SH3_PC)
 constexpr const char* kLogPrefix = "silenthill3";
+#elif defined(SH_GAME_CHAOS)
+constexpr const char* kLogPrefix = "chaoslegion";
 #else
 constexpr const char* kLogPrefix = "silenthill2";
 #endif

@@ -53,17 +53,18 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             "platforms;android-34" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
 
-      - name: Decrypt SH2, SH3 PC & SH4 executables
+      - name: Decrypt SH2, SH3 PC, SH4 & Chaos Legion executables
         env:
           XBE_KEY: ${{ secrets.XBE_KEY }}
           SH3_PC_KEY: ${{ secrets.SH3_PC_KEY }}
+          CHAOS_KEY: ${{ secrets.CHAOS_KEY }}
         run: |
           if [ -z "$XBE_KEY" ]; then echo "::error::Missing XBE_KEY secret"; exit 1; fi
           if [ -z "$SH3_PC_KEY" ]; then echo "::error::Missing SH3_PC_KEY secret"; exit 1; fi
           if [ ! -f ci/sh2_default.xbe.enc ]; then echo "::error::Missing ci/sh2_default.xbe.enc"; exit 1; fi
           if [ ! -f ci/sh3_pc.exe.enc ]; then echo "::error::Missing ci/sh3_pc.exe.enc"; exit 1; fi
           if [ ! -f ci/sh4_default.xbe.enc ]; then echo "::error::Missing ci/sh4_default.xbe.enc"; exit 1; fi
-          mkdir -p assets/sh2 assets/sh3_pc assets/sh4
+          mkdir -p assets/sh2 assets/sh3_pc assets/sh4 assets/chaos_legion
           printf '%s' "$XBE_KEY" | tr -d '\r\n' > "$RUNNER_TEMP/xbe.key"
           printf '%s' "$SH3_PC_KEY" | tr -d '\r\n' > "$RUNNER_TEMP/sh3_pc.key"
 
@@ -73,6 +74,20 @@ jobs:
             -in ci/sh4_default.xbe.enc -out assets/sh4/default.xbe -pass "file:$RUNNER_TEMP/xbe.key"
           openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 \
             -in ci/sh3_pc.exe.enc -out assets/sh3_pc/sh3.exe -pass "file:$RUNNER_TEMP/sh3_pc.key"
+          if [ -n "$CHAOS_KEY" ] && [ -f ci/chaos_legion.exe.enc ]; then
+            printf '%s' "$CHAOS_KEY" | tr -d '\r\n' > "$RUNNER_TEMP/chaos.key"
+            openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 \
+              -in ci/chaos_legion.exe.enc -out assets/chaos_legion/ChaosLegion.exe -pass "file:$RUNNER_TEMP/chaos.key"
+            rm -f "$RUNNER_TEMP/chaos.key"
+            shac=$(sha1sum assets/chaos_legion/ChaosLegion.exe | cut -d' ' -f1)
+            echo "Chaos Legion exe SHA-1: $shac"
+            if [ "$shac" != "e92a05946c13d293cc9b29d5d23de7d8296b1d69" ]; then
+              echo "::error::SHA-1 mismatch for ChaosLegion.exe"
+              exit 1
+            fi
+          else
+            echo "::warning::CHAOS_KEY secret or ci/chaos_legion.exe.enc not present — skipping Chaos Legion bonus target"
+          fi
           rm -f "$RUNNER_TEMP/xbe.key" "$RUNNER_TEMP/sh3_pc.key"
 
           sha2=$(sha1sum assets/sh2/default.xbe | cut -d' ' -f1)

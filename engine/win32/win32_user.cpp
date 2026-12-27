@@ -6,6 +6,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "core/log.h"
 #include "core/runtime_host.h"
@@ -19,6 +20,7 @@ namespace {
 
 constexpr uint32_t kMainHwnd = 0x00011000u;
 uint32_t g_wndproc = 0;
+std::thread::id g_gui_tid{};
 uint32_t g_win_w = 1024;
 uint32_t g_win_h = 768;
 bool g_quit = false;
@@ -78,6 +80,13 @@ void SetMainWindowSize(uint32_t w, uint32_t h) {
     if (w > 0 && h > 0) { g_win_w = w; g_win_h = h; }
 }
 
+WIN32_STDCALL(RegisterClassA, 1) {
+    if (a[0] && mem::IsCommitted(a[0] + 8u)) {
+        g_wndproc = R32(a[0] + 4u);
+        LOGI("user32: RegisterClassA wndproc=%08X", g_wndproc);
+    }
+    return 0xC001u;
+}
 WIN32_STDCALL(RegisterClassExA, 1) {
     if (a[0] && mem::IsCommitted(a[0] + 12u)) {
         g_wndproc = R32(a[0] + 8u);
@@ -92,12 +101,21 @@ WIN32_STDCALL(CreateWindowExA, 12) {
         g_win_h = h;
     }
     LOGI("user32: CreateWindowExA -> hwnd=%08X (%ux%u)", kMainHwnd, g_win_w, g_win_h);
+    g_gui_tid = std::this_thread::get_id();
     if (g_wndproc) {
         CallGuest(ctx, g_wndproc, {kMainHwnd, 0x0001u /*WM_CREATE*/, 0u, 0u});
     }
     return kMainHwnd;
 }
-WIN32_STDCALL(ShowWindow, 2) { return 1u; }
+WIN32_STDCALL(ShowWindow, 2) {
+    if (a[1] != 0u) {
+        std::lock_guard<std::mutex> lk(g_msg_lock);
+        g_msgs.push_back({kMainHwnd, 0x0005u /*WM_SIZE*/, 0u /*SIZE_RESTORED*/,
+                          (g_win_w & 0xFFFFu) | ((g_win_h & 0xFFFFu) << 16)});
+        g_msgs.push_back({kMainHwnd, 0x0006u /*WM_ACTIVATE*/, 1u /*WA_ACTIVE*/, 0u});
+    }
+    return 1u;
+}
 WIN32_STDCALL(UpdateWindow, 1) { return 1u; }
 WIN32_STDCALL(SetForegroundWindow, 1) { return 1u; }
 WIN32_STDCALL(GetForegroundWindow, 0) { return kMainHwnd; }
@@ -105,10 +123,59 @@ WIN32_STDCALL(SetFocus, 1) { return kMainHwnd; }
 WIN32_STDCALL(FindWindowA, 2) { return 0u; }
 WIN32_STDCALL(IsIconic, 1) { return br::host::Foreground() ? 0u : 1u; }
 WIN32_STDCALL(SetWindowPos, 7) { return 1u; }
+WIN32_STDCALL(MoveWindow, 6) {
+    uint32_t w = a[3], h = a[4];
+    if (w > 100 && w < 8192 && h > 100 && h < 8192) { g_win_w = w; g_win_h = h; }
+    return 1u;
+}
+WIN32_STDCALL(AdjustWindowRect, 3) { return 1u; }
 WIN32_STDCALL(AdjustWindowRectEx, 4) { return 1u; }
 WIN32_STDCALL(GetWindowRect, 2) {
     if (a[1]) { W32(a[1] + 0, 0); W32(a[1] + 4, 0); W32(a[1] + 8, g_win_w); W32(a[1] + 12, g_win_h); }
     return 1u;
+}
+WIN32_STDCALL(GetClientRect, 2) {
+    if (a[1]) { W32(a[1] + 0, 0); W32(a[1] + 4, 0); W32(a[1] + 8, g_win_w); W32(a[1] + 12, g_win_h); }
+    return 1u;
+}
+WIN32_STDCALL(SetRect, 5) {
+    if (a[0]) { W32(a[0] + 0, a[1]); W32(a[0] + 4, a[2]); W32(a[0] + 8, a[3]); W32(a[0] + 12, a[4]); }
+    return 1u;
+}
+WIN32_STDCALL(DestroyWindow, 1) { return 1u; }
+WIN32_STDCALL(ValidateRect, 2) { return 1u; }
+WIN32_STDCALL(ShowCursor, 1) {
+    static int32_t s_cnt = 0;
+    s_cnt += a[0] ? 1 : -1;
+    return uint32_t(s_cnt);
+}
+WIN32_STDCALL(LoadCursorA, 2) { return 0x7002u; }
+WIN32_STDCALL(LoadCursorFromFileA, 1) { return 0x7003u; }
+WIN32_STDCALL(SetClassLongA, 3) { return 0u; }
+WIN32_STDCALL(GetIconInfo, 2) {
+    if (a[1] && mem::IsCommitted(a[1])) {
+        std::memset(HostPtr(a[1]), 0, 20);
+        W32(a[1] + 12, 0x8010u);  // hbmMask
+        W32(a[1] + 16, 0x8011u);  // hbmColor
+    }
+    return 1u;
+}
+WIN32_STDCALL(GetDC, 1) { return 0x8001u; }
+WIN32_STDCALL(ReleaseDC, 2) { return 1u; }
+WIN32_STDCALL(GetMenu, 1) { return 0u; }
+WIN32_STDCALL(LoadMenuA, 2) { return 0u; }
+WIN32_STDCALL(GetSubMenu, 2) { return 0u; }
+WIN32_STDCALL(DestroyMenu, 1) { return 1u; }
+WIN32_STDCALL(TrackPopupMenuEx, 6) { return 0u; }
+WIN32_STDCALL(LoadAcceleratorsA, 2) { return 0u; }
+WIN32_STDCALL(TranslateAcceleratorA, 3) { return 0u; }
+WIN32_STDCALL(GetDlgItem, 2) { return 0u; }
+WIN32_STDCALL(EndDialog, 2) { return 1u; }
+WIN32_STDCALL(EnableWindow, 2) { return 1u; }
+WIN32_STDCALL(DialogBoxParamA, 5) { return 1u; }
+WIN32_STDCALL(SendMessageA, 4) {
+    if (g_wndproc) return CallGuest(ctx, g_wndproc, {a[0], a[1], a[2], a[3]});
+    return 0u;
 }
 WIN32_STDCALL(ClientToScreen, 2) { return 1u; }
 WIN32_STDCALL(ScreenToClient, 2) { return 1u; }
@@ -232,7 +299,13 @@ WIN32_STDCALL(DispatchMessageA, 1) {
     }
     return 0u;
 }
-WIN32_STDCALL(MsgWaitForMultipleObjects, 5) { return 0u; }
+WIN32_STDCALL(MsgWaitForMultipleObjects, 5) {
+    if (std::this_thread::get_id() == g_gui_tid) {
+        std::lock_guard<std::mutex> lk(g_msg_lock);
+        if (!g_msgs.empty()) return a[0];  // WAIT_OBJECT_0 + nCount (GUI message ready)
+    }
+    return WaitForMultipleHandles(a[0], a[1], a[2] != 0, a[3]);
+}
 
 WIN32_STDCALL(wvsprintfA, 3) {
     std::string fmt = ReadCString(a[1]);
@@ -249,9 +322,14 @@ WIN32_CDECL(wsprintfA) {
 
 void RegisterUserImports() {
 #define REG_U(fn) RegisterImport("user32.dll", #fn, thunk_##fn)
-    REG_U(RegisterClassExA); REG_U(CreateWindowExA); REG_U(ShowWindow); REG_U(UpdateWindow);
+    REG_U(RegisterClassA); REG_U(RegisterClassExA); REG_U(CreateWindowExA); REG_U(ShowWindow); REG_U(UpdateWindow);
     REG_U(SetForegroundWindow); REG_U(GetForegroundWindow); REG_U(SetFocus); REG_U(FindWindowA);
-    REG_U(IsIconic); REG_U(SetWindowPos); REG_U(AdjustWindowRectEx); REG_U(GetWindowRect);
+    REG_U(IsIconic); REG_U(SetWindowPos); REG_U(MoveWindow); REG_U(AdjustWindowRect); REG_U(AdjustWindowRectEx);
+    REG_U(GetWindowRect); REG_U(GetClientRect); REG_U(SetRect); REG_U(DestroyWindow); REG_U(ValidateRect);
+    REG_U(ShowCursor); REG_U(LoadCursorA); REG_U(LoadCursorFromFileA); REG_U(SetClassLongA); REG_U(GetIconInfo);
+    REG_U(GetDC); REG_U(ReleaseDC); REG_U(GetMenu); REG_U(LoadMenuA); REG_U(GetSubMenu); REG_U(DestroyMenu);
+    REG_U(TrackPopupMenuEx); REG_U(LoadAcceleratorsA); REG_U(TranslateAcceleratorA);
+    REG_U(GetDlgItem); REG_U(EndDialog); REG_U(EnableWindow); REG_U(DialogBoxParamA); REG_U(SendMessageA);
     REG_U(ClientToScreen); REG_U(ScreenToClient); REG_U(GetCursorPos); REG_U(SetCursorPos);
     REG_U(SetCursor); REG_U(ClipCursor); REG_U(GetKeyState); REG_U(GetSystemMetrics);
     REG_U(DefWindowProcA); REG_U(CallWindowProcA); REG_U(GetWindowLongA); REG_U(SetWindowLongA);

@@ -28,7 +28,11 @@ namespace {
 
 std::string g_game_dir;
 std::string g_save_dir;
+#ifdef SH_GAME_CHAOS
+std::string g_cur_dir = "C:\\Chaos Legion";
+#else
 std::string g_cur_dir = "C:\\Silent Hill 3";
+#endif
 uint32_t g_pe_base = 0x00400000u;
 
 thread_local uint32_t tl_last_err = 0;
@@ -304,9 +308,12 @@ std::string ResolveWinPath(const std::string& win_path, bool for_write) {
     }
     while (!p.empty() && p[0] == '/') p.erase(p.begin());
     std::string low = Lower(p);
-    // Strip leading "silent hill 3/" if present
+    // Strip leading "silent hill 3/" or "chaos legion/" if present
     if (low.rfind("silent hill 3/", 0) == 0) {
         p = p.substr(14);
+        low = Lower(p);
+    } else if (low.rfind("chaos legion/", 0) == 0) {
+        p = p.substr(13);
         low = Lower(p);
     }
     // Redirect saves/configs to save_dir if writing or savedata/
@@ -537,22 +544,30 @@ WIN32_STDCALL(ReleaseSemaphore, 3) {
 WIN32_STDCALL(WaitForSingleObject, 2) {
     auto h = LookupHandle(a[0]);
     if (!h || !h->kobj) return 0u;
-    int64_t timeout = (a[1] == 0xFFFFFFFFu) ? 0 : -int64_t(a[1]) * 10000ll;
+    int64_t timeout = (a[1] == 0xFFFFFFFFu) ? INT64_MAX : -int64_t(a[1]) * 10000ll;
     uint32_t st = kernel::Wait({h->kobj}, false, timeout, false);
     return st == kTimeout ? 0x00000102u : 0u;
 }
-WIN32_STDCALL(WaitForMultipleObjects, 4) {
-    uint32_t count = a[0], arr = a[1];
-    bool all = a[2] != 0;
+uint32_t WaitForMultipleHandles(uint32_t count, uint32_t arr_va, bool wait_all, uint32_t timeout_ms) {
     std::vector<ObjectRef> objs;
     for (uint32_t i = 0; i < count && i < 64u; ++i) {
-        auto h = LookupHandle(R32(arr + i * 4u));
+        auto h = LookupHandle(R32(arr_va + i * 4u));
         if (h && h->kobj) objs.push_back(h->kobj);
     }
-    if (objs.empty()) return 0u;
-    int64_t timeout = (a[3] == 0xFFFFFFFFu) ? 0 : -int64_t(a[3]) * 10000ll;
-    uint32_t st = kernel::Wait(objs, all, timeout, false);
+    if (objs.empty()) {
+        if (timeout_ms > 0 && timeout_ms != 0xFFFFFFFFu) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+            return 0x00000102u;  // WAIT_TIMEOUT
+        }
+        return 0u;
+    }
+    int64_t timeout = (timeout_ms == 0xFFFFFFFFu) ? INT64_MAX : -int64_t(timeout_ms) * 10000ll;
+    uint32_t st = kernel::Wait(objs, wait_all, timeout, false);
     return st == kTimeout ? 0x00000102u : st;
+}
+
+WIN32_STDCALL(WaitForMultipleObjects, 4) {
+    return WaitForMultipleHandles(a[0], a[1], a[2] != 0, a[3]);
 }
 
 WIN32_STDCALL(CreateThread, 6) {
@@ -954,7 +969,11 @@ WIN32_STDCALL(GetStartupInfoA, 1) {
 WIN32_STDCALL(GetCommandLineA, 0) {
     static uint32_t va = 0;
     if (!va) {
+#ifdef SH_GAME_CHAOS
+        const char* s = "\"C:\\Chaos Legion\\ChaosLegion.exe\"";
+#else
         const char* s = "\"C:\\Silent Hill 3\\sh3.exe\"";
+#endif
         va = mem::AllocSystem(64u);
         std::strcpy(static_cast<char*>(HostPtr(va)), s);
     }
@@ -1002,7 +1021,11 @@ WIN32_STDCALL(GetProcAddress, 2) {
     return 0u;
 }
 WIN32_STDCALL(GetModuleFileNameA, 3) {
+#ifdef SH_GAME_CHAOS
+    const char* s = "C:\\Chaos Legion\\ChaosLegion.exe";
+#else
     const char* s = "C:\\Silent Hill 3\\sh3.exe";
+#endif
     uint32_t n = std::min<uint32_t>(a[2] ? a[2] - 1 : 0, uint32_t(std::strlen(s)));
     if (a[1] && n) { std::memcpy(HostPtr(a[1]), s, n); static_cast<char*>(HostPtr(a[1]))[n] = 0; }
     return n;
@@ -1158,6 +1181,39 @@ WIN32_STDCALL(CompareStringA, 6) {
 }
 WIN32_STDCALL(CompareStringW, 6) { return 2u; }
 WIN32_STDCALL(lstrlenA, 1) { return a[0] ? uint32_t(std::strlen(static_cast<const char*>(HostPtr(a[0])))) : 0u; }
+WIN32_STDCALL(lstrcpyA, 2) {
+    if (a[0] && a[1]) std::strcpy(static_cast<char*>(HostPtr(a[0])), static_cast<const char*>(HostPtr(a[1])));
+    return a[0];
+}
+WIN32_STDCALL(lstrcatA, 2) {
+    if (a[0] && a[1]) std::strcat(static_cast<char*>(HostPtr(a[0])), static_cast<const char*>(HostPtr(a[1])));
+    return a[0];
+}
+WIN32_STDCALL(GlobalAlloc, 2) {
+    return WinHeapAlloc((a[0] & 0x0040u) ? 0x08u : 0u, std::max<uint32_t>(a[1], 16u));
+}
+WIN32_STDCALL(GlobalFree, 1) {
+    if (a[0]) WinHeapFree(a[0]);
+    return 0u;
+}
+WIN32_STDCALL(GlobalMemoryStatus, 1) {
+    if (a[0] && mem::IsCommitted(a[0])) {
+        W32(a[0] + 0, 32u);                  // dwLength
+        W32(a[0] + 4, 25u);                  // dwMemoryLoad
+        W32(a[0] + 8, 256u << 20);           // dwTotalPhys
+        W32(a[0] + 12, 192u << 20);          // dwAvailPhys
+        W32(a[0] + 16, 512u << 20);          // dwTotalPageFile
+        W32(a[0] + 20, 384u << 20);          // dwAvailPageFile
+        W32(a[0] + 24, 0x7FFF0000u);         // dwTotalVirtual
+        W32(a[0] + 28, 0x60000000u);         // dwAvailVirtual
+    }
+    return 0u;
+}
+WIN32_STDCALL(GetVersion, 0) { return 0x0A280105u; }  // Windows XP 5.1 (build 2600)
+WIN32_STDCALL(GetEnvironmentVariableA, 3) {
+    tl_last_err = 203u;  // ERROR_ENVVAR_NOT_FOUND
+    return 0u;
+}
 WIN32_STDCALL(MulDiv, 3) {
     int64_t denom = int32_t(a[2]);
     if (!denom) return 0xFFFFFFFFu;
@@ -1220,8 +1276,26 @@ WIN32_STDCALL(CreateDIBSection, 6) {
     if (ppv && mem::IsCommitted(ppv)) W32(ppv, px);
     return 0x8005u;
 }
+WIN32_STDCALL(GetDIBits, 7) {
+    uint32_t c_lines = a[3], bits = a[4], bmi = a[5];
+    if (bmi && mem::IsCommitted(bmi + 16u)) {
+        int32_t w = int32_t(R32(bmi + 4));
+        int32_t h = std::abs(int32_t(R32(bmi + 8)));
+        if (w <= 0) { w = 32; W32(bmi + 4, 32u); }
+        if (h <= 0) { h = 32; W32(bmi + 8, 32u); }
+        if (R16(bmi + 14) == 0) W16(bmi + 14, 32u);
+        if (bits && mem::IsCommitted(bits)) {
+            uint32_t bpp = std::max<uint32_t>(1u, R16(bmi + 14) / 8u);
+            uint32_t rows = c_lines ? std::min<uint32_t>(c_lines, uint32_t(h)) : uint32_t(h);
+            std::memset(HostPtr(bits), 0, size_t(w) * size_t(rows) * bpp);
+        }
+        return c_lines ? c_lines : uint32_t(h);
+    }
+    return 0u;
+}
 
 WIN32_STDCALL(CoInitialize, 1) { return 0u; }
+WIN32_STDCALL(CoInitializeEx, 2) { return 0u; }
 WIN32_STDCALL(CoUninitialize, 0) { return 0u; }
 WIN32_STDCALL(CoFreeUnusedLibraries, 0) { return 0u; }
 WIN32_STDCALL(CoTaskMemAlloc, 1) { return WinHeapAlloc(0x08u, a[0]); }
@@ -1236,10 +1310,90 @@ WIN32_STDCALL(SysAllocString, 1) { return WinHeapAlloc(0x08u, 64u); }
 
 // WINMM
 WIN32_STDCALL(timeGetTime, 0) { return impl_GetTickCount(ctx, a); }
+WIN32_STDCALL(timeGetDevCaps, 2) {
+    if (a[0] && a[1] >= 8u && mem::IsCommitted(a[0])) {
+        W32(a[0] + 0, 1u);        // wPeriodMin
+        W32(a[0] + 4, 1000000u);  // wPeriodMax
+    }
+    return 0u;
+}
 WIN32_STDCALL(timeBeginPeriod, 1) { return 0u; }
 WIN32_STDCALL(timeEndPeriod, 1) { return 0u; }
-WIN32_STDCALL(timeSetEvent, 5) { return 1u; }
-WIN32_STDCALL(timeKillEvent, 1) { return 0u; }
+
+namespace {
+struct MmTimer {
+    uint32_t id = 0;
+    uint32_t delay_ms = 16;
+    uint32_t cb_va = 0;
+    uint32_t user_arg = 0;
+    uint32_t flags = 0;
+    std::atomic<bool> stop{false};
+};
+std::mutex g_timer_lock;
+std::unordered_map<uint32_t, std::shared_ptr<MmTimer>> g_timers;
+uint32_t g_next_timer_id = 1;
+
+static void TimerWorkerThunk(X86Context& ctx, uint8_t*) {
+    uint32_t id = R32(ctx.esp + 4u);
+    std::shared_ptr<MmTimer> tm;
+    {
+        std::lock_guard<std::mutex> lk(g_timer_lock);
+        auto it = g_timers.find(id);
+        if (it != g_timers.end()) tm = it->second;
+    }
+    if (!tm) {
+        kernel::Return(ctx, 0u, 1);
+        return;
+    }
+    const bool periodic = (tm->flags & 1u) != 0;
+    const uint32_t cb_type = tm->flags & 0x30u;  // 0x00=FUNCTION, 0x10=EVENT_SET, 0x20=EVENT_PULSE
+    auto next_tick = std::chrono::steady_clock::now();
+    const auto period = std::chrono::milliseconds(std::max<uint32_t>(tm->delay_ms, 1u));
+    while (!tm->stop.load(std::memory_order_relaxed)) {
+        next_tick += period;
+        std::this_thread::sleep_until(next_tick);
+        if (tm->stop.load(std::memory_order_relaxed)) break;
+        if (cb_type == 0x10u || cb_type == 0x20u) {
+            SignalEventHandle(tm->cb_va);
+        } else if (tm->cb_va) {
+            kernel::CallGuest(ctx, tm->cb_va, {tm->id, 0u, tm->user_arg, 0u, 0u});
+        }
+        if (!periodic) break;
+    }
+    kernel::Return(ctx, 0u, 1);
+}
+}  // namespace
+
+WIN32_STDCALL(timeSetEvent, 5) {
+    uint32_t delay_ms = a[0], cb_va = a[2], user_arg = a[3], flags = a[4];
+    auto tm = std::make_shared<MmTimer>();
+    tm->delay_ms = std::max<uint32_t>(delay_ms, 1u);
+    tm->cb_va = cb_va;
+    tm->user_arg = user_arg;
+    tm->flags = flags;
+    uint32_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_timer_lock);
+        id = g_next_timer_id++;
+        tm->id = id;
+        g_timers[id] = tm;
+    }
+    LOGI("win32/winmm: timeSetEvent(delay=%ums, cb=%08X, flags=0x%X) -> id=%u", delay_ms, cb_va, flags, id);
+    static uint32_t s_worker_thunk = 0;
+    if (!s_worker_thunk) s_worker_thunk = dispatch::HostThunk(TimerWorkerThunk);
+    ThreadRef t = kernel::CreateThread(0x40000u, 0, 0, s_worker_thunk, id, false);
+    kernel::StartThread(t);
+    return id;
+}
+WIN32_STDCALL(timeKillEvent, 1) {
+    std::lock_guard<std::mutex> lk(g_timer_lock);
+    auto it = g_timers.find(a[0]);
+    if (it != g_timers.end()) {
+        it->second->stop.store(true, std::memory_order_relaxed);
+        g_timers.erase(it);
+    }
+    return 0u;
+}
 WIN32_STDCALL(mmioOpenA, 3) {
     uint32_t name_va = a[0], info_va = a[1];
     MmioFile mf{};
@@ -1437,6 +1591,78 @@ WIN32_STDCALL(mmioAdvance, 3) {
 }
 WIN32_STDCALL(mmioCreateChunk, 3) { return 0u; }
 
+// =============================================================================
+// MSACM32 (PCM passthrough / fallback stream converter for PC DirectSound helpers)
+// =============================================================================
+namespace {
+struct AcmStream {
+    uint16_t src_tag = 1;
+    uint16_t dst_tag = 1;
+};
+std::mutex g_acm_lock;
+std::unordered_map<uint32_t, AcmStream> g_acm_streams;
+uint32_t g_next_acm = 0x60000u;
+}  // namespace
+
+WIN32_STDCALL(acmStreamOpen, 8) {
+    uint32_t phas = a[0], pwfx_src = a[2], pwfx_dst = a[3];
+    AcmStream st{};
+    if (pwfx_src && mem::IsCommitted(pwfx_src)) st.src_tag = R16(pwfx_src);
+    if (pwfx_dst && mem::IsCommitted(pwfx_dst)) st.dst_tag = R16(pwfx_dst);
+    std::lock_guard<std::mutex> lk(g_acm_lock);
+    uint32_t id = g_next_acm++;
+    g_acm_streams[id] = st;
+    if (phas && mem::IsCommitted(phas)) W32(phas, id);
+    return 0u;
+}
+WIN32_STDCALL(acmStreamSize, 4) {
+    uint32_t cb_in = a[1], pdw_out = a[2];
+    uint32_t ratio = 1u;
+    {
+        std::lock_guard<std::mutex> lk(g_acm_lock);
+        auto it = g_acm_streams.find(a[0]);
+        if (it != g_acm_streams.end() && it->second.src_tag != 1u && it->second.dst_tag == 1u) ratio = 4u;
+    }
+    if (pdw_out && mem::IsCommitted(pdw_out)) W32(pdw_out, cb_in * ratio);
+    return 0u;
+}
+WIN32_STDCALL(acmStreamPrepareHeader, 3) {
+    uint32_t pash = a[1];
+    if (pash && mem::IsCommitted(pash + 8u)) {
+        W32(pash + 4u, R32(pash + 4u) | 0x00020000u);  // ACMSTREAMHEADER_STATUSF_PREPARED
+    }
+    return 0u;
+}
+WIN32_STDCALL(acmStreamConvert, 3) {
+    uint32_t pash = a[1];
+    if (pash && mem::IsCommitted(pash + 32u)) {
+        uint32_t pb_src = R32(pash + 12u);
+        uint32_t cb_src = R32(pash + 16u);
+        uint32_t pb_dst = R32(pash + 24u);
+        uint32_t cb_dst = R32(pash + 28u);
+        uint32_t copy = std::min(cb_src, cb_dst);
+        if (pb_src && pb_dst && copy && mem::IsCommitted(pb_src) && mem::IsCommitted(pb_dst)) {
+            std::memcpy(HostPtr(pb_dst), HostPtr(pb_src), copy);
+        }
+        W32(pash + 20u, cb_src);  // cbSrcLengthUsed
+        W32(pash + 32u, copy);    // cbDstLengthUsed
+        W32(pash + 4u, R32(pash + 4u) | 0x00010000u);  // ACMSTREAMHEADER_STATUSF_DONE
+    }
+    return 0u;
+}
+WIN32_STDCALL(acmStreamUnprepareHeader, 3) {
+    uint32_t pash = a[1];
+    if (pash && mem::IsCommitted(pash + 8u)) {
+        W32(pash + 4u, R32(pash + 4u) & ~0x00020000u);
+    }
+    return 0u;
+}
+WIN32_STDCALL(acmStreamClose, 2) {
+    std::lock_guard<std::mutex> lk(g_acm_lock);
+    g_acm_streams.erase(a[0]);
+    return 0u;
+}
+
 void RegisterKernelImports() {
 #define REG_K(fn) RegisterImport("kernel32.dll", #fn, thunk_##fn)
     REG_K(GetLastError); REG_K(SetLastError);
@@ -1484,7 +1710,8 @@ void RegisterKernelImports() {
     REG_K(GetDateFormatA); REG_K(GetTimeFormatA);
     REG_K(MultiByteToWideChar); REG_K(WideCharToMultiByte);
     REG_K(LCMapStringA); REG_K(LCMapStringW); REG_K(GetStringTypeA); REG_K(GetStringTypeW);
-    REG_K(CompareStringA); REG_K(CompareStringW); REG_K(lstrlenA); REG_K(MulDiv);
+    REG_K(CompareStringA); REG_K(CompareStringW); REG_K(lstrlenA); REG_K(lstrcpyA); REG_K(lstrcatA); REG_K(MulDiv);
+    REG_K(GlobalAlloc); REG_K(GlobalFree); REG_K(GlobalMemoryStatus); REG_K(GetVersion); REG_K(GetEnvironmentVariableA);
     REG_K(FindResourceA); REG_K(FindResourceW); REG_K(LoadResource); REG_K(LockResource); REG_K(SizeofResource);
 #undef REG_K
 
@@ -1507,8 +1734,10 @@ void RegisterKernelImports() {
     RegisterImport("gdi32.dll", "CreateFontIndirectA", thunk_CreateFontIndirectA);
     RegisterImport("gdi32.dll", "GetObjectA", thunk_GetObjectA);
     RegisterImport("gdi32.dll", "CreateDIBSection", thunk_CreateDIBSection);
+    RegisterImport("gdi32.dll", "GetDIBits", thunk_GetDIBits);
 
     RegisterImport("ole32.dll", "CoInitialize", thunk_CoInitialize);
+    RegisterImport("ole32.dll", "CoInitializeEx", thunk_CoInitializeEx);
     RegisterImport("ole32.dll", "CoUninitialize", thunk_CoUninitialize);
     RegisterImport("ole32.dll", "CoFreeUnusedLibraries", thunk_CoFreeUnusedLibraries);
     RegisterImport("ole32.dll", "CoTaskMemAlloc", thunk_CoTaskMemAlloc);
@@ -1518,6 +1747,7 @@ void RegisterKernelImports() {
     RegisterImportOrdinal("oleaut32.dll", 6, thunk_SysFreeString);
 
     RegisterImport("winmm.dll", "timeGetTime", thunk_timeGetTime);
+    RegisterImport("winmm.dll", "timeGetDevCaps", thunk_timeGetDevCaps);
     RegisterImport("winmm.dll", "timeBeginPeriod", thunk_timeBeginPeriod);
     RegisterImport("winmm.dll", "timeEndPeriod", thunk_timeEndPeriod);
     RegisterImport("winmm.dll", "timeSetEvent", thunk_timeSetEvent);
@@ -1533,6 +1763,13 @@ void RegisterKernelImports() {
     RegisterImport("winmm.dll", "mmioSetInfo", thunk_mmioSetInfo);
     RegisterImport("winmm.dll", "mmioAdvance", thunk_mmioAdvance);
     RegisterImport("winmm.dll", "mmioCreateChunk", thunk_mmioCreateChunk);
+
+    RegisterImport("msacm32.dll", "acmStreamOpen", thunk_acmStreamOpen);
+    RegisterImport("msacm32.dll", "acmStreamSize", thunk_acmStreamSize);
+    RegisterImport("msacm32.dll", "acmStreamPrepareHeader", thunk_acmStreamPrepareHeader);
+    RegisterImport("msacm32.dll", "acmStreamConvert", thunk_acmStreamConvert);
+    RegisterImport("msacm32.dll", "acmStreamUnprepareHeader", thunk_acmStreamUnprepareHeader);
+    RegisterImport("msacm32.dll", "acmStreamClose", thunk_acmStreamClose);
 }
 
 void ResolvePeImports(const xbe::Image& img, const std::string& game_dir, const std::string& data_dir) {

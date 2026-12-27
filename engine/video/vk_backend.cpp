@@ -1693,7 +1693,7 @@ private:
     std::array<VbCacheSlot, 256> vb_cache_{};
     std::array<VbCacheSlot, 256> ib_cache_{};
     uint32_t vb_cache_gen_ = 1;
-#ifdef SH_GAME_SH3_PC
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
     // Cross-frame persistent GPU static geometry buffer for PC Direct3D 8 D3DPOOL_MANAGED VBs/IBs:
     // promotes unchanged static room/character geometry after 2 frames so Draw() binds directly with zero memcpy!
     static constexpr VkDeviceSize kStaticGeoSize = 32ull << 20;
@@ -3733,7 +3733,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         // Streaming YUV video textures (YUY2=0x24, UYVY=0x25) are updated every frame via guest LockRect
         // without MarkDirty, so always check their signature to avoid 1-second freezes after black intro frames.
         bool streaming_yuv = (d.format == 0x24 || d.format == 0x25);
-#ifdef SH_GAME_SH3_PC
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
         // PC Direct3D8 writes textures exclusively via LockRect/UnlockRect/UpdateTexture (which bump DirtyEpoch),
         // so once a static texture is uploaded, skip periodic full-RAM MemSig re-hashing to avoid mobile bus spikes.
         bool check_mem = !same || pal_changed || ep_changed || streaming_yuv || t.stable < 1;
@@ -3776,7 +3776,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     stages.tex_h[stage] = d.height;
     const FormatInfo& fi = Format(d.format);
     info.kind = TextureKind(d);
-#ifdef SH_GAME_SH3_PC
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
     // Windows PC Direct3D8 ALWAYS uses normalized [0..1] UV coordinates, even for linear surfaces!
     info.rect = false;
 #else
@@ -4004,7 +4004,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             dummy_vsc_valid_ = true;
         }
         vc_off = dummy_vsc_off_;
-#ifdef SH_GAME_SH3_PC
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
     } else if (vsc_cache_valid_ &&
                std::memcmp(&vsc_cache_[96], &s.vsc[96], 96 * sizeof(s.vsc[0])) == 0) {
         vc_off = vsc_cache_off_;
@@ -4061,7 +4061,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         bool is_temp = !a.vertices.empty() || (!a.gathered[i].empty() && b.src == a.gathered[i].data());
-#ifdef SH_GAME_SH3_PC
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
         if (!is_temp && LookupOrCacheStaticGeo(b.src, b.bytes, vbufs[i], voffs[i])) {
             continue;
         }
@@ -4094,7 +4094,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
         const uint8_t* isrc = static_cast<const uint8_t*>(a.index_src);
         bool ib_temp = !a.indices.empty() && isrc == reinterpret_cast<const uint8_t*>(a.indices.data());
-#ifdef SH_GAME_SH3_PC
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
         if (!ib_temp && LookupOrCacheStaticGeo(isrc, ibytes, ib.buf, ib.off)) {
             // Static index buffer bound directly from persistent GPU pool (zero per-frame memcpy!)
         } else
@@ -4118,7 +4118,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             std::memcpy(ib.cpu, a.index_src, ibytes);
         }
     }
-#ifdef SH_GAME_SH3_PC
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
     bool clamp = false;
 #else
     bool clamp = (!a.pretransformed && a.vertex_count > 32) ? false : (AnyStageWraps(s) && UnitTexcoords(a));

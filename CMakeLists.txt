@@ -14,6 +14,7 @@ set(SDK ${REPO}/sdk)
 set(XBE_GENERATED_SH2 ${REPO}/generated/sh2 CACHE PATH "Statically recompiled SH2 default.xbe output")
 set(XBE_GENERATED_SH4 ${REPO}/generated/sh4 CACHE PATH "Statically recompiled SH4 default.xbe output")
 set(XBE_GENERATED_SH3_PC ${REPO}/generated/sh3_pc CACHE PATH "Statically recompiled SH3 PC sh3.exe output")
+set(XBE_GENERATED_CHAOS ${REPO}/generated/chaos_legion CACHE PATH "Statically recompiled Chaos Legion PC ChaosLegion.exe output")
 set(SHC_PGO_MODE "OFF" CACHE STRING "Clang PGO mode: OFF, GENERATE, or USE")
 set(SHC_PGO_DIR "${REPO}/ci/pgo" CACHE PATH "Directory containing merged <game>.profdata files for PGO USE")
 
@@ -242,6 +243,76 @@ if(EXISTS "${XBE_GENERATED_SH3_PC}/x86_func_mapping.cpp")
     target_link_options(sh3pcrecomp PRIVATE -flto=thin -Wl,--gc-sections -Wl,-z,max-page-size=16384)
     apply_shc_pgo(sh3pcrecomp sh3pc)
     message(STATUS "SH3 PC native x86->ARM64 Vulkan target enabled: libsh3pcrecomp.so")
+endif()
+
+# 2c. Chaos Legion (PC, Windows PE32 ChaosLegion.exe) — Bonus Game reusing the PC Win32/D3D8 -> Vulkan 1.1+ runtime
+if(EXISTS "${XBE_GENERATED_CHAOS}/x86_func_mapping.cpp")
+    set(SDK_RUNTIME_NO_XDK_CHAOS ${SDK_RUNTIME_SOURCES})
+    list(FILTER SDK_RUNTIME_NO_XDK_CHAOS EXCLUDE REGEX "/runtime/xdk/")
+
+    file(STRINGS "${REPO}/config/chaos_legion.toml" CHAOS_PART_LINE REGEX "^partitions *=")
+    string(REGEX MATCH "[0-9]+" CHAOS_PART_COUNT "${CHAOS_PART_LINE}")
+    math(EXPR CHAOS_LAST_PART "${CHAOS_PART_COUNT} - 1")
+    set(CHAOS_RECOMP_SOURCES "${XBE_GENERATED_CHAOS}/x86_func_mapping.cpp")
+    foreach(idx RANGE ${CHAOS_LAST_PART})
+        list(APPEND CHAOS_RECOMP_SOURCES "${XBE_GENERATED_CHAOS}/x86_recomp.${idx}.cpp")
+    endforeach()
+
+    set(CHAOS_WIN32_SOURCES
+        ${REPO}/engine/win32/win32_kernel.cpp
+        ${REPO}/engine/win32/win32_user.cpp
+        ${REPO}/engine/win32/win32_dsound_dinput.cpp
+        ${REPO}/engine/win32/win32_d3d8.cpp
+        ${REPO}/engine/games/chaos_legion/game_hooks_chaos.cpp
+    )
+
+    add_library(chaosrecomp SHARED
+        ${SDK_RUNTIME_NO_XDK_CHAOS}
+        ${COMMON_ENGINE_SOURCES}
+        ${CHAOS_WIN32_SOURCES}
+        ${CHAOS_RECOMP_SOURCES}
+    )
+
+    target_include_directories(chaosrecomp PRIVATE
+        ${REPO}/engine
+        ${REPO}/engine/compat
+        ${SDK}/runtime
+        ${SDK}/harness/compat
+        ${XBE_GENERATED_CHAOS}
+    )
+
+    target_compile_definitions(chaosrecomp PRIVATE
+        SH_GAME_CHAOS=1
+        XBE_RENDER_THREAD=1
+        ENABLE_HLSL=1
+    )
+
+    target_compile_options(chaosrecomp PRIVATE
+        -fno-strict-aliasing
+        -fsigned-char
+    )
+
+    set_source_files_properties(${SDK_RUNTIME_NO_XDK_CHAOS} ${COMMON_ENGINE_SOURCES} ${CHAOS_WIN32_SOURCES}
+        PROPERTIES COMPILE_OPTIONS "-include;${REPO}/engine/compat/crt_shim.h;-O3;-flto=thin;-fomit-frame-pointer;-ffp-contract=fast;-ffunction-sections;-fdata-sections"
+    )
+    set_source_files_properties(${CHAOS_RECOMP_SOURCES}
+        PROPERTIES COMPILE_OPTIONS "-O3;-w;-fno-strict-aliasing;-fsigned-char;-fomit-frame-pointer;-ffunction-sections;-fdata-sections"
+    )
+
+    target_link_libraries(chaosrecomp PRIVATE
+        SDL3::SDL3
+        glslang
+        glslang-default-resource-limits
+        SPIRV
+        vulkan
+        android
+        log
+        dl
+    )
+
+    target_link_options(chaosrecomp PRIVATE -flto=thin -Wl,--gc-sections -Wl,-z,max-page-size=16384)
+    apply_shc_pgo(chaosrecomp chaos)
+    message(STATUS "Chaos Legion PC native x86->ARM64 Vulkan bonus target enabled: libchaosrecomp.so")
 endif()
 
 # =============================================================================

@@ -32,6 +32,8 @@ void SetLastErr(uint32_t e);
 
 // Signal a Win32 Event handle created via CreateEventA (used by IDirectSoundNotify)
 void SignalEventHandle(uint32_t handle);
+// Shared wait helper for KERNEL32!WaitForMultipleObjects and USER32!MsgWaitForMultipleObjects
+uint32_t WaitForMultipleHandles(uint32_t count, uint32_t arr_va, bool wait_all, uint32_t timeout_ms);
 
 // Shared guest HWND created by USER32!CreateWindowExA
 uint32_t MainHwnd();

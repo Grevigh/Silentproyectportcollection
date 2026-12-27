@@ -105,6 +105,8 @@ void Configure(const std::string& project_dir, const std::string& internal_dir, 
     const char* default_dir = "/storage/emulated/0/SilentHillCollection/sh4";
 #elif defined(SH_GAME_SH3_PC)
     const char* default_dir = "/storage/emulated/0/SilentHillCollection/sh3_pc";
+#elif defined(SH_GAME_CHAOS)
+    const char* default_dir = "/storage/emulated/0/SilentHillCollection/chaos_legion";
 #else
     const char* default_dir = "/storage/emulated/0/SilentHill2";
 #endif
@@ -169,6 +171,48 @@ bool MountAndLoadXbe(std::vector<uint8_t>& out_xbe, std::string& out_error) {
         if (try_pe(d / "sh3.exe") || try_pe(d / "SH3.exe")) return true;
     }
     out_error = "Extract Silent Hill 3 PC (sh3.exe + data/) into /storage/emulated/0/SilentHillCollection/sh3_pc/";
+    LOGE("storage: %s", out_error.c_str());
+    return false;
+#elif defined(SH_GAME_CHAOS)
+    std::error_code ec;
+    auto try_pe = [&](const fs::path& exe_path) -> bool {
+        if (!fs::is_regular_file(exe_path, ec)) return false;
+        std::ifstream f(exe_path, std::ios::binary);
+        std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), {});
+        if (buf.size() < 0x1000 || buf[0] != 'M' || buf[1] != 'Z') return false;
+        std::string sha = Sha1Hex(buf.data(), buf.size());
+        if (sha != kExpectedSha1) {
+            LOGW("storage: ChaosLegion.exe SHA-1 %s (expected %s) — booting anyway", sha.c_str(), kExpectedSha1);
+        } else {
+            LOGI("storage: verified Chaos Legion PC executable: %s", exe_path.string().c_str());
+        }
+        g_paths.project_dir = exe_path.parent_path();
+        g_active_iso = exe_path.string();
+        out_xbe = std::move(buf);
+        return true;
+    };
+
+    if (!g_paths.custom_iso_path.empty()) {
+        fs::path cp(g_paths.custom_iso_path);
+        if (fs::is_directory(cp, ec)) {
+            if (try_pe(cp / "ChaosLegion.exe") || try_pe(cp / "Chaos Legion" / "ChaosLegion.exe")) return true;
+        } else if (try_pe(cp)) {
+            return true;
+        }
+    }
+
+    std::vector<fs::path> pc_dirs = {
+        g_paths.project_dir,
+        g_paths.project_dir / "Chaos Legion",
+        fs::path("/storage/emulated/0/SilentHillCollection/chaos_legion"),
+        fs::path("/storage/emulated/0/SilentHillCollection/chaos_legion/Chaos Legion"),
+        fs::path("/storage/emulated/0/SilentHillCollection/Chaos Legion"),
+        fs::path("/storage/emulated/0/SilentHillCollection"),
+    };
+    for (const auto& d : pc_dirs) {
+        if (try_pe(d / "ChaosLegion.exe") || try_pe(d / "chaoslegion.exe")) return true;
+    }
+    out_error = "Extract Chaos Legion PC (ChaosLegion.exe + data) into /storage/emulated/0/SilentHillCollection/chaos_legion/";
     LOGE("storage: %s", out_error.c_str());
     return false;
 #else

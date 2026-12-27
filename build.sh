@@ -7,7 +7,7 @@ cd "$ROOT"
 SH2_ISO_DEFAULT="/storage/emulated/0/SilentHill2/Silent Hill 2 - Restless Dreams.iso"
 SH4_ISO_DEFAULT="/storage/emulated/0/SilentHillCColletion/Silent Hill 4 - The Room.iso"
 
-mkdir -p assets/sh2 assets/sh3_pc assets/sh4
+mkdir -p assets/sh2 assets/sh3_pc assets/sh4 assets/chaos_legion
 
 if [ ! -f assets/sh2/default.xbe ]; then
     ISO="${1:-$SH2_ISO_DEFAULT}"
@@ -47,6 +47,11 @@ fi
 if [ -f assets/sh3_pc/sh3.exe ] && [ ! -f generated/sh3_pc/x86_func_mapping.cpp ]; then
     echo "=== Recompiling Silent Hill 3 (PC PE32 sh3.exe) x86 -> C++ ==="
     "$TOOLS_BUILD/xbe_recomp" config/silenthill3_pc.toml
+fi
+
+if [ -f assets/chaos_legion/ChaosLegion.exe ] && [ ! -f generated/chaos_legion/x86_func_mapping.cpp ]; then
+    echo "=== Recompiling Chaos Legion (PC PE32 ChaosLegion.exe Bonus) x86 -> C++ ==="
+    "$TOOLS_BUILD/xbe_recomp" config/chaos_legion.toml
 fi
 
 # Ensure SDL3 sources exist BEFORE Gradle configures sourceSets

@@ -1,0 +1,59 @@
+# Static recompiler configuration for Chaos Legion (PC, Windows PE32)
+# SHA-1 of ChaosLegion.exe: e92a05946c13d293cc9b29d5d23de7d8296b1d69 (2,318,336 bytes)
+# Bonus game reusing our unified x86 -> ARM64 + Vulkan 1.1+ PC Win32/D3D8 engine
+
+[xbe]
+path = "assets/chaos_legion/ChaosLegion.exe"
+entry = 0x0057DAA1
+out = "generated/chaos_legion"
+partitions = 16
+code_sections = [".text"]
+
+[functions]
+0x00527770 = "d3dx_sse_00527770"
+0x005277B0 = "d3dx_sse_005277B0"
+0x005278B0 = "d3dx_sse_005278B0"
+0x00527980 = "d3dx_sse_00527980"
+0x00527A60 = "d3dx_sse_00527A60"
+0x00527BC0 = "d3dx_sse_00527BC0"
+0x00527C70 = "d3dx_sse_00527C70"
+0x00527D10 = "d3dx_sse_00527D10"
+0x00527DD0 = "d3dx_sse_00527DD0"
+0x00527E60 = "d3dx_sse_00527E60"
+0x00527F10 = "d3dx_sse_00527F10"
+0x00527FD0 = "d3dx_sse_00527FD0"
+0x00528070 = "d3dx_sse_00528070"
+0x00528100 = "d3dx_sse_00528100"
+0x00528160 = "d3dx_sse_00528160"
+0x005281B0 = "d3dx_sse_005281B0"
+0x00528210 = "d3dx_sse_00528210"
+0x005282D0 = "d3dx_sse_005282D0"
+0x005283A0 = "d3dx_sse_005283A0"
+0x00528490 = "d3dx_sse_00528490"
+0x00528620 = "d3dx_sse_00528620"
+0x00528700 = "d3dx_sse_00528700"
+0x00528790 = "d3dx_sse_00528790"
+0x00528830 = "d3dx_sse_00528830"
+0x005289C0 = "d3dx_sse_005289C0"
+0x00528A90 = "d3dx_sse_00528A90"
+0x00528B50 = "d3dx_sse_00528B50"
+0x00528C10 = "d3dx_sse_00528C10"
+0x00528CD0 = "d3dx_sse_00528CD0"
+0x00528E20 = "d3dx_sse_00528E20"
+0x00528EF0 = "d3dx_sse_00528EF0"
+0x00528FD0 = "d3dx_sse_00528FD0"
+0x00529290 = "d3dx_sse_00529290"
+0x00529340 = "d3dx_sse_00529340"
+0x005293C0 = "d3dx_sse_005293C0"
+0x00529450 = "d3dx_sse_00529450"
+0x00529540 = "d3dx_sse_00529540"
+0x005296D0 = "d3dx_sse_005296D0"
+0x005297B0 = "d3dx_sse_005297B0"
+0x005298D0 = "d3dx_sse_005298D0"
+0x005299A0 = "d3dx_sse_005299A0"
+
+[symbols]
+
+[data]
+
+[abi]

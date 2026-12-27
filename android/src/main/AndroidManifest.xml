@@ -68,5 +68,15 @@
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen"
             android:preferMinimalPostProcessing="true" />
+
+        <!-- Isolated native process for Chaos Legion Bonus Game (libchaosrecomp.so, PC Native Vulkan) -->
+        <activity
+            android:name=".ChaosGameActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:process=":chaos"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen"
+            android:preferMinimalPostProcessing="true" />
     </application>
 </manifest>

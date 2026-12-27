@@ -71,6 +71,8 @@ public final class LauncherActivity extends Activity {
                     "posters/poster_sh3.jpg", 0xFFB91C1C, 0xFF5A161E, Sh3GameActivity.class),
             new GameEntry(ProjectStorage.GAME_SH4, "SILENT HILL 4",
                     "posters/poster_sh4.jpg", 0xFFDC2626, 0xFF542218, Sh4GameActivity.class),
+            new GameEntry(ProjectStorage.GAME_CHAOS, "CHAOS LEGION  \u00B7  BONUS",
+                    "posters/poster_chaos.jpg", 0xFF9333EA, 0xFF2E1045, ChaosGameActivity.class),
     };
 
     private static final int REQ_PICK_BG_IMAGE = 7711;
@@ -92,7 +94,7 @@ public final class LauncherActivity extends Activity {
     // Mode 0: Default 3D Carousel
     private FrameLayout carouselHost;
     private LinearLayout carouselDock;
-    private final ReflectedPosterCard[] cards = new ReflectedPosterCard[3];
+    private final ReflectedPosterCard[] cards = new ReflectedPosterCard[games.length];
     private TextView dockTitleView;
     private TextView dockPlayButton;
 
@@ -100,10 +102,10 @@ public final class LauncherActivity extends Activity {
     private LinearLayout verticalHost;
     private TextView heroTitleView;
     private TextView heroPlayButton;
-    private final LinearLayout[] vRowCards = new LinearLayout[3];
-    private final View[] vRowAccentBars = new View[3];
-    private final ImageView[] vRowThumbs = new ImageView[3];
-    private final TextView[] vRowTitles = new TextView[3];
+    private final LinearLayout[] vRowCards = new LinearLayout[games.length];
+    private final View[] vRowAccentBars = new View[games.length];
+    private final ImageView[] vRowThumbs = new ImageView[games.length];
+    private final TextView[] vRowTitles = new TextView[games.length];
 
     private AlertDialog permissionDialog;
     private AlertDialog helpDialog;
@@ -621,11 +623,11 @@ public final class LauncherActivity extends Activity {
             c.setFocusedCard(focused);
 
             float tx = rel * spacing;
-            float ty = focused ? -dp(4) : dp(10);
-            float scale = focused ? 1.06f : 0.84f;
-            float alpha = focused ? 1.0f : 0.62f;
-            float rotY = -rel * 16f;
-            c.setElevation(focused ? dp(12) : dp(2));
+            float ty = focused ? -dp(4) : (Math.abs(rel) == 1 ? dp(10) : dp(18));
+            float scale = focused ? 1.06f : (Math.abs(rel) == 1 ? 0.84f : 0.70f);
+            float alpha = focused ? 1.0f : (Math.abs(rel) == 1 ? 0.62f : 0.30f);
+            float rotY = Math.max(-28f, Math.min(28f, -rel * 16f));
+            c.setElevation(focused ? dp(12) : (Math.abs(rel) == 1 ? dp(4) : dp(1)));
 
             if (animate) {
                 c.animate().translationX(tx).translationY(ty).scaleX(scale).scaleY(scale)
@@ -853,6 +855,7 @@ public final class LauncherActivity extends Activity {
         btn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         btn.setTextColor(primary ? 0xFFF8FAFC : 0xFFCBD5E1);
         btn.setGravity(Gravity.CENTER);
+        btn.setSingleLine(true);
         btn.setPadding(dp(12), dp(7), dp(12), dp(7));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(primary ? 0xCC881337 : 0x16FFFFFF);
@@ -901,6 +904,8 @@ public final class LauncherActivity extends Activity {
                 "/storage/emulated/0/SilentHillCollection/", true, 0));
         box.addView(makeMinimalRow("SH3  \u00B7  PC (sh3.exe + data/)",
                 "/storage/emulated/0/SilentHillCollection/sh3_pc/", true, 12));
+        box.addView(makeMinimalRow("CHAOS LEGION  \u00B7  BONUS PC (ChaosLegion.exe)",
+                "/storage/emulated/0/SilentHillCollection/chaos_legion/", true, 12));
         box.addView(makeMinimalRow("TAMPILAN",
                 (verticalMode ? "Vertical List" : "Horizontal Carousel") + "  \u00B7  Custom Background PNG / MP4", false, 12));
 
@@ -948,6 +953,11 @@ public final class LauncherActivity extends Activity {
             dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
         }
         dlg.show();
+        if (dlg.getWindow() != null) {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            int w = (int) Math.min(dm.widthPixels * 0.78f, dp(520));
+            dlg.getWindow().setLayout(w, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
         helpDialog = dlg;
     }
 
@@ -996,11 +1006,11 @@ public final class LauncherActivity extends Activity {
 
         box.addView(makeMinimalRow("MAINTAINER", "carmenesatar  \u00B7  GPL-3.0", false, 0));
         box.addView(makeMinimalRow("GAMES",
-                "SH2 Restless Dreams (Xbox)  \u00B7  SH3 (PC)  \u00B7  SH4 The Room (Xbox)", false, 10));
+                "SH2 (Xbox)  \u00B7  SH3 (PC)  \u00B7  SH4 (Xbox)  \u00B7  Chaos Legion (Bonus PC)", false, 10));
         box.addView(makeMinimalRow("STACK",
                 "xbe_recomp (Zydis)  \u00B7  Vulkan 1.1+  \u00B7  glslang  \u00B7  SDL3  \u00B7  NDK r28", false, 10));
         box.addView(makeMinimalRow("CREDITS",
-                "Konami / Team Silent", false, 10));
+                "Konami / Team Silent  \u00B7  Capcom (Chaos Legion Bonus)", false, 10));
 
         box.addView(makeMinimalDivider(14, 12));
 
@@ -1037,6 +1047,11 @@ public final class LauncherActivity extends Activity {
             dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
         }
         dlg.show();
+        if (dlg.getWindow() != null) {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            int w = (int) Math.min(dm.widthPixels * 0.78f, dp(520));
+            dlg.getWindow().setLayout(w, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
         aboutDialog = dlg;
     }
 
@@ -1133,6 +1148,11 @@ public final class LauncherActivity extends Activity {
             dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
         }
         dlg.show();
+        if (dlg.getWindow() != null) {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            int w = (int) Math.min(dm.widthPixels * 0.78f, dp(520));
+            dlg.getWindow().setLayout(w, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
     }
 
     private void showUpdateDialog(UpdateChecker.ReleaseInfo info) {

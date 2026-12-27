@@ -30,6 +30,7 @@ public final class ProjectStorage {
     public static final String GAME_SH2 = "sh2";
     public static final String GAME_SH3 = "sh3";
     public static final String GAME_SH4 = "sh4";
+    public static final String GAME_CHAOS = "chaos_legion";
 
     public static final String COLLECTION_ROOT_DIR = "/storage/emulated/0/SilentHillCollection";
     public static final String LEGACY_COLLECTION_DIR = "/storage/emulated/0/SilentHillCColletion";
@@ -142,7 +143,8 @@ public final class ProjectStorage {
 
     public static File logFile(Context ctx) {
         String fname = GAME_SH4.equals(activeGameId) ? "silenthill4.log"
-                : GAME_SH3.equals(activeGameId) ? "silenthill3.log" : "silenthill2.log";
+                : GAME_SH3.equals(activeGameId) ? "silenthill3.log"
+                : GAME_CHAOS.equals(activeGameId) ? "chaoslegion.log" : "silenthill2.log";
         return new File(projectDir(ctx), fname);
     }
 
@@ -182,10 +184,28 @@ public final class ProjectStorage {
         return null;
     }
 
+    public static File findChaosExe(Context ctx) {
+        if (!hasAllFilesAccess(ctx)) return null;
+        File[] candidates = new File[] {
+                new File(COLLECTION_ROOT_DIR, "chaos_legion/ChaosLegion.exe"),
+                new File(COLLECTION_ROOT_DIR, "chaos_legion/chaoslegion.exe"),
+                new File(COLLECTION_ROOT_DIR, "chaos_legion/Chaos Legion/ChaosLegion.exe"),
+                new File(COLLECTION_ROOT_DIR, "Chaos Legion/ChaosLegion.exe"),
+                new File(COLLECTION_ROOT_DIR, "ChaosLegion.exe"),
+        };
+        for (File f : candidates) {
+            if (f.isFile() && f.length() > 100_000L) return f;
+        }
+        return null;
+    }
+
     public static File findIsoForGame(Context ctx, String gameId) {
         if (!hasAllFilesAccess(ctx)) return null;
         if (GAME_SH3.equals(gameId)) {
             return findSh3PcExe(ctx);
+        }
+        if (GAME_CHAOS.equals(gameId)) {
+            return findChaosExe(ctx);
         }
 
         List<File> dirs = new ArrayList<>();
@@ -265,6 +285,9 @@ public final class ProjectStorage {
         }
         if (GAME_SH3.equals(gameId)) {
             return "Extract SH3 PC into " + COLLECTION_ROOT_DIR + "/sh3_pc/";
+        }
+        if (GAME_CHAOS.equals(gameId)) {
+            return "Extract Chaos Legion PC into " + COLLECTION_ROOT_DIR + "/chaos_legion/";
         }
         return "Place ISO in " + COLLECTION_ROOT_DIR + "/";
     }

@@ -129,6 +129,8 @@ int SDL_main(int /*argc*/, char** /*argv*/) {
         kernel::SetScratchDir((paths.internal_dir / (std::string("xbox_cache_") + br::storage::kGameId)).string());
 #ifdef SH_GAME_SH3_PC
         const char* guest_exe_name = "sh3.exe";
+#elif defined(SH_GAME_CHAOS)
+        const char* guest_exe_name = "ChaosLegion.exe";
 #else
         const char* guest_exe_name = "default.xbe";
 #endif
