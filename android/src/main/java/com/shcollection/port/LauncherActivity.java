@@ -784,7 +784,7 @@ public final class LauncherActivity extends Activity {
         );
         body.setTextSize(11.5f);
         body.setTextColor(0xFFD1D5DB);
-        body.setLineSpacing(dp(1.5f), 1.0f);
+        body.setLineSpacing(dp(2), 1.0f);
         box.addView(body);
 
         LinearLayout actions = new LinearLayout(this);
