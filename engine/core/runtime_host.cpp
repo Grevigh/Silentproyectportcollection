@@ -9,6 +9,7 @@
 #include "app/app.h"
 #include "core/config.h"
 #include "core/log.h"
+#include "core/perf_hint.h"
 #include "core/storage.h"
 #include "gpu/backend.h"
 
@@ -256,6 +257,13 @@ void Pace() {
     auto done = clock::now();
     double frame_ms = std::chrono::duration<double, std::milli>(done - s_prev).count();
     s_prev = done;
+    // Report TRUE active pipeline busy time (wall frame minus idle sleep) to Android ADPF:
+    // - Fast SoCs (Poco F6 with 10ms sleep) report ~6ms -> stay cool & avoid max-turbo overheating!
+    // - Loaded SoCs (TECNO KN3 in heavy scenes with 0ms sleep) report >=17ms -> full CPU+GPU boost!
+    if (br::host::Foreground()) {
+        double active_ms = std::max(1.0, frame_ms - sleep_ms);
+        br::perf::ReportFrame(static_cast<int64_t>(active_ms * 1e6), static_cast<int>(cap));
+    }
     s_ticks++;
     if (!was_skipped) s_rendered++;
     s_sum_ms += frame_ms;

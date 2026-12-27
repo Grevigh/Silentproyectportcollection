@@ -2637,9 +2637,7 @@ void VulkanBackend::BeginRender(Image* color, Image* depth, bool depth_writes) {
                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
         vkCmdPipelineBarrier(Cb(), st, st, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
-    // Only use STORE_OP_NONE on depth-only read-only passes; on shared color+depth passes, keeping
-    // STORE_OP_STORE prevents ro->rw pass splits (full Mali TBDR tile flushes) when ZWrite=0 and ZWrite=1 draws alternate!
-    const bool depth_ro = depth && !color && !depth_writes && store_op_none_;
+    const bool depth_ro = depth && !depth_writes && store_op_none_;
     pass_wrote_attachments_ = true;
     rendering_ = true;
     gpu::g_perf_passes.fetch_add(1, std::memory_order_relaxed);
@@ -4753,16 +4751,6 @@ void VulkanBackend::Present(const Surface& front) {
     ReleaseOldTextures();
     fps_n_++;
     auto now = std::chrono::steady_clock::now();
-    // Report ACTUAL render work duration (NOT 16.7ms wall-clock including sleep!) to Android ADPF.
-    // Reporting full frame period tricks Snapdragon/Mali PowerHAL into thinking CPU is 100% saturated,
-    // pinning prime/big cores at max turbo clocks & overheating phones like Poco F6 even with 10ms headroom!
-    static uint64_t s_prev_adpf_work_ns = 0;
-    uint64_t cur_work_ns = gpu::g_perf_render_ns.load(std::memory_order_relaxed);
-    int64_t work_ns = int64_t(cur_work_ns - s_prev_adpf_work_ns);
-    s_prev_adpf_work_ns = cur_work_ns;
-    if (br::host::Foreground() && work_ns > 0) {
-        br::perf::ReportFrame(work_ns, br::config::Current().fps_limit);
-    }
     double el = std::chrono::duration<double>(now - fps_t_).count();
     if (el >= 0.5) {
         fps_ = fps_n_ / el;
