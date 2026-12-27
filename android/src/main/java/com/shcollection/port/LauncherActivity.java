@@ -776,14 +776,91 @@ public final class LauncherActivity extends Activity {
     }
 
     // =========================================================================
-    // Minimalist (?) Help Dialog (File Placement Guide + Optional BG / Layout)
+    // Ultra-Minimalist Modal Helpers (Clean Obsidian Surface + Hairline Layout)
+    // =========================================================================
+
+    private ScrollView makeMinimalModalShell(LinearLayout outBox) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xF20B0D12);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), 0x24FFFFFF);
+        scroll.setBackground(bg);
+
+        outBox.setOrientation(LinearLayout.VERTICAL);
+        outBox.setPadding(dp(20), dp(18), dp(20), dp(16));
+        scroll.addView(outBox, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return scroll;
+    }
+
+    private View makeMinimalDivider(int topMarginDp, int bottomMarginDp) {
+        View line = new View(this);
+        line.setBackgroundColor(0x1EFFFFFF);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lp.topMargin = dp(topMarginDp);
+        lp.bottomMargin = dp(bottomMarginDp);
+        line.setLayoutParams(lp);
+        return line;
+    }
+
+    private LinearLayout makeMinimalRow(String label, String value, boolean monoValue, int topMarginDp) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (topMarginDp > 0) lp.topMargin = dp(topMarginDp);
+        col.setLayoutParams(lp);
+
+        TextView lbl = new TextView(this);
+        lbl.setText(label);
+        lbl.setTextSize(9.5f);
+        lbl.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        lbl.setTextColor(0xFF64748B);
+        lbl.setLetterSpacing(0.12f);
+        col.addView(lbl);
+
+        TextView val = new TextView(this);
+        val.setText(value);
+        val.setTextSize(monoValue ? 11f : 12f);
+        val.setTypeface(Typeface.create(monoValue ? Typeface.MONOSPACE : Typeface.SANS_SERIF, Typeface.NORMAL));
+        val.setTextColor(monoValue ? 0xFFCBD5E1 : 0xFFE2E8F0);
+        val.setLineSpacing(dp(2), 1.05f);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.topMargin = dp(2);
+        col.addView(val, vlp);
+        return col;
+    }
+
+    private TextView makeMinimalActionBtn(String label, boolean primary, View.OnClickListener listener) {
+        TextView btn = new TextView(this);
+        btn.setText(label);
+        btn.setTextSize(11f);
+        btn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        btn.setTextColor(primary ? 0xFFF8FAFC : 0xFFCBD5E1);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(primary ? 0xCC881337 : 0x16FFFFFF);
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), primary ? 0x55FB7185 : 0x22FFFFFF);
+        btn.setBackground(bg);
+        btn.setOnClickListener(listener);
+        return btn;
+    }
+
+    // =========================================================================
+    // Minimalist (?) Help Dialog
     // =========================================================================
 
     private void showHelpDialog() {
         if (helpDialog != null && helpDialog.isShowing()) return;
 
         LinearLayout box = new LinearLayout(this);
-        ScrollView scroll = makeModalShell(box);
+        ScrollView scroll = makeMinimalModalShell(box);
 
         String curVer = UpdateChecker.getInstalledVersionName(this);
         LinearLayout headRow = new LinearLayout(this);
@@ -793,64 +870,46 @@ public final class LauncherActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView head = new TextView(this);
-        head.setText("PANDUAN FILE GAME");
-        head.setTextSize(13.5f);
+        head.setText("PANDUAN");
+        head.setTextSize(14f);
         head.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
         head.setTextColor(0xFFF8FAFC);
-        head.setLetterSpacing(0.08f);
+        head.setLetterSpacing(0.10f);
         headRow.addView(head, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        headRow.addView(makePillBadge("v" + curVer, 0x33DC2626, 0x66F87171, 0xFFFCA5A5));
+        TextView ver = new TextView(this);
+        ver.setText("v" + curVer);
+        ver.setTextSize(10.5f);
+        ver.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL));
+        ver.setTextColor(0xFF64748B);
+        headRow.addView(ver);
 
-        LinearLayout pathCard = makeModalCard(10);
-        pathCard.addView(makeSectionLabel("LOKASI FOLDER"));
+        box.addView(makeMinimalDivider(10, 12));
 
-        TextView lblXbox = new TextView(this);
-        lblXbox.setText("Silent Hill 2 & Silent Hill 4  \u00B7  Xbox ISO");
-        lblXbox.setTextSize(11.5f);
-        lblXbox.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        lblXbox.setTextColor(0xFFF1F5F9);
-        pathCard.addView(lblXbox);
-        pathCard.addView(makePathChip("/storage/emulated/0/SilentHillCollection/"));
+        box.addView(makeMinimalRow("SH2 & SH4  \u00B7  XBOX ISO",
+                "/storage/emulated/0/SilentHillCollection/", true, 0));
+        box.addView(makeMinimalRow("SH3  \u00B7  PC (sh3.exe + data/)",
+                "/storage/emulated/0/SilentHillCollection/sh3_pc/", true, 12));
+        box.addView(makeMinimalRow("TAMPILAN",
+                (verticalMode ? "Vertical List" : "Horizontal Carousel") + "  \u00B7  Custom Background PNG / MP4", false, 12));
 
-        TextView lblPc = new TextView(this);
-        lblPc.setText("Silent Hill 3  \u00B7  PC (sh3.exe + folder data/)");
-        lblPc.setTextSize(11.5f);
-        lblPc.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        lblPc.setTextColor(0xFFF1F5F9);
-        LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pcLp.topMargin = dp(10);
-        pathCard.addView(lblPc, pcLp);
-        pathCard.addView(makePathChip("/storage/emulated/0/SilentHillCollection/sh3_pc/"));
-        box.addView(pathCard);
-
-        LinearLayout tipCard = makeModalCard(8);
-        tipCard.addView(makeSectionLabel("KUSTOMISASI & UPDATE"));
-        tipCard.addView(makeKeyDetailRow(
-                0xFF38BDF8,
-                "Mode Tampilan: " + (verticalMode ? "Vertical List" : "Horizontal Carousel"),
-                "Ganti layout, pilih custom background PNG/MP4, atau cek rilis APK terbaru di bawah.",
-                false));
-        box.addView(tipCard);
+        box.addView(makeMinimalDivider(14, 12));
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.END);
-        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actLp.topMargin = dp(12);
-        box.addView(actions, actLp);
+        box.addView(actions, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        actions.addView(makeSmallActionBtn("Cek Update", 0xFF1F2937, v -> {
+        actions.addView(makeMinimalActionBtn("Update", false, v -> {
             if (helpDialog != null) helpDialog.dismiss();
             checkForUpdates(true);
         }));
 
         View sp0 = new View(this);
-        actions.addView(sp0, new LinearLayout.LayoutParams(dp(8), 1));
+        actions.addView(sp0, new LinearLayout.LayoutParams(dp(6), 1));
 
-        actions.addView(makeSmallActionBtn(verticalMode ? "Carousel" : "List", 0xFF1F2937, v -> {
+        actions.addView(makeMinimalActionBtn(verticalMode ? "Carousel" : "List", false, v -> {
             verticalMode = !verticalMode;
             getSharedPreferences(LAUNCHER_PREFS, MODE_PRIVATE).edit()
                     .putBoolean(KEY_LAYOUT_VERTICAL, verticalMode).apply();
@@ -859,17 +918,17 @@ public final class LauncherActivity extends Activity {
         }));
 
         View sp1 = new View(this);
-        actions.addView(sp1, new LinearLayout.LayoutParams(dp(8), 1));
+        actions.addView(sp1, new LinearLayout.LayoutParams(dp(6), 1));
 
-        actions.addView(makeSmallActionBtn("Pilih PNG/MP4", 0xFF1F2937, v -> {
+        actions.addView(makeMinimalActionBtn("Background", false, v -> {
             if (helpDialog != null) helpDialog.dismiss();
             showBackgroundPickerMenu();
         }));
 
         View sp2 = new View(this);
-        actions.addView(sp2, new LinearLayout.LayoutParams(dp(8), 1));
+        actions.addView(sp2, new LinearLayout.LayoutParams(dp(6), 1));
 
-        actions.addView(makeSmallActionBtn("Tutup", 0xFF991B1B, v -> {
+        actions.addView(makeMinimalActionBtn("Tutup", true, v -> {
             if (helpDialog != null) helpDialog.dismiss();
         }));
 
@@ -882,14 +941,14 @@ public final class LauncherActivity extends Activity {
     }
 
     // =========================================================================
-    // About Dialog (Maintainer, Engine Architecture, Tools & Credits)
+    // Minimalist (i) About Dialog
     // =========================================================================
 
     private void showAboutDialog() {
         if (aboutDialog != null && aboutDialog.isShowing()) return;
 
         LinearLayout box = new LinearLayout(this);
-        ScrollView scroll = makeModalShell(box);
+        ScrollView scroll = makeMinimalModalShell(box);
 
         String curVer = UpdateChecker.getInstalledVersionName(this);
         LinearLayout headRow = new LinearLayout(this);
@@ -900,90 +959,47 @@ public final class LauncherActivity extends Activity {
 
         TextView head = new TextView(this);
         head.setText("SILENT HILL COLLECTION");
-        head.setTextSize(14.5f);
+        head.setTextSize(14f);
         head.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
         head.setTextColor(0xFFF8FAFC);
         head.setLetterSpacing(0.10f);
         headRow.addView(head, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        headRow.addView(makePillBadge("v" + curVer, 0x33DC2626, 0x66F87171, 0xFFFCA5A5));
+        TextView ver = new TextView(this);
+        ver.setText("v" + curVer);
+        ver.setTextSize(10.5f);
+        ver.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL));
+        ver.setTextColor(0xFF64748B);
+        headRow.addView(ver);
 
         TextView sub = new TextView(this);
-        sub.setText("Native ARM64 Static Recompilation  \u00B7  Vulkan 1.1+  \u00B7  No Emulator / No JIT / No BIOS");
-        sub.setTextSize(10f);
-        sub.setTextColor(0xFF94A3B8);
+        sub.setText("Native ARM64 Static Recompilation  \u00B7  Vulkan 1.1+");
+        sub.setTextSize(10.5f);
+        sub.setTextColor(0xFF64748B);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = dp(3);
+        subLp.topMargin = dp(2);
         box.addView(sub, subLp);
 
-        // Card 1: Maintainer
-        LinearLayout maintCard = makeModalCard(10);
-        maintCard.addView(makeSectionLabel("MAINTAINER"));
-        LinearLayout maintRow = new LinearLayout(this);
-        maintRow.setOrientation(LinearLayout.HORIZONTAL);
-        maintRow.setGravity(Gravity.CENTER_VERTICAL);
-        maintCard.addView(maintRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(makeMinimalDivider(10, 12));
 
-        LinearLayout maintLeft = new LinearLayout(this);
-        maintLeft.setOrientation(LinearLayout.VERTICAL);
-        maintRow.addView(maintLeft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(makeMinimalRow("MAINTAINER", "carmenesatar  \u00B7  GPL-3.0", false, 0));
+        box.addView(makeMinimalRow("GAMES",
+                "SH2 Restless Dreams (Xbox)  \u00B7  SH3 (PC)  \u00B7  SH4 The Room (Xbox)", false, 10));
+        box.addView(makeMinimalRow("STACK",
+                "xbe_recomp (Zydis)  \u00B7  Vulkan 1.1+  \u00B7  glslang  \u00B7  SDL3  \u00B7  NDK r28", false, 10));
+        box.addView(makeMinimalRow("CREDITS",
+                "Konami / Team Silent", false, 10));
 
-        TextView maintName = new TextView(this);
-        maintName.setText("carmenesatar");
-        maintName.setTextSize(13f);
-        maintName.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        maintName.setTextColor(0xFFF8FAFC);
-        maintLeft.addView(maintName);
-
-        TextView maintRole = new TextView(this);
-        maintRole.setText("Android ARM64 Port, Recompilation & Vulkan Runtime");
-        maintRole.setTextSize(10.5f);
-        maintRole.setTextColor(0xFF94A3B8);
-        maintLeft.addView(maintRole);
-
-        maintRow.addView(makePillBadge("GPL-3.0", 0x2610B981, 0x5534D399, 0xFF6EE7B7));
-        box.addView(maintCard);
-
-        // Card 2: Included Games
-        LinearLayout gamesCard = makeModalCard(8);
-        gamesCard.addView(makeSectionLabel("INCLUDED GAMES"));
-        gamesCard.addView(makeKeyDetailRow(0xFF94A3B8,
-                "Silent Hill 2: Restless Dreams", "Xbox Original (XDK 3925)  \u00B7  Native ARM64", false));
-        gamesCard.addView(makeKeyDetailRow(0xFFF97316,
-                "Silent Hill 3", "Windows PC (PE32 / Direct3D 8)  \u00B7  Native ARM64", true));
-        gamesCard.addView(makeKeyDetailRow(0xFF60A5FA,
-                "Silent Hill 4: The Room", "Xbox Original (XDK 5849)  \u00B7  Native ARM64", true));
-        box.addView(gamesCard);
-
-        // Card 3: Tools & Technologies
-        LinearLayout toolsCard = makeModalCard(8);
-        toolsCard.addView(makeSectionLabel("TOOLS & ARCHITECTURE"));
-        toolsCard.addView(makeKeyDetailRow(0xFFF87171,
-                "xbe_recomp (C++20 + Zydis)", "Unified XBE & PE32 x86 \u2192 ARM64 static recompiler", false));
-        toolsCard.addView(makeKeyDetailRow(0xFFF87171,
-                "Vulkan 1.1+ & KhronosGroup/glslang", "Unified GPU renderer & HLSL \u2192 SPIR-V shader pipeline", true));
-        toolsCard.addView(makeKeyDetailRow(0xFFF87171,
-                "SDL3 & Android NDK r28", "Windowing, Gamepad API, 48 kHz Audio \u00B7 Clang 19 + ThinLTO (16 KB)", true));
-        box.addView(toolsCard);
-
-        // Card 4: Credits
-        LinearLayout credCard = makeModalCard(8);
-        credCard.addView(makeSectionLabel("CREDITS"));
-        credCard.addView(makeKeyDetailRow(0xFFE2E8F0,
-                "Konami / Team Silent", "Original creators of Silent Hill 2, Silent Hill 3 & Silent Hill 4", false));
-        box.addView(credCard);
+        box.addView(makeMinimalDivider(14, 12));
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.END);
-        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actLp.topMargin = dp(12);
-        box.addView(actions, actLp);
+        box.addView(actions, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        actions.addView(makeSmallActionBtn("GitHub", 0xFF1F2937, v -> {
+        actions.addView(makeMinimalActionBtn("GitHub", false, v -> {
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW,
                         Uri.parse("https://github.com/luhaouyu/SilentHillCollection")));
@@ -991,17 +1007,17 @@ public final class LauncherActivity extends Activity {
         }));
 
         View sp1 = new View(this);
-        actions.addView(sp1, new LinearLayout.LayoutParams(dp(8), 1));
+        actions.addView(sp1, new LinearLayout.LayoutParams(dp(6), 1));
 
-        actions.addView(makeSmallActionBtn("Cek Update", 0xFF1F2937, v -> {
+        actions.addView(makeMinimalActionBtn("Update", false, v -> {
             if (aboutDialog != null) aboutDialog.dismiss();
             checkForUpdates(true);
         }));
 
         View sp2 = new View(this);
-        actions.addView(sp2, new LinearLayout.LayoutParams(dp(8), 1));
+        actions.addView(sp2, new LinearLayout.LayoutParams(dp(6), 1));
 
-        actions.addView(makeSmallActionBtn("Tutup", 0xFF991B1B, v -> {
+        actions.addView(makeMinimalActionBtn("Tutup", true, v -> {
             if (aboutDialog != null) aboutDialog.dismiss();
         }));
 

@@ -276,10 +276,13 @@ struct PcTexture {
 };
 
 struct PcBuffer {
+    static constexpr uint32_t kDynSlices = 6;
     uint32_t id = 0;
     uint32_t com_va = 0;
     uint32_t hdr_va = 0;   // 8-byte header with PhysicalFromVirtual(data_va) at +4 (kResData)
     uint32_t data_va = 0;
+    std::array<uint32_t, kDynSlices> slice_vas{};  // rotating backing slices for D3DUSAGE_DYNAMIC / D3DLOCK_DISCARD
+    uint32_t cur_slice = 0;
     uint32_t length = 0;
     uint32_t usage = 0;
     uint32_t fvf_or_fmt = 0;
@@ -1127,7 +1130,15 @@ WIN32_STDCALL(Buf_Release, 1) {
             g_state.index_buffer = 0;
             g_state.index_data = 0;
         }
-        if (b->data_va) QueueContigFree(b->data_va);
+        if (b->hdr_va) gpu::MarkDirty(b->hdr_va);
+        bool freed_primary = false;
+        for (uint32_t sva : b->slice_vas) {
+            if (sva) {
+                if (sva == b->data_va) freed_primary = true;
+                QueueContigFree(sva);
+            }
+        }
+        if (b->data_va && !freed_primary) QueueContigFree(b->data_va);
         if (b->hdr_va) QueueSysFree(b->hdr_va);
         if (bcom) QueueSysFree(bcom);
         g_buffers[bid].reset();
@@ -1137,19 +1148,42 @@ WIN32_STDCALL(Buf_Release, 1) {
     return 0;
 }
 WIN32_STDCALL(Buf_GetType, 1) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     auto b = FindBuffer(a[0]);
     return (b && b->is_index) ? 7u : 6u;  // D3DRTYPE_INDEXBUFFER=7, VERTEXBUFFER=6
 }
 WIN32_STDCALL(Buf_Lock, 5) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     auto b = FindBuffer(a[0]);
-    uint32_t off = a[1], out_pp = a[3];
+    uint32_t off = a[1], out_pp = a[3], flags = a[4];
     if (!b || !out_pp) return D3DERR_INVALIDCALL;
+    // Rotate across 6 backing slices on D3DLOCK_DISCARD (0x2000) or full dynamic lock so async Vulkan
+    // draws in flight (up to 3 frames behind) never read partially overwritten hair/cloth/particle VBs!
+    constexpr uint32_t kLockNoOverwrite = 0x1000u;
+    constexpr uint32_t kLockDiscard = 0x2000u;
+    constexpr uint32_t kUsageDynamic = 0x0200u;
+    if ((flags & kLockDiscard) || ((b->usage & kUsageDynamic) && off == 0 && !(flags & kLockNoOverwrite))) {
+        uint32_t next = (b->cur_slice + 1u) % PcBuffer::kDynSlices;
+        if (!b->slice_vas[next]) {
+            uint32_t sva = AllocContigSmart(b->length, 0x100u, b->is_index ? "DynIB" : "DynVB", b->length, 1);
+            if (sva) b->slice_vas[next] = sva;
+        }
+        if (b->slice_vas[next]) {
+            b->cur_slice = next;
+            b->data_va = b->slice_vas[next];
+            W32(b->hdr_va + 4, mem::PhysicalFromVirtual(b->data_va));
+            if (b->is_index && g_bound_ib_com == b->com_va) {
+                g_state.index_data = b->data_va;
+            }
+        }
+    }
     W32(out_pp, b->data_va + off);
     return D3D_OK;
 }
-WIN32_STDCALL(Buf_Unlock, 1) { (void)a; return D3D_OK; }
+WIN32_STDCALL(Buf_Unlock, 1) {
+    if (auto* b = FindBuffer(a[0])) {
+        if (!(b->usage & 0x0200u) && b->hdr_va) gpu::MarkDirty(b->hdr_va);
+    }
+    return D3D_OK;
+}
 WIN32_STDCALL(Buf_GetDesc, 2) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     auto b = FindBuffer(a[0]);
@@ -1560,6 +1594,7 @@ WIN32_STDCALL(Dev_CreateVertexBuffer, 6) {
     b->id = AllocBufId();
     b->hdr_va = hdr;
     b->data_va = data_va;
+    b->slice_vas[0] = data_va;
     b->length = len;
     b->usage = usage;
     b->fvf_or_fmt = fvf;
@@ -1587,6 +1622,7 @@ WIN32_STDCALL(Dev_CreateIndexBuffer, 6) {
     b->id = AllocBufId();
     b->hdr_va = hdr;
     b->data_va = data_va;
+    b->slice_vas[0] = data_va;
     b->length = len;
     b->usage = usage;
     b->fvf_or_fmt = fmt;
@@ -1699,7 +1735,6 @@ WIN32_STDCALL(Dev_GetDepthStencilSurface, 2) {
 
 WIN32_STDCALL(Dev_Clear, 7) {
     if (app::SkipRenderFrame()) return D3D_OK;
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t count = a[1], rects_va = a[2], pc_flags = a[3], color = a[4];
     float z = ArgF(a, 5);
     uint32_t stencil = a[6];
@@ -1715,7 +1750,6 @@ WIN32_STDCALL(Dev_Clear, 7) {
 }
 
 WIN32_STDCALL(Dev_SetTransform, 3) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t ts = a[1], mat_va = a[2];
     if (ts < 512 && mat_va) {
         std::memcpy(g_state.transforms[ts].data(), kernel::HostPtr(mat_va), 64);
@@ -1724,7 +1758,6 @@ WIN32_STDCALL(Dev_SetTransform, 3) {
 }
 
 WIN32_STDCALL(Dev_GetTransform, 3) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t ts = a[1], mat_va = a[2];
     if (ts < 512 && mat_va) {
         std::memcpy(kernel::HostPtr(mat_va), g_state.transforms[ts].data(), 64);
@@ -1733,7 +1766,6 @@ WIN32_STDCALL(Dev_GetTransform, 3) {
 }
 
 WIN32_STDCALL(Dev_MultiplyTransform, 3) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t ts = a[1], mat_va = a[2];
     if (ts < 512 && mat_va) {
         float m[16], r[16];
@@ -1751,7 +1783,6 @@ WIN32_STDCALL(Dev_MultiplyTransform, 3) {
 }
 
 WIN32_STDCALL(Dev_SetViewport, 2) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t vp = a[1];
     if (vp) {
         g_state.viewport.x = R32(vp + 0);
@@ -1814,7 +1845,6 @@ WIN32_STDCALL(Dev_GetLightEnable, 3) {
 }
 
 WIN32_STDCALL(Dev_SetRenderState, 3) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t rs = a[1], v = a[2];
     if (g_recording_sb) {
         g_rec_sb.rs_ops.emplace_back(rs, v);
@@ -1958,7 +1988,6 @@ WIN32_STDCALL(Dev_GetTexture, 3) {
     return D3D_OK;
 }
 WIN32_STDCALL(Dev_SetTexture, 3) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t st = a[1], tex_com = a[2];
     if (g_recording_sb) {
         g_rec_sb.tex_ops.emplace_back(st, tex_com);
@@ -1976,12 +2005,10 @@ WIN32_STDCALL(Dev_SetTexture, 3) {
 }
 
 WIN32_STDCALL(Dev_GetTextureStageState, 4) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     if (a[1] < 8 && a[2] < 32 && a[3]) W32(a[3], g_pc_tss[a[1]][a[2]]);
     return D3D_OK;
 }
 WIN32_STDCALL(Dev_SetTextureStageState, 4) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t st = a[1], ty = a[2], val = a[3];
     if (g_recording_sb) {
         g_rec_sb.tss_ops.emplace_back(st, ty, val);
@@ -2002,7 +2029,6 @@ WIN32_STDCALL(Dev_ValidateDevice, 2) {
 
 WIN32_STDCALL(Dev_DrawPrimitive, 4) {
     if (app::SkipRenderFrame()) return D3D_OK;
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t pc_pt = a[1], start_v = a[2], prim_cnt = a[3];
     if (!g_backend || prim_cnt == 0) return D3D_OK;
     uint32_t vcnt = PrimVertexCount(pc_pt, prim_cnt);
@@ -2012,7 +2038,6 @@ WIN32_STDCALL(Dev_DrawPrimitive, 4) {
 
 WIN32_STDCALL(Dev_DrawIndexedPrimitive, 6) {
     if (app::SkipRenderFrame()) return D3D_OK;
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t pc_pt = a[1], start_idx = a[4], prim_cnt = a[5];
     if (!g_backend || prim_cnt == 0 || !g_state.index_data) return D3D_OK;
     uint32_t icnt = PrimVertexCount(pc_pt, prim_cnt);
@@ -2115,7 +2140,6 @@ WIN32_STDCALL(Dev_CreateVertexShader, 5) {
 }
 
 WIN32_STDCALL(Dev_SetVertexShader, 2) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t h = a[1];
     if (g_recording_sb) {
         g_rec_sb.has_vs = true;
@@ -2139,7 +2163,6 @@ WIN32_STDCALL(Dev_SetVertexShader, 2) {
 }
 
 WIN32_STDCALL(Dev_GetVertexShader, 2) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     if (a[1]) W32(a[1], g_state.vs_handle);
     return D3D_OK;
 }
@@ -2151,29 +2174,22 @@ WIN32_STDCALL(Dev_DeleteVertexShader, 2) {
 }
 
 WIN32_STDCALL(Dev_SetVertexShaderConstant, 4) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t reg = a[1], data_va = a[2], cnt = a[3];
-    if (!data_va) return D3D_OK;
-    const float* src = static_cast<const float*>(kernel::HostPtr(data_va));
-    for (uint32_t i = 0; i < cnt && (reg + i) < 96; ++i) {
-        std::memcpy(g_state.vsc[reg + i + 96].data(), src + i * 4, 16);
-    }
+    if (!data_va || reg >= 96) return D3D_OK;
+    uint32_t n = std::min<uint32_t>(cnt, 96u - reg);
+    std::memcpy(g_state.vsc[reg + 96].data(), kernel::HostPtr(data_va), size_t(n) * 16u);
     return D3D_OK;
 }
 
 WIN32_STDCALL(Dev_GetVertexShaderConstant, 4) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t reg = a[1], data_va = a[2], cnt = a[3];
-    if (!data_va) return D3D_OK;
-    float* dst = static_cast<float*>(kernel::HostPtr(data_va));
-    for (uint32_t i = 0; i < cnt && (reg + i) < 96; ++i) {
-        std::memcpy(dst + i * 4, g_state.vsc[reg + i + 96].data(), 16);
-    }
+    if (!data_va || reg >= 96) return D3D_OK;
+    uint32_t n = std::min<uint32_t>(cnt, 96u - reg);
+    std::memcpy(kernel::HostPtr(data_va), g_state.vsc[reg + 96].data(), size_t(n) * 16u);
     return D3D_OK;
 }
 
 WIN32_STDCALL(Dev_SetStreamSource, 4) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t idx = a[1], vb_com = a[2], stride = a[3];
     if (idx < 16) {
         if (g_bound_vb_com[idx] == vb_com && g_state.streams[idx].stride == stride) return D3D_OK;
@@ -2185,7 +2201,6 @@ WIN32_STDCALL(Dev_SetStreamSource, 4) {
 }
 
 WIN32_STDCALL(Dev_GetStreamSource, 4) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t idx = a[1];
     if (idx < 16) {
         if (a[2]) {
@@ -2198,7 +2213,6 @@ WIN32_STDCALL(Dev_GetStreamSource, 4) {
 }
 
 WIN32_STDCALL(Dev_SetIndices, 3) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t ib_com = a[1], base_v = a[2];
     if (g_bound_ib_com == ib_com && g_state.base_vertex == base_v) return D3D_OK;
     g_bound_ib_com = ib_com;
@@ -2265,7 +2279,6 @@ WIN32_STDCALL(Dev_CreatePixelShader, 3) {
 }
 
 WIN32_STDCALL(Dev_SetPixelShader, 2) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t h = a[1];
     if (g_recording_sb) {
         g_rec_sb.has_ps = true;
@@ -2284,7 +2297,6 @@ WIN32_STDCALL(Dev_SetPixelShader, 2) {
 }
 
 WIN32_STDCALL(Dev_GetPixelShader, 2) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     if (a[1]) W32(a[1], g_state.ps ? g_state.ps->handle : 0u);
     return D3D_OK;
 }
@@ -2296,16 +2308,18 @@ WIN32_STDCALL(Dev_DeletePixelShader, 2) {
 }
 
 WIN32_STDCALL(Dev_SetPixelShaderConstant, 4) {
-    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t reg = a[1], data_va = a[2], cnt = a[3];
-    if (!data_va) return D3D_OK;
+    if (!data_va || reg >= 16) return D3D_OK;
     const float* src = static_cast<const float*>(kernel::HostPtr(data_va));
-    for (uint32_t i = 0; i < cnt && (reg + i) < 16; ++i) {
-        std::memcpy(g_state.psc[reg + i].data(), src + i * 4, 16);
-        // Mirror c0..c7 into pc[0..7] via Xbox simple PS constant packing as well
-        if (reg + i < 8) {
-            uint32_t packed = gpu::PackColor(g_state.psc[reg + i]);
-            g_state.simple[(gpu::kMPsConstant0 + (reg + i) * 4) >> 2] = packed;
+    uint32_t n = std::min<uint32_t>(cnt, 16u - reg);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& dst = g_state.psc[reg + i];
+        if (std::memcmp(dst.data(), src + i * 4, 16) != 0) {
+            std::memcpy(dst.data(), src + i * 4, 16);
+            if (reg + i < 8) {
+                uint32_t packed = gpu::PackColor(dst);
+                g_state.simple[(gpu::kMPsConstant0 + (reg + i) * 4) >> 2] = packed;
+            }
         }
     }
     return D3D_OK;

@@ -30,6 +30,9 @@ const std::string& SaveDir();
 uint32_t GetLastErr();
 void SetLastErr(uint32_t e);
 
+// Signal a Win32 Event handle created via CreateEventA (used by IDirectSoundNotify)
+void SignalEventHandle(uint32_t handle);
+
 // Shared guest HWND created by USER32!CreateWindowExA
 uint32_t MainHwnd();
 uint32_t MainWindowWidth();

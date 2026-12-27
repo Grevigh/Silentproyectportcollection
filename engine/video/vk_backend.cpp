@@ -1600,6 +1600,78 @@ private:
     std::array<VbCacheSlot, 256> vb_cache_{};
     std::array<VbCacheSlot, 256> ib_cache_{};
     uint32_t vb_cache_gen_ = 1;
+#ifdef SH_GAME_SH3_PC
+    // Cross-frame persistent GPU static geometry buffer for PC Direct3D 8 D3DPOOL_MANAGED VBs/IBs:
+    // promotes unchanged static room/character geometry after 2 frames so Draw() binds directly with zero memcpy!
+    static constexpr VkDeviceSize kStaticGeoSize = 32ull << 20;
+    struct StaticGeoEntry {
+        uint64_t head = 0, mid = 0, tail = 0;
+        uint32_t bytes = 0;
+        uint32_t stable = 0;
+        uint64_t last_frame = 0;
+        VkDeviceSize off = 0;
+        bool cached = false;
+    };
+    Buffer static_geo_;
+    VkDeviceSize static_geo_used_ = 0;
+    std::unordered_map<const uint8_t*, StaticGeoEntry> static_geo_map_;
+    bool LookupOrCacheStaticGeo(const uint8_t* src, uint32_t bytes, VkBuffer& out_buf, VkDeviceSize& out_off) {
+        if (!src || bytes < 256u || bytes > (4u << 20)) return false;
+        uint64_t head = 0, mid = 0, tail = 0;
+        std::memcpy(&head, src, 8);
+        std::memcpy(&mid, src + (bytes >> 1), 8);
+        std::memcpy(&tail, src + bytes - 8, 8);
+        if (static_geo_map_.size() >= 2048u && static_geo_map_.find(src) == static_geo_map_.end()) {
+            for (auto it = static_geo_map_.begin(); it != static_geo_map_.end();) {
+                if (!it->second.cached && (presents_ + 1 - it->second.last_frame) > 4u) {
+                    it = static_geo_map_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        auto& e = static_geo_map_[src];
+        if (e.bytes == bytes && e.head == head && e.mid == mid && e.tail == tail) {
+            if (e.cached && static_geo_.buf) {
+                out_buf = static_geo_.buf;
+                out_off = e.off;
+                return true;
+            }
+            if (e.last_frame != presents_ + 1) {
+                e.last_frame = presents_ + 1;
+                e.stable++;
+            }
+            if (e.stable >= 2u) {
+                VkDeviceSize aligned = (static_geo_used_ + 15ull) & ~15ull;
+                if (static_geo_.buf && aligned + bytes > kStaticGeoSize) {
+                    CurrentFrame().buffers.push_back(static_geo_);
+                    static_geo_ = {};
+                    static_geo_used_ = 0;
+                    static_geo_map_.clear();
+                    return false;
+                }
+                if (!static_geo_.buf) {
+                    if (!CreateBuffer(static_geo_, kStaticGeoSize,
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true)) {
+                        return false;
+                    }
+                    static_geo_used_ = 0;
+                    aligned = 0;
+                }
+                std::memcpy(static_geo_.mem.map + aligned, src, bytes);
+                e.off = aligned;
+                e.cached = true;
+                static_geo_used_ = aligned + bytes;
+                out_buf = static_geo_.buf;
+                out_off = aligned;
+                return true;
+            }
+            return false;
+        }
+        e = {head, mid, tail, bytes, 0, presents_ + 1, 0, false};
+        return false;
+    }
+#endif
     uint64_t view_gen_ = 1;  // bumped only when a sampled VkImageView is destroyed
     bool pass_wrote_attachments_ = false;  // avoids redundant GMEM flush barriers on Adreno/Mali TBDR
 
@@ -3630,6 +3702,21 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             dummy_vsc_valid_ = true;
         }
         vc_off = dummy_vsc_off_;
+#ifdef SH_GAME_SH3_PC
+    } else if (vsc_cache_valid_ &&
+               std::memcmp(&vsc_cache_[96], &s.vsc[96], 96 * sizeof(s.vsc[0])) == 0) {
+        vc_off = vsc_cache_off_;
+    } else {
+        // PC Direct3D 8 vs_1_1 only indexes c[96..191]: copy only the upper 1.5 KB into coherent UBO RAM!
+        constexpr size_t kHalfVsc = 96 * sizeof(s.vsc[0]);
+        Alloc vc = Upload(kUboRange, kUboAlign);
+        std::memcpy(vc.cpu + kHalfVsc, &s.vsc[96], kHalfVsc);
+        std::memcpy(&vsc_cache_[96], &s.vsc[96], kHalfVsc);
+        vsc_cache_off_ = vc.off;
+        vsc_cache_valid_ = true;
+        vc_off = vc.off;
+    }
+#else
     } else if (vsc_cache_valid_ && std::memcmp(vsc_cache_.data(), s.vsc.data(), sizeof(s.vsc)) == 0) {
         vc_off = vsc_cache_off_;
     } else {
@@ -3639,12 +3726,18 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vsc_cache_valid_ = true;
         vc_off = vc.off;
     }
+#endif
     Alloc dc = Constants(&c, sizeof(c));
     VkBuffer vbufs[16];
     VkDeviceSize voffs[16];
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         bool is_temp = !a.vertices.empty() || (!a.gathered[i].empty() && b.src == a.gathered[i].data());
+#ifdef SH_GAME_SH3_PC
+        if (!is_temp && LookupOrCacheStaticGeo(b.src, b.bytes, vbufs[i], voffs[i])) {
+            continue;
+        }
+#endif
         if (!is_temp && b.src && b.bytes >= 64 && b.bytes <= kUploadSize / 4) {
             uint64_t head = 0, tail = 0;
             std::memcpy(&head, b.src, 8);
@@ -3673,6 +3766,11 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
         const uint8_t* isrc = static_cast<const uint8_t*>(a.index_src);
         bool ib_temp = !a.indices.empty() && isrc == reinterpret_cast<const uint8_t*>(a.indices.data());
+#ifdef SH_GAME_SH3_PC
+        if (!ib_temp && LookupOrCacheStaticGeo(isrc, ibytes, ib.buf, ib.off)) {
+            // Static index buffer bound directly from persistent GPU pool (zero per-frame memcpy!)
+        } else
+#endif
         if (!ib_temp && isrc && ibytes >= 32 && ibytes <= kUploadSize / 4) {
             uint64_t head = 0, tail = 0;
             std::memcpy(&head, isrc, 8);
@@ -3692,7 +3790,11 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             std::memcpy(ib.cpu, a.index_src, ibytes);
         }
     }
+#ifdef SH_GAME_SH3_PC
+    bool clamp = false;
+#else
     bool clamp = (!a.pretransformed && a.vertex_count > 32) ? false : (AnyStageWraps(s) && UnitTexcoords(a));
+#endif
     VkSampler samplers[4];
     for (int i = 0; i < 4; i++)
         samplers[i] = (((stages.active_mask >> i) & 1u) && s.textures[size_t(i)]) ? StageSampler(s, i, stages, clamp) : point_;

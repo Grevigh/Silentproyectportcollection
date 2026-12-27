@@ -91,7 +91,12 @@ std::vector<Range> CommonStateRanges() {
 }
 Range VscStateRange() {
     static const State s;
+#ifdef SH_GAME_SH3_PC
+    // PC Direct3D 8 vs_1_1 only uses c[0..95] mapped to s.vsc[96..191]: halves per-draw NEON state diff!
+    return {At(s, &s.vsc[96]), 96 * sizeof(s.vsc[0])};
+#else
     return {At(s, &s.vsc), sizeof(s.vsc)};
+#endif
 }
 std::vector<Range> FixedStateRanges() {
     static const State s;

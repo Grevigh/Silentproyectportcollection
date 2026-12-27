@@ -179,15 +179,47 @@ std::unordered_map<std::string, std::string> g_path_cache;
 std::atomic<uint32_t> g_file_open_logs{0};
 
 // =============================================================================
-// MMIO handles (WINMM wav/riff reader)
+// MMIO handles (WINMM wav/riff reader — supports both file & FOURCC_MEM buffers)
 // =============================================================================
 struct MmioFile {
     FILE* fp = nullptr;
-    uint32_t size = 0;
+    bool is_mem = false;
+    uint32_t mem_va = 0;       // Guest VA of caller-supplied FOURCC_MEM buffer
+    uint32_t size = 0;         // Total bytes in file or memory buffer
+    uint32_t pos = 0;          // Current byte cursor
+    uint32_t buf_va = 0;       // Lazily allocated guest read buffer for file-backed mmioGetInfo/Advance
+    uint32_t buf_cap = 0;
+    uint32_t buf_off = 0;      // File offset corresponding to buf_va[0]
+    uint32_t buf_valid = 0;    // Valid readable bytes currently in buf_va
 };
 std::mutex g_mmio_lock;
 std::unordered_map<uint32_t, MmioFile> g_mmio;
 uint32_t g_next_mmio = 0x50000u;
+
+size_t MmioReadBytes(MmioFile& mf, void* dst, size_t n) {
+    if (mf.pos >= mf.size || n == 0) return 0;
+    size_t avail = std::min<size_t>(n, size_t(mf.size - mf.pos));
+    if (mf.is_mem) {
+        if (!mf.mem_va || !mem::IsCommitted(mf.mem_va + mf.pos)) return 0;
+        std::memcpy(dst, HostPtr(mf.mem_va + mf.pos), avail);
+        mf.pos += uint32_t(avail);
+        return avail;
+    }
+    if (!mf.fp) return 0;
+    std::fseek(mf.fp, long(mf.pos), SEEK_SET);
+    size_t got = std::fread(dst, 1, avail, mf.fp);
+    mf.pos += uint32_t(got);
+    return got;
+}
+
+bool MmioSeekPos(MmioFile& mf, uint32_t new_pos) {
+    if (new_pos > mf.size) new_pos = mf.size;
+    mf.pos = new_pos;
+    if (!mf.is_mem && mf.fp) {
+        std::fseek(mf.fp, long(mf.pos), SEEK_SET);
+    }
+    return true;
+}
 
 // Case-insensitive path lookup under base_dir
 std::string ResolveCaseInsensitive(const fs::path& base, const std::string& rel) {
@@ -257,6 +289,11 @@ const std::string& GameDir() { return g_game_dir; }
 const std::string& SaveDir() { return g_save_dir; }
 uint32_t GetLastErr() { return tl_last_err; }
 void SetLastErr(uint32_t e) { tl_last_err = e; }
+void SignalEventHandle(uint32_t handle) {
+    if (!handle) return;
+    auto h = LookupHandle(handle);
+    if (h && h->kobj) kernel::SetEvent(*h->kobj);
+}
 
 std::string ResolveWinPath(const std::string& win_path, bool for_write) {
     std::string p = win_path;
@@ -1194,15 +1231,33 @@ WIN32_STDCALL(timeEndPeriod, 1) { return 0u; }
 WIN32_STDCALL(timeSetEvent, 5) { return 1u; }
 WIN32_STDCALL(timeKillEvent, 1) { return 0u; }
 WIN32_STDCALL(mmioOpenA, 3) {
-    std::string host = ResolveWinPath(ReadCString(a[0]), false);
-    FILE* fp = std::fopen(host.c_str(), "rb");
-    if (!fp) return 0u;
-    std::fseek(fp, 0, SEEK_END);
-    uint32_t sz = uint32_t(std::ftell(fp));
-    std::fseek(fp, 0, SEEK_SET);
+    uint32_t name_va = a[0], info_va = a[1];
+    MmioFile mf{};
+    constexpr uint32_t kFourccMem = 0x204D454Du;  // 'MEM '
+    uint32_t fcc_ioproc = (info_va && mem::IsCommitted(info_va + 4u)) ? R32(info_va + 4u) : 0u;
+    if (fcc_ioproc == kFourccMem || (!name_va && info_va)) {
+        // Memory-backed WAV/RIFF stream (used by SH3 CWaveFile::OpenFromMemory for all sd.afs SFX!)
+        uint32_t cch = (info_va && mem::IsCommitted(info_va + 0x14u)) ? R32(info_va + 0x14u) : 0u;
+        uint32_t pch = (info_va && mem::IsCommitted(info_va + 0x18u)) ? R32(info_va + 0x18u) : 0u;
+        if (!pch || !cch) return 0u;
+        mf.is_mem = true;
+        mf.mem_va = pch;
+        mf.size = cch;
+        mf.pos = 0;
+    } else {
+        std::string host = ResolveWinPath(ReadCString(name_va), false);
+        FILE* fp = std::fopen(host.c_str(), "rb");
+        if (!fp) return 0u;
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        mf.fp = fp;
+        mf.size = sz > 0 ? uint32_t(sz) : 0u;
+        mf.pos = 0;
+    }
     std::lock_guard<std::mutex> lk(g_mmio_lock);
     uint32_t id = g_next_mmio++;
-    g_mmio[id] = {fp, sz};
+    g_mmio[id] = mf;
     return id;
 }
 WIN32_STDCALL(mmioClose, 2) {
@@ -1210,6 +1265,7 @@ WIN32_STDCALL(mmioClose, 2) {
     auto it = g_mmio.find(a[0]);
     if (it != g_mmio.end()) {
         if (it->second.fp) std::fclose(it->second.fp);
+        if (it->second.buf_va) mem::FreeSystem(it->second.buf_va);
         g_mmio.erase(it);
     }
     return 0u;
@@ -1217,33 +1273,42 @@ WIN32_STDCALL(mmioClose, 2) {
 WIN32_STDCALL(mmioRead, 3) {
     std::lock_guard<std::mutex> lk(g_mmio_lock);
     auto it = g_mmio.find(a[0]);
-    if (it == g_mmio.end() || !it->second.fp) return 0xFFFFFFFFu;
-    return uint32_t(std::fread(HostPtr(a[1]), 1, a[2], it->second.fp));
+    if (it == g_mmio.end() || !a[1]) return 0xFFFFFFFFu;
+    return uint32_t(MmioReadBytes(it->second, HostPtr(a[1]), a[2]));
 }
 WIN32_STDCALL(mmioWrite, 3) { return a[2]; }
 WIN32_STDCALL(mmioSeek, 3) {
     std::lock_guard<std::mutex> lk(g_mmio_lock);
     auto it = g_mmio.find(a[0]);
-    if (it == g_mmio.end() || !it->second.fp) return 0xFFFFFFFFu;
-    int w = (a[2] == 1u) ? SEEK_CUR : (a[2] == 2u ? SEEK_END : SEEK_SET);
-    std::fseek(it->second.fp, int32_t(a[1]), w);
-    return uint32_t(std::ftell(it->second.fp));
+    if (it == g_mmio.end()) return 0xFFFFFFFFu;
+    MmioFile& mf = it->second;
+    int64_t base = (a[2] == 1u) ? int64_t(mf.pos) : (a[2] == 2u ? int64_t(mf.size) : 0ll);
+    int64_t target = base + int64_t(int32_t(a[1]));
+    if (target < 0) return 0xFFFFFFFFu;
+    if (target > int64_t(mf.size)) target = int64_t(mf.size);
+    MmioSeekPos(mf, uint32_t(target));
+    return mf.pos;
 }
 WIN32_STDCALL(mmioDescend, 4) {
     std::lock_guard<std::mutex> lk(g_mmio_lock);
     auto it = g_mmio.find(a[0]);
-    if (it == g_mmio.end() || !it->second.fp) return 265u;
-    FILE* fp = it->second.fp;
-    uint32_t ck = a[1], flags = a[3];
+    if (it == g_mmio.end() || !a[1]) return 265u;
+    MmioFile& mf = it->second;
+    uint32_t ck = a[1], parent = a[2], flags = a[3];
     uint32_t want_id = R32(ck + 0);
     uint32_t want_fcc = R32(ck + 8);
-    while (!std::feof(fp)) {
+    uint32_t limit = mf.size;
+    if (parent && mem::IsCommitted(parent + 16u)) {
+        uint64_t pend = uint64_t(R32(parent + 12u)) + uint64_t(R32(parent + 4u));
+        if (pend < limit) limit = uint32_t(pend);
+    }
+    while (mf.pos + 8u <= limit) {
         uint32_t hdr[2] = {};
-        if (std::fread(hdr, 4, 2, fp) != 2) break;
-        long data_off = std::ftell(fp);
+        if (MmioReadBytes(mf, hdr, 8) != 8) break;
+        uint32_t data_off = mf.pos;
         uint32_t fcc = 0;
         if (hdr[0] == 0x46464952u || hdr[0] == 0x5453494Cu) {  // RIFF / LIST
-            std::fread(&fcc, 4, 1, fp);
+            if (MmioReadBytes(mf, &fcc, 4) != 4) break;
         }
         bool match = ((flags & 0x10u) && hdr[0] == want_id) ||
                      ((flags & 0x20u) && hdr[0] == 0x46464952u && (!want_fcc || fcc == want_fcc)) ||
@@ -1253,26 +1318,113 @@ WIN32_STDCALL(mmioDescend, 4) {
             W32(ck + 0, hdr[0]);
             W32(ck + 4, hdr[1]);
             W32(ck + 8, fcc);
-            W32(ck + 12, uint32_t(data_off));
+            W32(ck + 12, data_off);
             W32(ck + 16, 0u);
             return 0u;
         }
-        std::fseek(fp, data_off + long((hdr[1] + 1u) & ~1u), SEEK_SET);
+        uint64_t next_off = uint64_t(data_off) + ((uint64_t(hdr[1]) + 1ull) & ~1ull);
+        if (next_off > limit) break;
+        MmioSeekPos(mf, uint32_t(next_off));
     }
     return 265u;  // MMIOERR_CHUNKNOTFOUND
 }
 WIN32_STDCALL(mmioAscend, 3) {
     std::lock_guard<std::mutex> lk(g_mmio_lock);
     auto it = g_mmio.find(a[0]);
-    if (it == g_mmio.end() || !it->second.fp) return 0u;
+    if (it == g_mmio.end() || !a[1]) return 0u;
     uint32_t ck = a[1];
     uint32_t end = R32(ck + 12) + ((R32(ck + 4) + 1u) & ~1u);
-    std::fseek(it->second.fp, long(end), SEEK_SET);
+    MmioSeekPos(it->second, end);
     return 0u;
 }
-WIN32_STDCALL(mmioGetInfo, 3) { if (a[1]) std::memset(HostPtr(a[1]), 0, 72); return 0u; }
-WIN32_STDCALL(mmioSetInfo, 3) { return 0u; }
-WIN32_STDCALL(mmioAdvance, 3) { return 0u; }
+WIN32_STDCALL(mmioGetInfo, 3) {
+    std::lock_guard<std::mutex> lk(g_mmio_lock);
+    auto it = g_mmio.find(a[0]);
+    uint32_t info = a[1];
+    if (it == g_mmio.end() || !info) return 265u;
+    MmioFile& mf = it->second;
+    std::memset(HostPtr(info), 0, 72);
+    W32(info + 0x44u, a[0]);  // hmmio
+    if (mf.is_mem) {
+        W32(info + 0x04u, 0x204D454Du);      // fccIOProc = 'MEM '
+        W32(info + 0x14u, mf.size);          // cchBuffer
+        W32(info + 0x18u, mf.mem_va);        // pchBuffer
+        W32(info + 0x1Cu, mf.mem_va + mf.pos);   // pchNext
+        W32(info + 0x20u, mf.mem_va + mf.size);  // pchEndRead
+        W32(info + 0x24u, mf.mem_va + mf.size);  // pchEndWrite
+        W32(info + 0x28u, 0u);               // lBufOffset
+        W32(info + 0x2Cu, mf.size);          // lDiskOffset
+        return 0u;
+    }
+    // File-backed MMIO: fill a 32 KB guest buffer at mf.pos so CWaveFile::Read copies directly from pchNext
+    if (!mf.buf_va) {
+        mf.buf_cap = 32768u;
+        mf.buf_va = mem::AllocSystem(mf.buf_cap, 16u);
+    }
+    mf.buf_off = mf.pos;
+    mf.buf_valid = 0;
+    if (mf.buf_va && mf.fp && mf.pos < mf.size) {
+        uint32_t want = std::min(mf.buf_cap, mf.size - mf.pos);
+        std::fseek(mf.fp, long(mf.pos), SEEK_SET);
+        mf.buf_valid = uint32_t(std::fread(HostPtr(mf.buf_va), 1, want, mf.fp));
+    }
+    W32(info + 0x14u, mf.buf_cap);
+    W32(info + 0x18u, mf.buf_va);
+    W32(info + 0x1Cu, mf.buf_va);
+    W32(info + 0x20u, mf.buf_va + mf.buf_valid);
+    W32(info + 0x24u, mf.buf_va + mf.buf_cap);
+    W32(info + 0x28u, mf.buf_off);
+    W32(info + 0x2Cu, mf.buf_off + mf.buf_valid);
+    return 0u;
+}
+WIN32_STDCALL(mmioSetInfo, 3) {
+    std::lock_guard<std::mutex> lk(g_mmio_lock);
+    auto it = g_mmio.find(a[0]);
+    uint32_t info = a[1];
+    if (it == g_mmio.end() || !info) return 0u;
+    MmioFile& mf = it->second;
+    uint32_t pch_buf = R32(info + 0x18u);
+    uint32_t pch_next = R32(info + 0x1Cu);
+    uint32_t buf_off = R32(info + 0x28u);
+    if (pch_next >= pch_buf) {
+        MmioSeekPos(mf, buf_off + (pch_next - pch_buf));
+    }
+    return 0u;
+}
+WIN32_STDCALL(mmioAdvance, 3) {
+    std::lock_guard<std::mutex> lk(g_mmio_lock);
+    auto it = g_mmio.find(a[0]);
+    uint32_t info = a[1];
+    if (it == g_mmio.end() || !info) return 265u;
+    MmioFile& mf = it->second;
+    if (mf.is_mem) {
+        // Memory buffer already exposes all bytes in [mem_va .. mem_va+size); reaching pchEndRead == EOF
+        uint32_t pch_buf = R32(info + 0x18u);
+        uint32_t pch_next = R32(info + 0x1Cu);
+        if (pch_next >= pch_buf) mf.pos = std::min(mf.size, pch_next - pch_buf);
+        W32(info + 0x1Cu, mf.mem_va + mf.pos);
+        W32(info + 0x20u, mf.mem_va + mf.size);
+        return 0u;
+    }
+    uint32_t pch_buf = R32(info + 0x18u);
+    uint32_t pch_next = R32(info + 0x1Cu);
+    uint32_t buf_off = R32(info + 0x28u);
+    uint32_t cur_pos = (pch_next >= pch_buf) ? (buf_off + (pch_next - pch_buf)) : mf.pos;
+    if (cur_pos > mf.size) cur_pos = mf.size;
+    mf.pos = cur_pos;
+    mf.buf_off = cur_pos;
+    mf.buf_valid = 0;
+    if (mf.buf_va && mf.fp && cur_pos < mf.size) {
+        uint32_t want = std::min(mf.buf_cap, mf.size - cur_pos);
+        std::fseek(mf.fp, long(cur_pos), SEEK_SET);
+        mf.buf_valid = uint32_t(std::fread(HostPtr(mf.buf_va), 1, want, mf.fp));
+    }
+    W32(info + 0x1Cu, mf.buf_va);
+    W32(info + 0x20u, mf.buf_va + mf.buf_valid);
+    W32(info + 0x28u, mf.buf_off);
+    W32(info + 0x2Cu, mf.buf_off + mf.buf_valid);
+    return 0u;
+}
 WIN32_STDCALL(mmioCreateChunk, 3) { return 0u; }
 
 void RegisterKernelImports() {

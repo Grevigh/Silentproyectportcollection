@@ -47,6 +47,11 @@ struct PcmBlock {
     }
 };
 
+struct NotifyPoint {
+    uint32_t offset = 0;  // byte offset, or 0xFFFFFFFF = DSBPN_OFFSETSTOP
+    uint32_t event_handle = 0;
+};
+
 struct DsBuffer {
     uint32_t id = 0;
     uint32_t guest_va = 0;
@@ -68,6 +73,7 @@ struct DsBuffer {
     bool looping = false;
     double play_pos_frames = 0.0;
     uint32_t refcount = 1;
+    std::vector<NotifyPoint> notifies;
 
     void UpdateGains() {
         float gain = (volume_mb <= -9999) ? 0.0f : std::pow(10.0f, float(volume_mb) / 2000.0f);
@@ -85,6 +91,7 @@ std::atomic<bool> g_audio_started{false};
 
 uint32_t g_vt_ds8 = 0;
 uint32_t g_vt_dsbuf = 0;
+uint32_t g_vt_dsnotify = 0;
 uint32_t g_vt_ds3dbuf = 0;
 uint32_t g_vt_ds3dlistener = 0;
 
@@ -94,6 +101,13 @@ void MixDirectSound(float* out, uint32_t frames) {
     if (cfg.muted || cfg.master_volume == 0) return;
     const float master_gain = float(std::min<uint32_t>(cfg.master_volume, 100u)) * 0.01f;
 
+    uint32_t events_to_signal[64];
+    uint32_t event_count = 0;
+    auto push_event = [&](uint32_t h) {
+        if (h && event_count < 64u) events_to_signal[event_count++] = h;
+    };
+
+    {
     std::lock_guard<std::mutex> lk(g_ds_mutex);
     for (auto& kv : g_ds_buffers) {
         auto& buf = kv.second;
@@ -108,21 +122,20 @@ void MixDirectSound(float* out, uint32_t frames) {
         const float gl = buf->gain_l * master_gain;
         const float gr = buf->gain_r * master_gain;
         const double step = double(buf->frequency ? buf->frequency : buf->sample_rate) / double(audio::kRate);
-        double pos = buf->play_pos_frames;
+        const double old_pos = buf->play_pos_frames;
+        double pos = old_pos;
         const bool looping = buf->looping;
+        bool stopped_now = false;
 
         if (gl <= 1e-6f && gr <= 1e-6f) {
             // Silent playing buffer: advance play cursor cheaply without sampling PCM
             pos += step * double(frames);
             if (pos >= double(total_frames)) {
                 if (looping) pos = std::fmod(pos, double(total_frames));
-                else { buf->playing = false; pos = 0.0; }
+                else { buf->playing = false; pos = 0.0; stopped_now = true; }
             }
             buf->play_pos_frames = pos;
-            continue;
-        }
-
-        if (buf->bits_per_sample == 16 && buf->channels == 2 && buf->block_align == 4) {
+        } else if (buf->bits_per_sample == 16 && buf->channels == 2 && buf->block_align == 4) {
             // Fast path: 16-bit stereo PCM (BGM / Criware streams)
             const auto* s16 = reinterpret_cast<const int16_t*>(pcm);
             constexpr float kInv32768 = 1.0f / 32768.0f;
@@ -137,6 +150,7 @@ void MixDirectSound(float* out, uint32_t frames) {
                     } else {
                         buf->playing = false;
                         pos = 0.0;
+                        stopped_now = true;
                         break;
                     }
                 }
@@ -151,6 +165,7 @@ void MixDirectSound(float* out, uint32_t frames) {
                 out[i * 2 + 1] += (r0 + (r1 - r0) * frac) * sr_scale;
                 pos += step;
             }
+            buf->play_pos_frames = pos;
         } else if (buf->bits_per_sample == 16 && buf->channels == 1 && buf->block_align == 2) {
             // Fast path: 16-bit mono PCM (SFX / footsteps / voices)
             const auto* s16 = reinterpret_cast<const int16_t*>(pcm);
@@ -166,6 +181,7 @@ void MixDirectSound(float* out, uint32_t frames) {
                     } else {
                         buf->playing = false;
                         pos = 0.0;
+                        stopped_now = true;
                         break;
                     }
                 }
@@ -177,6 +193,7 @@ void MixDirectSound(float* out, uint32_t frames) {
                 out[i * 2 + 1] += s * sr_scale;
                 pos += step;
             }
+            buf->play_pos_frames = pos;
         } else {
             // Generic fallback (8-bit or non-standard block_align)
             auto read_sample = [&](uint32_t frame_idx, int ch) -> float {
@@ -201,6 +218,7 @@ void MixDirectSound(float* out, uint32_t frames) {
                     } else {
                         buf->playing = false;
                         pos = 0.0;
+                        stopped_now = true;
                         break;
                     }
                 }
@@ -215,8 +233,30 @@ void MixDirectSound(float* out, uint32_t frames) {
                 out[i * 2 + 1] += sr * gr;
                 pos += step;
             }
+            buf->play_pos_frames = pos;
         }
-        buf->play_pos_frames = pos;
+
+        if (!buf->notifies.empty()) {
+            uint32_t old_byte = uint32_t(old_pos) * buf->block_align;
+            uint32_t new_byte = uint32_t(buf->play_pos_frames) * buf->block_align;
+            for (const auto& np : buf->notifies) {
+                if (np.offset == 0xFFFFFFFFu) {
+                    if (stopped_now) push_event(np.event_handle);
+                } else {
+                    bool crossed = stopped_now
+                                       ? (np.offset >= old_byte && np.offset < buf->pcm_size)
+                                       : (new_byte >= old_byte
+                                              ? (np.offset >= old_byte && np.offset < new_byte)
+                                              : (np.offset >= old_byte || np.offset < new_byte));
+                    if (crossed) push_event(np.event_handle);
+                }
+            }
+        }
+    }
+    }
+
+    for (uint32_t i = 0; i < event_count; ++i) {
+        win32::SignalEventHandle(events_to_signal[i]);
     }
 
     for (uint32_t i = 0; i < frames * 2; ++i) {
@@ -255,6 +295,43 @@ WIN32_STDCALL(ComStubOk5, 5) { (void)a; return DS_OK; }
 WIN32_STDCALL(ComStubOk6, 6) { (void)a; return DS_OK; }
 WIN32_STDCALL(ComStubOk8, 8) { (void)a; return DS_OK; }
 
+// IDirectSoundNotify methods (4 methods: QI, AddRef, Release, SetNotificationPositions)
+WIN32_STDCALL(DSN_AddRef, 1) {
+    if (!a[0]) return 1;
+    uint32_t rc = R32(a[0] + 8) + 1;
+    W32(a[0] + 8, rc);
+    return rc;
+}
+WIN32_STDCALL(DSN_Release, 1) {
+    uint32_t self = a[0];
+    if (!self) return 0;
+    uint32_t rc = R32(self + 8);
+    if (rc > 1) {
+        W32(self + 8, rc - 1);
+        return rc - 1;
+    }
+    mem::FreeSystem(self);
+    return 0;
+}
+WIN32_STDCALL(DSN_SetNotificationPositions, 3) {
+    auto b = GetDsBuf(a[0]);
+    uint32_t count = a[1], arr_va = a[2];
+    if (!b) return DSERR_INVALIDPARAM;
+    std::lock_guard<std::mutex> lk(g_ds_mutex);
+    b->notifies.clear();
+    if (count && arr_va) {
+        count = std::min<uint32_t>(count, 64u);
+        b->notifies.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            NotifyPoint np;
+            np.offset = R32(arr_va + i * 8u + 0u);
+            np.event_handle = R32(arr_va + i * 8u + 4u);
+            b->notifies.push_back(np);
+        }
+    }
+    return DS_OK;
+}
+
 // IDirectSoundBuffer8 methods
 WIN32_STDCALL(DSB_QueryInterface, 3) {
     uint32_t self = a[0], iid_va = a[1], out_pp = a[2];
@@ -269,10 +346,24 @@ WIN32_STDCALL(DSB_QueryInterface, 3) {
         W32(out_pp, AllocComObject(g_vt_ds3dlistener, R32(self + 4)));
         return DS_OK;
     }
-    // IID_IDirectSoundBuffer / IDirectSoundBuffer8
-    W32(out_pp, self);
-    if (auto b = GetDsBuf(self)) b->refcount++;
-    return DS_OK;
+    // IID_IDirectSoundNotify = {B0210783-...}
+    if (d1 == 0xB0210783u) {
+        W32(out_pp, AllocComObject(g_vt_dsnotify, R32(self + 4)));
+        return DS_OK;
+    }
+    // IID_IKsPropertySet = {31EFAC30-...} (EAX): cleanly decline so game uses standard DirectSound8
+    if (d1 == 0x31EFAC30u) {
+        W32(out_pp, 0u);
+        return DSERR_NOINTERFACE;
+    }
+    // IID_IUnknown / IID_IDirectSoundBuffer / IID_IDirectSoundBuffer8
+    if (d1 == 0x00000000u || d1 == 0x279AFA85u || d1 == 0x6825A449u) {
+        W32(out_pp, self);
+        if (auto b = GetDsBuf(self)) b->refcount++;
+        return DS_OK;
+    }
+    W32(out_pp, 0u);
+    return DSERR_NOINTERFACE;
 }
 
 WIN32_STDCALL(DSB_AddRef, 1) {
@@ -942,6 +1033,12 @@ void RegisterDSoundDInputImports() {
         thunk_DSB_SetFX, thunk_DSB_AcquireResources, thunk_DSB_GetObjectInPath,
     };
     g_vt_dsbuf = MakeComVtable(kDsBufVt, std::size(kDsBufVt));
+
+    static X86Func* const kDsNotifyVt[] = {
+        thunk_ComStubQI, thunk_DSN_AddRef, thunk_DSN_Release,
+        thunk_DSN_SetNotificationPositions,
+    };
+    g_vt_dsnotify = MakeComVtable(kDsNotifyVt, std::size(kDsNotifyVt));
 
     static X86Func* const kDs3dBufVt[] = {
         thunk_ComStubQI, thunk_ComStubAddRef, thunk_ComStubRelease,
