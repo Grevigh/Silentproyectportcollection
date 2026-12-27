@@ -589,8 +589,18 @@ WIN32_STDCALL(SuspendThread, 1) {
 WIN32_STDCALL(ExitThread, 1) { kernel::ExitThread(a[0]); }
 WIN32_STDCALL(Sleep, 1) {
     uint32_t ms = a[0];
-    if (ms == 0) std::this_thread::yield();
-    else std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    if (ms == 0) {
+        // Guard against 100%-CPU polling loops in Win32 worker/audio threads calling Sleep(0) back-to-back
+        thread_local uint32_t s_zero_spins = 0;
+        if (++s_zero_spins >= 4u) {
+            s_zero_spins = 0;
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+        } else {
+            std::this_thread::yield();
+        }
+    } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
     return 0;
 }
 WIN32_STDCALL(SetThreadPriority, 2) { return 1u; }

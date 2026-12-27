@@ -13,6 +13,7 @@
 #include "core/config.h"
 #include "core/log.h"
 #include "core/perf_hint.h"
+#include "core/runtime_host.h"
 #include "input/pad_hub.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -33,6 +34,7 @@ X86_EXTERN_FUNC(__imp__sub_0060BAF0);  // atan2f in sub_004D3A50 (2D heading)
 X86_EXTERN_FUNC(__imp__sub_0046EEA0);  // SelectTarget(float* player, float* aimPoint)
 X86_EXTERN_FUNC(__imp__sub_004D4700);  // FaceTarget(int useAimPoint)
 X86_EXTERN_FUNC(__imp__sub_00490690);  // Soft Shadow Render Pass (early-out when shadow_quality == Off)
+X86_EXTERN_FUNC(__imp__sub_0043AB80);  // 3D Projection ScaleX (Hor+ true widescreen, no horizontal stretching)
 
 namespace {
 bool g_sh3_custom_dt_valid = false;
@@ -722,15 +724,15 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
         g_sh3_ots.recentre_time = std::max(0.0f, g_sh3_ots.recentre_time - dt);
     }
 
-    // Over-the-shoulder framing (tightens smoothly when aiming with R2)
-    float target_dist     = (aiming ? 1.00f : 1.75f) * kSh3Metre;
-    float target_shoulder = (aiming ? 0.48f : 0.38f) * kSh3Metre;
-    float target_height   = (aiming ? 1.45f : 1.50f) * kSh3Metre;
+    // Over-the-shoulder framing (spacious for exploration/action, comfortable zoom when aiming with R2)
+    float target_dist     = (aiming ? 1.45f : 2.15f) * kSh3Metre;
+    float target_shoulder = (aiming ? 0.50f : 0.42f) * kSh3Metre;
+    float target_height   = (aiming ? 1.48f : 1.54f) * kSh3Metre;
 
-    // SH3 native vertical FOV is 2*atan(224/448) = 53.13 deg; default OTS is 60 deg (50 deg aiming)
+    // SH3 native vertical FOV is 2*atan(224/448) = 53.13 deg; default OTS is 60 deg (54 deg aiming)
     const uint32_t cfg_fov = br::config::Current().camera_fov;
     float base_fov_deg = (cfg_fov > 0u) ? std::clamp(float(cfg_fov), 45.0f, 95.0f) : 60.0f;
-    float fov_deg = std::max(35.0f, base_fov_deg - (aiming ? 10.0f : 0.0f));
+    float fov_deg = std::max(38.0f, base_fov_deg - (aiming ? 6.0f : 0.0f));
     float vertical_rad = fov_deg * (kSh3Pi / 180.0f);
     float target_zoom = 0.5f / std::tan(vertical_rad * 0.5f);
 
@@ -956,6 +958,25 @@ X86_FUNC(sub_00490690) {
         return;
     }
     __imp__sub_00490690(ctx, base);
+}
+
+// True Hor+ Widescreen for SH3 PC (sub_0043AB80 = ScaleX, modeled on SilentHill3.FusionFix Widescreen.ixx):
+// Widens horizontal 3D projection to match the active display aspect ratio (16:9 or Fill Screen) so Heather
+// and the 3D world have 100% true proportions without horizontal stretching ("gepeng"), while keeping native
+// 4:3 ScaleX for the two 2D cursor/item callers (0x004DDB98 and 0x00599C29).
+X86_FUNC(sub_0043AB80) {
+    uint32_t ret_va = X86_MEM32(ctx.esp);
+    __imp__sub_0043AB80(ctx, base);
+    if (ret_va == 0x004DDB98u || ret_va == 0x00599C29u) return;
+    if (br::config::Current().aspect_mode == 0u) return;  // Original 4:3
+    int sw = 1280, sh = 720;
+    br::host::WindowPixels(sw, sh);
+    float surface_aspect = (sw > 0 && sh > 0) ? (float(sw) / float(sh)) : (16.0f / 9.0f);
+    float display_aspect = std::clamp(br::host::DisplayAspect(surface_aspect), 4.0f / 3.0f, 2.40f);
+    float wide_scale = display_aspect / (4.0f / 3.0f);
+    if (wide_scale > 1.01f) {
+        X87_ST(0) = x87_prec(ctx, X87_ST(0) / static_cast<double>(wide_scale));
+    }
 }
 
 namespace app {

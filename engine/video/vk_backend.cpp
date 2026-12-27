@@ -4644,10 +4644,16 @@ void VulkanBackend::Present(const Surface& front) {
     ReleaseOldTextures();
     fps_n_++;
     auto now = std::chrono::steady_clock::now();
-    static auto s_prev_frame = now;
-    int64_t frame_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - s_prev_frame).count();
-    s_prev_frame = now;
-    br::perf::ReportFrame(frame_ns, br::config::Current().fps_limit);
+    // Report ACTUAL render work duration (NOT 16.7ms wall-clock including sleep!) to Android ADPF.
+    // Reporting full frame period tricks Snapdragon/Mali PowerHAL into thinking CPU is 100% saturated,
+    // pinning prime/big cores at max turbo clocks & overheating phones like Poco F6 even with 10ms headroom!
+    static uint64_t s_prev_adpf_work_ns = 0;
+    uint64_t cur_work_ns = gpu::g_perf_render_ns.load(std::memory_order_relaxed);
+    int64_t work_ns = int64_t(cur_work_ns - s_prev_adpf_work_ns);
+    s_prev_adpf_work_ns = cur_work_ns;
+    if (br::host::Foreground() && work_ns > 0) {
+        br::perf::ReportFrame(work_ns, br::config::Current().fps_limit);
+    }
     double el = std::chrono::duration<double>(now - fps_t_).count();
     if (el >= 0.5) {
         fps_ = fps_n_ / el;
@@ -4656,9 +4662,9 @@ void VulkanBackend::Present(const Surface& front) {
         if (time_bits_) g_gpu_load = float(std::min(100.0, gpu_ns_ / (el * 1e7)));
         gpu_ns_ = 0;
     }
-    // Avoid calling vkGetPipelineCacheData() every 2-10s on Mali (it locks the compiler cache & hitches 30-50ms!).
-    // Save once after boot warmup (frame 300), then at most once per 60s when >= 16 new pipelines accumulate, and on exit.
-    if (presents_ == 300 || (presents_ % 3600 == 0 && pipelines_.size() >= cache_pipes_saved_ + 16)) {
+    // Persist pipeline cache asynchronously once after boot warmup (frame 300), then every 10s
+    // whenever >= 8 new pipelines were compiled so new room PSOs never recompile on future boots.
+    if (presents_ == 300 || (presents_ % 600 == 0 && pipelines_.size() >= cache_pipes_saved_ + 8)) {
         SavePipelineCache();
         cache_pipes_saved_ = pipelines_.size();
     }

@@ -156,11 +156,18 @@ void NotifyVBlankWait() {
 
 void Pace() {
     using clock = std::chrono::steady_clock;
-    // Bloody Roar: Extreme is a 60Hz fixed-timestep fighting game (1 logic tick per Swap).
-    // Strictly cap simulation at <= 60.0 ticks/sec with zero multi-frame catch-up bursts so
-    // frame skip NEVER runs too fast ("kekencengan"), while keeping 100% real-time speed on low-end chips.
     static auto s_win_start = clock::now();
     static auto s_prev = clock::now();
+    // Pause guest simulation & rendering completely while backgrounded (Recents / screen off)
+    // so the SoC cools down to 0% CPU/GPU instead of burning battery off-screen!
+    if (!br::host::Foreground()) {
+        while (!br::host::Foreground()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        br::host::g_pace_init = false;
+        s_prev = clock::now();
+        s_win_start = s_prev;
+    }
     static uint32_t s_ticks = 0, s_rendered = 0, s_over = 0;
     static double s_sum_ms = 0, s_max_ms = 0, s_slept_ms = 0;
     static uint64_t s_prev_ren_ns = 0, s_prev_wait_ns = 0, s_prev_gpuw_ns = 0, s_prev_acq_ns = 0;
@@ -203,10 +210,9 @@ void Pace() {
             br::host::g_next_pace += sim_period;
 
             if (br::host::g_next_pace > now) {
-                // Hybrid sleep-then-spin: Android kernels often oversleep sleep_until by 2-6 ms,
-                // causing rhythmic micro-stutters ("nyendat-nyendat"). Sleep until 1.5 ms before
-                // the deadline, then yield/spin to hit the exact 16.67 ms boundary cleanly!
-                constexpr auto kSpinMargin = std::chrono::microseconds(1500);
+                // Hybrid sleep-then-spin with compact 400us spin window: hits 16.67ms smoothly
+                // while cutting Cortex-X4/big-core busy-spin power & heat by >70% vs 1.5ms spin!
+                constexpr auto kSpinMargin = std::chrono::microseconds(400);
                 auto wake = br::host::g_next_pace - kSpinMargin;
                 if (wake > now) {
                     std::this_thread::sleep_until(wake);
