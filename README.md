@@ -8,7 +8,7 @@
 [![Graphics](https://img.shields.io/badge/Graphics-Vulkan%201.1%2B-AC162C?logo=vulkan&logoColor=white)](#architecture--tools)
 [![PGO](https://img.shields.io/badge/Optimized-Clang%20PGO%20%2B%20ThinLTO-7C3AED?logo=llvm&logoColor=white)](#architecture--tools)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/luhaouyu/SilentHillCollection?include_prereleases&label=Latest%20APK&color=crimson)](https://github.com/luhaouyu/SilentHillCollection/releases)
+[![Release](https://img.shields.io/github/v/release/luhaouyu/SilentHillCollection?label=Latest%20APK&color=crimson)](https://github.com/luhaouyu/SilentHillCollection/releases)
 [![Downloads](https://img.shields.io/github/downloads/luhaouyu/SilentHillCollection/total?label=Downloads&color=orange)](https://github.com/luhaouyu/SilentHillCollection/releases)
 
 <br/>
@@ -31,9 +31,9 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 
 | Game | Source Edition | Native Engine / Process | Status | Highlights |
 | :--- | :--- | :--- | :---: | :--- |
-| **Silent Hill 2: Restless Dreams** *(USA)* | Original Xbox (`XDK 3925`) | `libsh2recomp.so` (`:sh2`) | ✅ **Playable (60 FPS)** | Free OTS TPP Camera + Wall Collision, Custom FOV, Voiced Subtitle 30 FPS Sync, Clang PGO |
-| **Silent Hill 3** *(EN)* | Windows PC (`PE32 sh3.exe`) | `libsh3pcrecomp.so` (`:sh3`) | 🧪 **Early Native Build** | Static x86→ARM64 Recomp (17,735 funcs) + Native Win32/D3D8 (`vs_1_1`/`ps_1_1–1_4`)/DSound8/DInput8 → Vulkan |
-| **Silent Hill 4: The Room** *(USA)* | Original Xbox (`XDK 5849`) | `libsh4recomp.so` (`:sh4`) | ✅ **Playable (60 FPS)** | Room 302 First-Person Look + Otherworld, Wide Frustum Culling Fix, Hor+ Fill Screen, XMV FMV, Clang PGO |
+| **Silent Hill 2: Restless Dreams** *(USA)* | Original Xbox (`XDK 3925`) | `libsh2recomp.so` (`:sh2`) | ✅ **Playable (60/90 FPS)** | Smooth Free OTS TPP Camera + Wall & Body Collision Guard, Custom FOV, Live Cutscene 30→60/90 FPS Sync, Clang PGO |
+| **Silent Hill 3** *(EN)* | Windows PC (`PE32 sh3.exe`) | `libsh3pcrecomp.so` (`:sh3`) | ✅ **Playable (Native)** | Static x86→ARM64 Recomp (17,737 funcs), Full 1:1 Analog/Gamepad/Swipe Mapping, O(1) D3D8/Win32/Vulkan + 48 kHz DSound8 |
+| **Silent Hill 4: The Room** *(USA)* | Original Xbox (`XDK 5849`) | `libsh4recomp.so` (`:sh4`) | ✅ **Playable (60 FPS)** | Room 302 FPV & Otherworld TPP Touch-Swipe Look, Wide Frustum Culling Fix, Hor+ Fill Screen, XMV FMV, Clang PGO |
 
 ---
 
@@ -70,6 +70,7 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 - **Two Switchable Layouts**: Classic **3D Perspective Carousel** with mirror floor reflections, or **Vertical Banner Mode** (hero artwork on the left + vertical game list on the right).
 - **Custom Background Picker (`BG`)**: Use any gallery **Image (`JPG`/`PNG`/`WEBP`)** or **looping muted Video (`MP4`)**, or auto-load `/storage/emulated/0/SilentHillCollection/background.{jpg,png,webp}`.
 - **Frosted-Glass Action Sheets**: Clean visual modals for background picker, storage paths, and collection info.
+- **In-App APK Update Notification**: Automatically checks GitHub Releases in the background when opening the launcher, displays a subtle top-left `UPDATE` badge and release-notes modal with one-tap direct APK download (plus manual *Cek Update* inside `?`).
 - **100% Isolated Multi-Process Architecture (`:sh2`, `:sh3`, `:sh4`)**:
   - Launcher uses 0 MB of native engine RAM.
   - Exiting a game cleanly terminates its isolated process and reclaims 100% of memory.
@@ -85,11 +86,11 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
   - **Clang Profile-Guided Optimization (PGO) + ThinLTO** trained on real Android device profiles.
 - **Free Over-The-Shoulder (OTS) TPP Camera *(Silent Hill 2)***:
   - Toggle between **Free OTS TPP** and **Classic Fixed Camera** live in Settings.
-  - Native wall collision prevents clipping in tight corridors; right-side touch drag / Right Stick orbits smoothly; L2 re-centers.
+  - Smooth exponential wall-collision spring, multi-angle corner whiskers, left-shoulder fallback, and tight-space body-exclusion cylinder prevent both abrupt snapping and clipping into James; right-side touch drag / Right Stick orbits smoothly; L2 re-centers.
   - Adjustable **Custom FOV Slider**.
 - **Display & Performance Controls**:
   - **Aspect Ratio**: `4:3` · `16:9 Widescreen` · `Fill` (true Hor+ widescreen with wide CPU frustum culling & edge-to-edge cutout support).
-  - **Frame Rate Targets**: `30 FPS` · `60 FPS` · `90 FPS` (with hybrid sleep+spin pacing & automatic 30 FPS voiced-dialogue subtitle sync in SH2) + VSync toggle.
+  - **Frame Rate Targets**: `30 FPS` · `60 FPS` · `90 FPS` (with hybrid sleep+spin pacing & live cutscene/ADXT 30 FPS subtitle sync in SH2 that automatically unlocks back to 60/90 FPS after every cutscene) + VSync toggle.
   - **Internal Resolution Scaling**: `75%` · `100% (Native)` · `150%` · `200%` + Anisotropic Filtering (`1x–16x`) + FXAA.
 
 ### 🎮 Controls, Audio & Diagnostics
@@ -97,7 +98,7 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
   - Custom weathered steel, moss & dried-blood frames with game-specific survival horror icons (`Action`, `Run`, `Light`/`Equip`, `Map`/`Cancel`, `L1/L2/R1/R2`, D-Pad, Analog Stick).
   - Full **Interactive Layout Editor**: drag, resize, adjust opacity, or reset anytime.
 - **Full Physical Gamepad Support (Bluetooth & USB)**:
-  - Works across the Launcher and all 3 games via SDL3 Gamepad API (mapped to Xbox XAPI for SH2/SH4 and DirectInput8 Keyboard+Gamepad for SH3 PC).
+  - Works across the Launcher and all 3 games via SDL3 Gamepad API (mapped to Xbox XAPI for SH2/SH4 and exact 1:1 DirectInput8 Gamepad + analog deadzone compensation for SH3 PC).
 - **Native Low-Latency 48 kHz Audio**:
   - **SH2 / SH4**: Custom Xbox DirectSound HLE + 3D spatial rolloff + Criware ADX / XMV streaming via SDL3 AudioStream.
   - **SH3 PC**: Real-time 48 kHz stereo float DirectSound8 mixer via SDL3 AudioStream.
@@ -158,9 +159,9 @@ All three games share **one unified static-recompilation & Vulkan engine**:
 
 | Device / SoC | GPU | Recommended Settings | Performance |
 | :--- | :--- | :--- | :--- |
-| **TECNO KN3 (UNISOC T7250)** | Mali-G57 (Vulkan 1.3) | 100% Scale · 60 FPS · Aniso 2x · PGO | **SH2 / SH4:** Locked 60 FPS |
-| **MediaTek Helio G99** | Mali-G57 MC2 | 100% Scale · 60 FPS · Aniso 2x | **55–60 FPS** |
-| **Snapdragon 680 / 7xx / 8xx** | Adreno 6xx / 7xx | 100–200% Scale · 60/90 FPS · Aniso 4x–8x | **60–90 FPS** |
+| **TECNO KN3 (UNISOC T7250)** | Mali-G57 (Vulkan 1.3) | 100% Scale · 60 FPS · Aniso 2x · PGO | **SH2 / SH4:** Locked 60 FPS · **SH3 PC:** Locked 30 FPS (100%) |
+| **MediaTek Helio G99** | Mali-G57 MC2 | 100% Scale · 60 FPS · Aniso 2x | **SH2 / SH4:** 55–60 FPS · **SH3 PC:** Locked 30 FPS |
+| **Snapdragon 680 / 7xx / 8xx** | Adreno 6xx / 7xx | 100–200% Scale · 60/90 FPS · Aniso 4x–8x | **SH2 / SH4:** 60–90 FPS · **SH3 PC:** Full Speed |
 
 ---
 

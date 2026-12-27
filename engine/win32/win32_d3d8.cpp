@@ -12,6 +12,7 @@
 
 #include "app/app.h"
 #include "core/log.h"
+#include "core/perf_hint.h"
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
 #include "gpu/state.h"
@@ -294,7 +295,9 @@ std::recursive_mutex g_d3d_lock;
 std::unique_ptr<gpu::Backend> g_backend;
 gpu::State g_state;
 std::array<uint32_t, 256> g_pc_rs{};
+std::array<uint8_t, 256> g_pc_rs_set{};
 std::array<std::array<uint32_t, 32>, 8> g_pc_tss{};
+std::array<std::array<uint8_t, 32>, 8> g_pc_tss_set{};
 std::array<uint32_t, 8> g_bound_tex_com{};
 std::array<uint32_t, 16> g_bound_vb_com{};
 uint32_t g_bound_ib_com = 0;
@@ -306,11 +309,13 @@ uint32_t g_d3d8_com = 0;
 uint32_t g_device_com = 0;
 uint32_t g_bb_width = 640, g_bb_height = 480;
 uint32_t g_bb_format = D3DFMT_X8R8G8B8;
+std::array<uint8_t, 768> g_last_gamma{};
+bool g_has_gamma = false;
 
 // Ring buffer + rotating header slots for DrawPrimitiveUP / DrawIndexedPrimitiveUP
 // (async Vulkan render thread reads vertices after Draw() returns, so each draw gets its own slice!)
-constexpr uint32_t kUpVbRingSize = 4u << 20;  // 4 MB ring
-constexpr uint32_t kUpHdrSlots = 1024u;
+constexpr uint32_t kUpVbRingSize = 8u << 20;  // 8 MB ring for heavy 3D particle/shadow/UI frames
+constexpr uint32_t kUpHdrSlots = 2048u;
 uint32_t g_up_vb_data = 0;
 uint32_t g_up_vb_head = 0;
 uint32_t g_up_hdr_ring = 0;
@@ -353,13 +358,48 @@ uint32_t AllocContigSmart(uint32_t bytes, uint32_t align, const char* tag, uint3
     return va;
 }
 
-std::unordered_map<uint32_t, std::shared_ptr<PcSurface>> g_surfaces;
-std::unordered_map<uint32_t, std::shared_ptr<PcTexture>> g_textures;
-std::unordered_map<uint32_t, std::shared_ptr<PcBuffer>> g_buffers;
+// O(1) indexed resource tables (zero hash lookup / shared_ptr atomic refcount overhead on hot D3D8 calls)
+std::vector<std::unique_ptr<PcSurface>> g_surfaces(1);
+std::vector<std::unique_ptr<PcTexture>> g_textures(1);
+std::vector<std::unique_ptr<PcBuffer>> g_buffers(1);
+std::vector<uint32_t> g_free_surf_ids;
+std::vector<uint32_t> g_free_tex_ids;
+std::vector<uint32_t> g_free_buf_ids;
+
+uint32_t AllocSurfId() {
+    if (!g_free_surf_ids.empty()) {
+        uint32_t id = g_free_surf_ids.back();
+        g_free_surf_ids.pop_back();
+        return id;
+    }
+    uint32_t id = uint32_t(g_surfaces.size());
+    g_surfaces.emplace_back();
+    return id;
+}
+uint32_t AllocTexId() {
+    if (!g_free_tex_ids.empty()) {
+        uint32_t id = g_free_tex_ids.back();
+        g_free_tex_ids.pop_back();
+        return id;
+    }
+    uint32_t id = uint32_t(g_textures.size());
+    g_textures.emplace_back();
+    return id;
+}
+uint32_t AllocBufId() {
+    if (!g_free_buf_ids.empty()) {
+        uint32_t id = g_free_buf_ids.back();
+        g_free_buf_ids.pop_back();
+        return id;
+    }
+    uint32_t id = uint32_t(g_buffers.size());
+    g_buffers.emplace_back();
+    return id;
+}
+
 std::unordered_map<uint32_t, std::shared_ptr<gpu::VertexShader>> g_vshaders;
 std::unordered_map<uint32_t, std::shared_ptr<gpu::PixelShader>> g_pshaders;
 std::unordered_map<uint32_t, StateBlock> g_state_blocks;
-uint32_t g_next_res_id = 1;
 uint32_t g_next_vs_handle = 0x10001u;  // bit 0 set -> programmable shader handle
 uint32_t g_next_ps_handle = 1;
 uint32_t g_next_sb_handle = 1;
@@ -396,9 +436,9 @@ gpu::Surface ToGpuSurface(const PcSurface& s) {
     return gs;
 }
 
-std::shared_ptr<PcSurface> CreateSurfaceObj(uint32_t w, uint32_t h, uint32_t pc_fmt, uint32_t usage, uint32_t pool,
-                                            uint32_t existing_data_va = 0, uint32_t existing_pitch = 0,
-                                            uint32_t parent_tex_id = 0, uint32_t mip_level = 0) {
+PcSurface* CreateSurfaceObj(uint32_t w, uint32_t h, uint32_t pc_fmt, uint32_t usage, uint32_t pool,
+                            uint32_t existing_data_va = 0, uint32_t existing_pitch = 0,
+                            uint32_t parent_tex_id = 0, uint32_t mip_level = 0) {
     MappedFmt mf{};
     if (!MapPcFormat(pc_fmt, mf)) mf = {0x12, 4, false, 0};
     w = std::max(1u, w);
@@ -441,8 +481,8 @@ std::shared_ptr<PcSurface> CreateSurfaceObj(uint32_t w, uint32_t h, uint32_t pc_
     }
     W32(hdr + 20, 0);
 
-    auto s = std::make_shared<PcSurface>();
-    s->id = g_next_res_id++;
+    auto s = std::make_unique<PcSurface>();
+    s->id = AllocSurfId();
     s->hdr_va = hdr;
     s->data_va = data_va;
     s->width = w;
@@ -456,30 +496,42 @@ std::shared_ptr<PcSurface> CreateSurfaceObj(uint32_t w, uint32_t h, uint32_t pc_
     s->mip_level = mip_level;
     s->owns_data = owns_data;
     s->com_va = AllocComObject(g_vt_surf8, s->id);
-    g_surfaces[s->id] = s;
-    return s;
+    PcSurface* raw = s.get();
+    g_surfaces[s->id] = std::move(s);
+    return raw;
 }
 
-std::shared_ptr<PcSurface> FindSurface(uint32_t com_va) {
+inline PcSurface* FindSurface(uint32_t com_va) {
     if (!com_va) return nullptr;
-    auto it = g_surfaces.find(R32(com_va + 4));
-    return it != g_surfaces.end() ? it->second : nullptr;
+    uint32_t id = R32(com_va + 4);
+    return (id < g_surfaces.size()) ? g_surfaces[id].get() : nullptr;
 }
-std::shared_ptr<PcTexture> FindTexture(uint32_t com_va) {
+inline PcTexture* FindTexture(uint32_t com_va) {
     if (!com_va) return nullptr;
-    auto it = g_textures.find(R32(com_va + 4));
-    return it != g_textures.end() ? it->second : nullptr;
+    uint32_t id = R32(com_va + 4);
+    return (id < g_textures.size()) ? g_textures[id].get() : nullptr;
 }
-std::shared_ptr<PcBuffer> FindBuffer(uint32_t com_va) {
+inline PcBuffer* FindBuffer(uint32_t com_va) {
     if (!com_va) return nullptr;
-    auto it = g_buffers.find(R32(com_va + 4));
-    return it != g_buffers.end() ? it->second : nullptr;
+    uint32_t id = R32(com_va + 4);
+    return (id < g_buffers.size()) ? g_buffers[id].get() : nullptr;
+}
+inline PcSurface* SurfById(uint32_t id) {
+    return (id < g_surfaces.size()) ? g_surfaces[id].get() : nullptr;
+}
+inline PcTexture* TexById(uint32_t id) {
+    return (id < g_textures.size()) ? g_textures[id].get() : nullptr;
 }
 
 void ResetDefaultState() {
     g_state = gpu::State{};
     g_pc_rs.fill(0);
+    g_pc_rs_set.fill(0);
     for (auto& st : g_pc_tss) st.fill(0);
+    for (auto& st : g_pc_tss_set) st.fill(0);
+    g_bound_tex_com.fill(0);
+    g_bound_vb_com.fill(0);
+    g_bound_ib_com = 0;
 
     // Identity matrices
     auto set_id = [](std::array<float, 16>& m) {
@@ -780,13 +832,16 @@ WIN32_STDCALL(Surf_AddRef, 1) {
 }
 WIN32_STDCALL(Surf_Release, 1) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
-    if (auto s = FindSurface(a[0])) {
+    if (auto* s = FindSurface(a[0])) {
         if (s->refcount > 1) return --s->refcount;
         // Standalone surface (not owned by backbuffer/depth/texture): reclaim memory safely after 4 frames
         if (!s->parent_tex_id && s->com_va != g_backbuf_com && s->com_va != g_depth_com) {
+            uint32_t sid = s->id;
             if (s->owns_data && s->data_va) QueueContigFree(s->data_va);
             if (s->hdr_va) QueueSysFree(s->hdr_va);
-            g_surfaces.erase(s->id);
+            if (s->com_va) QueueSysFree(s->com_va);
+            g_surfaces[sid].reset();
+            g_free_surf_ids.push_back(sid);
         }
         return 0;
     }
@@ -798,12 +853,11 @@ WIN32_STDCALL(Surf_GetDevice, 2) {
 }
 WIN32_STDCALL(Surf_GetContainer, 3) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
-    auto s = FindSurface(a[0]);
+    auto* s = FindSurface(a[0]);
     if (s && s->parent_tex_id && a[2]) {
-        auto it = g_textures.find(s->parent_tex_id);
-        if (it != g_textures.end()) {
-            it->second->refcount++;
-            W32(a[2], it->second->com_va);
+        if (auto* t = TexById(s->parent_tex_id)) {
+            t->refcount++;
+            W32(a[2], t->com_va);
             return D3D_OK;
         }
     }
@@ -843,11 +897,10 @@ WIN32_STDCALL(Surf_LockRect, 4) {
 }
 WIN32_STDCALL(Surf_UnlockRect, 1) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
-    if (auto s = FindSurface(a[0])) {
+    if (auto* s = FindSurface(a[0])) {
         gpu::MarkDirty(s->hdr_va);
         if (s->parent_tex_id) {
-            auto it = g_textures.find(s->parent_tex_id);
-            if (it != g_textures.end()) gpu::MarkDirty(it->second->hdr_va);
+            if (auto* t = TexById(s->parent_tex_id)) gpu::MarkDirty(t->hdr_va);
         }
     }
     return D3D_OK;
@@ -859,25 +912,35 @@ WIN32_STDCALL(Surf_UnlockRect, 1) {
 
 WIN32_STDCALL(Tex_AddRef, 1) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
-    if (auto t = FindTexture(a[0])) return ++t->refcount;
+    if (auto* t = FindTexture(a[0])) return ++t->refcount;
     return 1;
 }
 WIN32_STDCALL(Tex_Release, 1) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
-    if (auto t = FindTexture(a[0])) {
+    if (auto* t = FindTexture(a[0])) {
         if (t->refcount > 1) return --t->refcount;
+        uint32_t tid = t->id;
+        uint32_t tcom = t->com_va;
+        for (size_t i = 0; i < g_bound_tex_com.size(); ++i) {
+            if (g_bound_tex_com[i] == tcom) {
+                g_bound_tex_com[i] = 0;
+                if (i < 4) g_state.textures[i] = 0;
+            }
+        }
         for (uint32_t sid : t->level_surf_ids) {
-            auto it = g_surfaces.find(sid);
-            if (it != g_surfaces.end()) {
-                auto& s = it->second;
+            if (auto* s = SurfById(sid)) {
                 if (s->owns_data && s->data_va && s->data_va != t->data_va) QueueContigFree(s->data_va);
                 if (s->hdr_va && s->hdr_va != t->hdr_va) QueueSysFree(s->hdr_va);
-                g_surfaces.erase(it);
+                if (s->com_va) QueueSysFree(s->com_va);
+                g_surfaces[sid].reset();
+                g_free_surf_ids.push_back(sid);
             }
         }
         if (t->data_va) QueueContigFree(t->data_va);
         if (t->hdr_va) QueueSysFree(t->hdr_va);
-        g_textures.erase(t->id);
+        if (tcom) QueueSysFree(tcom);
+        g_textures[tid].reset();
+        g_free_tex_ids.push_back(tid);
         return 0;
     }
     return 0;
@@ -893,7 +956,8 @@ WIN32_STDCALL(Tex_GetLevelDesc, 3) {
     auto t = FindTexture(a[0]);
     uint32_t lvl = a[1], d = a[2];
     if (!t || !d || lvl >= t->level_surf_ids.size()) return D3DERR_INVALIDCALL;
-    auto s = g_surfaces[t->level_surf_ids[lvl]];
+    auto* s = SurfById(t->level_surf_ids[lvl]);
+    if (!s) return D3DERR_INVALIDCALL;
     W32(d + 0, s->pc_fmt);
     W32(d + 4, 1);
     W32(d + 8, s->usage);
@@ -909,7 +973,8 @@ WIN32_STDCALL(Tex_GetSurfaceLevel, 3) {
     auto t = FindTexture(a[0]);
     uint32_t lvl = a[1], out_pp = a[2];
     if (!t || !out_pp || lvl >= t->level_surf_ids.size()) return D3DERR_INVALIDCALL;
-    auto s = g_surfaces[t->level_surf_ids[lvl]];
+    auto* s = SurfById(t->level_surf_ids[lvl]);
+    if (!s) return D3DERR_INVALIDCALL;
     s->refcount++;
     W32(out_pp, s->com_va);
     return D3D_OK;
@@ -919,7 +984,8 @@ WIN32_STDCALL(Tex_LockRect, 5) {
     auto t = FindTexture(a[0]);
     uint32_t lvl = a[1], lr = a[2], rect_va = a[3];
     if (!t || !lr || lvl >= t->level_surf_ids.size()) return D3DERR_INVALIDCALL;
-    auto s = g_surfaces[t->level_surf_ids[lvl]];
+    auto* s = SurfById(t->level_surf_ids[lvl]);
+    if (!s) return D3DERR_INVALIDCALL;
     uint32_t off = 0;
     if (rect_va) {
         uint32_t x = R32(rect_va + 0), y = R32(rect_va + 4);
@@ -952,7 +1018,8 @@ WIN32_STDCALL(Cube_GetCubeMapSurface, 4) {
     if (!t || !out_pp || face >= 6 || lvl >= t->levels) return D3DERR_INVALIDCALL;
     uint32_t idx = face * t->levels + lvl;
     if (idx >= t->level_surf_ids.size()) return D3DERR_INVALIDCALL;
-    auto s = g_surfaces[t->level_surf_ids[idx]];
+    auto* s = SurfById(t->level_surf_ids[idx]);
+    if (!s) return D3DERR_INVALIDCALL;
     s->refcount++;
     W32(out_pp, s->com_va);
     return D3D_OK;
@@ -964,7 +1031,8 @@ WIN32_STDCALL(Cube_LockRect, 6) {
     if (!t || !lr || face >= 6 || lvl >= t->levels) return D3DERR_INVALIDCALL;
     uint32_t idx = face * t->levels + lvl;
     if (idx >= t->level_surf_ids.size()) return D3DERR_INVALIDCALL;
-    auto s = g_surfaces[t->level_surf_ids[idx]];
+    auto* s = SurfById(t->level_surf_ids[idx]);
+    if (!s) return D3DERR_INVALIDCALL;
     uint32_t off = 0;
     if (rect_va) {
         uint32_t x = R32(rect_va + 0), y = R32(rect_va + 4);
@@ -1037,11 +1105,26 @@ WIN32_STDCALL(Buf_AddRef, 1) {
 }
 WIN32_STDCALL(Buf_Release, 1) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
-    if (auto b = FindBuffer(a[0])) {
+    if (auto* b = FindBuffer(a[0])) {
         if (b->refcount > 1) return --b->refcount;
+        uint32_t bid = b->id;
+        uint32_t bcom = b->com_va;
+        for (size_t i = 0; i < g_bound_vb_com.size(); ++i) {
+            if (g_bound_vb_com[i] == bcom) {
+                g_bound_vb_com[i] = 0;
+                g_state.streams[i] = {0u, 0u};
+            }
+        }
+        if (g_bound_ib_com == bcom) {
+            g_bound_ib_com = 0;
+            g_state.index_buffer = 0;
+            g_state.index_data = 0;
+        }
         if (b->data_va) QueueContigFree(b->data_va);
         if (b->hdr_va) QueueSysFree(b->hdr_va);
-        g_buffers.erase(b->id);
+        if (bcom) QueueSysFree(bcom);
+        g_buffers[bid].reset();
+        g_free_buf_ids.push_back(bid);
         return 0;
     }
     return 0;
@@ -1150,9 +1233,10 @@ WIN32_STDCALL(Dev_Reset, 2) {
 }
 
 WIN32_STDCALL(Dev_Present, 5) {
+    br::perf::JoinThread();
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
-    if (g_backend) {
-        if (auto bb = FindSurface(g_backbuf_com)) {
+    if (g_backend && !app::SkipRenderFrame()) {
+        if (auto* bb = FindSurface(g_backbuf_com)) {
             g_backend->Present(ToGpuSurface(*bb));
         }
     }
@@ -1174,13 +1258,18 @@ WIN32_STDCALL(Dev_GetBackBuffer, 4) {
 WIN32_STDCALL(Dev_SetGammaRamp, 3) {
     uint32_t ramp_va = a[2];
     if (g_backend && ramp_va) {
-        uint8_t ramp8[3 * 256];
+        uint8_t ramp8[768];
         for (int ch = 0; ch < 3; ++ch) {
             for (int i = 0; i < 256; ++i) {
                 uint16_t v = R16(ramp_va + uint32_t(ch * 256 + i) * 2u);
                 ramp8[ch * 256 + i] = uint8_t(v >> 8);
             }
         }
+        if (g_has_gamma && std::memcmp(g_last_gamma.data(), ramp8, 768) == 0) {
+            return D3D_OK;
+        }
+        std::memcpy(g_last_gamma.data(), ramp8, 768);
+        g_has_gamma = true;
         g_backend->SetGamma(ramp8);
     }
     return D3D_OK;
@@ -1275,8 +1364,8 @@ WIN32_STDCALL(Dev_CreateTexture, 8) {
     }
     W32(hdr + 20, 0);
 
-    auto tex = std::make_shared<PcTexture>();
-    tex->id = g_next_res_id++;
+    auto tex = std::make_unique<PcTexture>();
+    tex->id = AllocTexId();
     tex->hdr_va = hdr;
     tex->data_va = data_va;
     tex->width = w;
@@ -1292,12 +1381,13 @@ WIN32_STDCALL(Dev_CreateTexture, 8) {
     tex->com_va = AllocComObject(g_vt_tex8, tex->id);
 
     for (uint32_t l = 0; l < levels; ++l) {
-        auto s = CreateSurfaceObj(lvl_w[l], lvl_h[l], pc_fmt, usage, pool,
-                                  data_va + lvl_off[l], lvl_pitch[l], tex->id, l);
+        auto* s = CreateSurfaceObj(lvl_w[l], lvl_h[l], pc_fmt, usage, pool,
+                                   data_va + lvl_off[l], lvl_pitch[l], tex->id, l);
         tex->level_surf_ids.push_back(s->id);
     }
-    g_textures[tex->id] = tex;
-    W32(out_pp, tex->com_va);
+    uint32_t com_va = tex->com_va;
+    g_textures[tex->id] = std::move(tex);
+    W32(out_pp, com_va);
     return D3D_OK;
 }
 
@@ -1315,12 +1405,12 @@ WIN32_STDCALL(Dev_CreateVolumeTexture, 9) {
     uint32_t slice_rows = mf.compressed ? std::max(1u, (h + 3u) / 4u) : h;
     uint32_t slice_pitch = row_pitch * slice_rows;
     uint32_t total = std::max(256u, slice_pitch * d);
-    uint32_t data_va = mem::AllocContiguous(total, 0, 0xFFFFFFFFu, 0x1000u);
+    uint32_t data_va = AllocContigSmart(total, 0x1000u, "VolumeTex", w, h);
     if (!data_va) return D3DERR_OUTOFVIDEOMEMORY;
     std::memset(kernel::HostPtr(data_va), 0, total);
 
-    auto tex = std::make_shared<PcTexture>();
-    tex->id = g_next_res_id++;
+    auto tex = std::make_unique<PcTexture>();
+    tex->id = AllocTexId();
     tex->width = w;
     tex->height = h;
     tex->depth = d;
@@ -1333,14 +1423,15 @@ WIN32_STDCALL(Dev_CreateVolumeTexture, 9) {
     tex->pool = pool;
     tex->data_va = data_va;
     tex->is_volume = true;
-    auto s0 = CreateSurfaceObj(w, h, pc_fmt, usage, pool, data_va, row_pitch, tex->id, 0);
+    auto* s0 = CreateSurfaceObj(w, h, pc_fmt, usage, pool, data_va, row_pitch, tex->id, 0);
     if (s0) {
         tex->hdr_va = s0->hdr_va;
         tex->level_surf_ids.push_back(s0->id);
     }
     tex->com_va = AllocComObject(g_vt_voltex8, tex->id);
-    g_textures[tex->id] = tex;
-    W32(out_pp, tex->com_va);
+    uint32_t com_va = tex->com_va;
+    g_textures[tex->id] = std::move(tex);
+    W32(out_pp, com_va);
     return D3D_OK;
 }
 
@@ -1358,8 +1449,8 @@ WIN32_STDCALL(Dev_CreateCubeTexture, 7) {
         uint32_t te = edge;
         while (te > 1) { te = std::max(1u, te >> 1); levels++; }
     }
-    auto tex = std::make_shared<PcTexture>();
-    tex->id = g_next_res_id++;
+    auto tex = std::make_unique<PcTexture>();
+    tex->id = AllocTexId();
     tex->width = edge;
     tex->height = edge;
     tex->levels = levels;
@@ -1374,7 +1465,7 @@ WIN32_STDCALL(Dev_CreateCubeTexture, 7) {
     for (uint32_t face = 0; face < 6; ++face) {
         for (uint32_t l = 0; l < levels; ++l) {
             uint32_t le = std::max(1u, edge >> l);
-            auto s = CreateSurfaceObj(le, le, pc_fmt, usage, pool, 0, 0, tex->id, l);
+            auto* s = CreateSurfaceObj(le, le, pc_fmt, usage, pool, 0, 0, tex->id, l);
             if (!s) return D3DERR_OUTOFVIDEOMEMORY;
             if (face == 0 && l == 0) {
                 tex->hdr_va = s->hdr_va;
@@ -1385,8 +1476,9 @@ WIN32_STDCALL(Dev_CreateCubeTexture, 7) {
         }
     }
     tex->com_va = AllocComObject(g_vt_cubetex8, tex->id);
-    g_textures[tex->id] = tex;
-    W32(out_pp, tex->com_va);
+    uint32_t com_va = tex->com_va;
+    g_textures[tex->id] = std::move(tex);
+    W32(out_pp, com_va);
     return D3D_OK;
 }
 
@@ -1394,15 +1486,15 @@ WIN32_STDCALL(Dev_CreateVertexBuffer, 6) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t len = std::max(4u, a[1]), usage = a[2], fvf = a[3], pool = a[4], out_pp = a[5];
     if (!out_pp) return D3DERR_INVALIDCALL;
-    uint32_t data_va = mem::AllocContiguous(len, 0, 0xFFFFFFFFu, 0x100u);
+    uint32_t data_va = AllocContigSmart(len, 0x100u, "VB", len, 1);
     if (!data_va) return D3DERR_OUTOFVIDEOMEMORY;
     std::memset(kernel::HostPtr(data_va), 0, len);
     uint32_t hdr = mem::AllocSystem(16);
     W32(hdr + 0, 0x00010001u);
     W32(hdr + 4, mem::PhysicalFromVirtual(data_va));  // kResData == 4
 
-    auto b = std::make_shared<PcBuffer>();
-    b->id = g_next_res_id++;
+    auto b = std::make_unique<PcBuffer>();
+    b->id = AllocBufId();
     b->hdr_va = hdr;
     b->data_va = data_va;
     b->length = len;
@@ -1411,8 +1503,9 @@ WIN32_STDCALL(Dev_CreateVertexBuffer, 6) {
     b->pool = pool;
     b->is_index = false;
     b->com_va = AllocComObject(g_vt_vb8, b->id);
-    g_buffers[b->id] = b;
-    W32(out_pp, b->com_va);
+    uint32_t com_va = b->com_va;
+    g_buffers[b->id] = std::move(b);
+    W32(out_pp, com_va);
     return D3D_OK;
 }
 
@@ -1420,15 +1513,15 @@ WIN32_STDCALL(Dev_CreateIndexBuffer, 6) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t len = std::max(4u, a[1]), usage = a[2], fmt = a[3], pool = a[4], out_pp = a[5];
     if (!out_pp) return D3DERR_INVALIDCALL;
-    uint32_t data_va = mem::AllocContiguous(len, 0, 0xFFFFFFFFu, 0x100u);
+    uint32_t data_va = AllocContigSmart(len, 0x100u, "IB", len, 1);
     if (!data_va) return D3DERR_OUTOFVIDEOMEMORY;
     std::memset(kernel::HostPtr(data_va), 0, len);
     uint32_t hdr = mem::AllocSystem(16);
     W32(hdr + 0, 0x00020001u);
     W32(hdr + 4, mem::PhysicalFromVirtual(data_va));
 
-    auto b = std::make_shared<PcBuffer>();
-    b->id = g_next_res_id++;
+    auto b = std::make_unique<PcBuffer>();
+    b->id = AllocBufId();
     b->hdr_va = hdr;
     b->data_va = data_va;
     b->length = len;
@@ -1437,8 +1530,9 @@ WIN32_STDCALL(Dev_CreateIndexBuffer, 6) {
     b->pool = pool;
     b->is_index = true;
     b->com_va = AllocComObject(g_vt_ib8, b->id);
-    g_buffers[b->id] = b;
-    W32(out_pp, b->com_va);
+    uint32_t com_va = b->com_va;
+    g_buffers[b->id] = std::move(b);
+    W32(out_pp, com_va);
     return D3D_OK;
 }
 
@@ -1484,8 +1578,9 @@ WIN32_STDCALL(Dev_UpdateTexture, 3) {
     if (!src || !dst) return D3DERR_INVALIDCALL;
     uint32_t lvls = std::min(src->levels, dst->levels);
     for (uint32_t l = 0; l < lvls; ++l) {
-        auto ss = g_surfaces[src->level_surf_ids[l]];
-        auto ds = g_surfaces[dst->level_surf_ids[l]];
+        auto* ss = SurfById(src->level_surf_ids[l]);
+        auto* ds = SurfById(dst->level_surf_ids[l]);
+        if (!ss || !ds) continue;
         uint32_t copy_rows = std::min(ss->height, ds->height);
         uint32_t row_bytes = std::min(ss->pitch, ds->pitch);
         if (src->compressed) copy_rows = std::max(1u, (copy_rows + 3u) / 4u);
@@ -1540,6 +1635,7 @@ WIN32_STDCALL(Dev_GetDepthStencilSurface, 2) {
 }
 
 WIN32_STDCALL(Dev_Clear, 7) {
+    if (app::SkipRenderFrame()) return D3D_OK;
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t count = a[1], rects_va = a[2], pc_flags = a[3], color = a[4];
     float z = ArgF(a, 5);
@@ -1656,7 +1752,12 @@ WIN32_STDCALL(Dev_GetLightEnable, 3) {
 
 WIN32_STDCALL(Dev_SetRenderState, 3) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
-    ApplyPcRenderState(g_recording_sb ? g_rec_sb.state : g_state, a[1], a[2]);
+    uint32_t rs = a[1], v = a[2];
+    if (!g_recording_sb && rs < g_pc_rs.size()) {
+        if (g_pc_rs_set[rs] && g_pc_rs[rs] == v) return D3D_OK;
+        g_pc_rs_set[rs] = 1;
+    }
+    ApplyPcRenderState(g_recording_sb ? g_rec_sb.state : g_state, rs, v);
     return D3D_OK;
 }
 WIN32_STDCALL(Dev_GetRenderState, 3) {
@@ -1694,6 +1795,8 @@ WIN32_STDCALL(Dev_ApplyStateBlock, 2) {
         g_state.viewport = vp;
         g_pc_rs = it->second.pc_rs;
         g_pc_tss = it->second.pc_tss;
+        g_pc_rs_set.fill(0);
+        for (auto& st : g_pc_tss_set) st.fill(0);
     }
     return D3D_OK;
 }
@@ -1732,9 +1835,12 @@ WIN32_STDCALL(Dev_GetTexture, 3) {
 WIN32_STDCALL(Dev_SetTexture, 3) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t st = a[1], tex_com = a[2];
-    if (st < 8) g_bound_tex_com[st] = tex_com;
+    if (st < 8) {
+        if (g_bound_tex_com[st] == tex_com) return D3D_OK;
+        g_bound_tex_com[st] = tex_com;
+    }
     if (st < 4) {
-        auto t = FindTexture(tex_com);
+        auto* t = FindTexture(tex_com);
         g_state.textures[st] = t ? t->hdr_va : 0;
     }
     return D3D_OK;
@@ -1747,7 +1853,12 @@ WIN32_STDCALL(Dev_GetTextureStageState, 4) {
 }
 WIN32_STDCALL(Dev_SetTextureStageState, 4) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
-    ApplyPcTexStageState(g_recording_sb ? g_rec_sb.state : g_state, a[1], a[2], a[3]);
+    uint32_t st = a[1], ty = a[2], val = a[3];
+    if (!g_recording_sb && st < 8 && ty < 32) {
+        if (g_pc_tss_set[st][ty] && g_pc_tss[st][ty] == val) return D3D_OK;
+        g_pc_tss_set[st][ty] = 1;
+    }
+    ApplyPcTexStageState(g_recording_sb ? g_rec_sb.state : g_state, st, ty, val);
     return D3D_OK;
 }
 
@@ -1757,6 +1868,7 @@ WIN32_STDCALL(Dev_ValidateDevice, 2) {
 }
 
 WIN32_STDCALL(Dev_DrawPrimitive, 4) {
+    if (app::SkipRenderFrame()) return D3D_OK;
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t pc_pt = a[1], start_v = a[2], prim_cnt = a[3];
     if (!g_backend || prim_cnt == 0) return D3D_OK;
@@ -1766,6 +1878,7 @@ WIN32_STDCALL(Dev_DrawPrimitive, 4) {
 }
 
 WIN32_STDCALL(Dev_DrawIndexedPrimitive, 6) {
+    if (app::SkipRenderFrame()) return D3D_OK;
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t pc_pt = a[1], start_idx = a[4], prim_cnt = a[5];
     if (!g_backend || prim_cnt == 0 || !g_state.index_data) return D3D_OK;
@@ -1777,7 +1890,7 @@ WIN32_STDCALL(Dev_DrawIndexedPrimitive, 6) {
 
 void AllocUpVb(uint32_t bytes, uint32_t& out_data_va, uint32_t& out_hdr_va) {
     if (!g_up_vb_data) {
-        g_up_vb_data = mem::AllocContiguous(kUpVbRingSize, 0, 0xFFFFFFFFu, 0x1000u);
+        g_up_vb_data = AllocContigSmart(kUpVbRingSize, 0x1000u, "UpVbRing", kUpVbRingSize, 1);
         g_up_vb_head = 0;
     }
     if (!g_up_hdr_ring) {
@@ -1799,6 +1912,7 @@ void AllocUpVb(uint32_t bytes, uint32_t& out_data_va, uint32_t& out_hdr_va) {
 }
 
 WIN32_STDCALL(Dev_DrawPrimitiveUP, 5) {
+    if (app::SkipRenderFrame()) return D3D_OK;
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t pc_pt = a[1], prim_cnt = a[2], vdata_va = a[3], stride = a[4];
     if (!g_backend || !prim_cnt || !vdata_va || !stride) return D3D_OK;
@@ -1816,6 +1930,7 @@ WIN32_STDCALL(Dev_DrawPrimitiveUP, 5) {
 }
 
 WIN32_STDCALL(Dev_DrawIndexedPrimitiveUP, 9) {
+    if (app::SkipRenderFrame()) return D3D_OK;
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t pc_pt = a[1], min_v = a[2], num_v = a[3], prim_cnt = a[4];
     uint32_t idata_va = a[5], vdata_va = a[7], stride = a[8];
@@ -1866,6 +1981,7 @@ WIN32_STDCALL(Dev_CreateVertexShader, 5) {
 WIN32_STDCALL(Dev_SetVertexShader, 2) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t h = a[1];
+    if (g_state.vs_handle == h) return D3D_OK;
     g_state.vs_handle = h;
     if (h & 1u) {
         auto it = g_vshaders.find(h);
@@ -1919,8 +2035,9 @@ WIN32_STDCALL(Dev_SetStreamSource, 4) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t idx = a[1], vb_com = a[2], stride = a[3];
     if (idx < 16) {
+        if (g_bound_vb_com[idx] == vb_com && g_state.streams[idx].stride == stride) return D3D_OK;
         g_bound_vb_com[idx] = vb_com;
-        auto b = FindBuffer(vb_com);
+        auto* b = FindBuffer(vb_com);
         g_state.streams[idx] = {b ? b->hdr_va : 0u, stride};
     }
     return D3D_OK;
@@ -1942,8 +2059,9 @@ WIN32_STDCALL(Dev_GetStreamSource, 4) {
 WIN32_STDCALL(Dev_SetIndices, 3) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t ib_com = a[1], base_v = a[2];
+    if (g_bound_ib_com == ib_com && g_state.base_vertex == base_v) return D3D_OK;
     g_bound_ib_com = ib_com;
-    auto b = FindBuffer(ib_com);
+    auto* b = FindBuffer(ib_com);
     g_state.index_buffer = b ? b->hdr_va : 0u;
     g_state.index_data = b ? b->data_va : 0u;
     g_state.base_vertex = base_v;
@@ -1982,6 +2100,8 @@ WIN32_STDCALL(Dev_CreatePixelShader, 3) {
 WIN32_STDCALL(Dev_SetPixelShader, 2) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     uint32_t h = a[1];
+    uint32_t cur = g_state.ps ? g_state.ps->handle : 0u;
+    if (cur == h) return D3D_OK;
     if (!h) {
         g_state.ps.reset();
     } else {

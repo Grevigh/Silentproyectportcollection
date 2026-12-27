@@ -225,7 +225,9 @@ X86_FUNC(sub_000F2600) {
 
     if (!allow_ots) {
         g_ots.active = false;
-        br::pad::SetSwipeToRightStick(stage == 1 || stage == 10);
+        // Enable touch-swipe -> Right Stick in BOTH Room 302 FPV AND all Otherworld Third-Person stages
+        // so swiping the right screen smoothly rotates/pans SH4's native camera everywhere!
+        br::pad::SetSwipeToRightStick(true);
         __imp__sub_000F2600(ctx, base);
         return;
     }

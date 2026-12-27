@@ -107,6 +107,9 @@ public final class LauncherActivity extends Activity {
 
     private AlertDialog permissionDialog;
     private AlertDialog helpDialog;
+    private AlertDialog updateDialog;
+    private TextView updateBadgeBtn;
+    private UpdateChecker.ReleaseInfo availableUpdate;
     private boolean waitingForStorage = false;
 
     private float touchDownX = 0f;
@@ -129,6 +132,9 @@ public final class LauncherActivity extends Activity {
         } else {
             ProjectStorage.collectionRootDir(this);
         }
+
+        // Silent non-blocking check for newer APK release on GitHub
+        checkForUpdates(false);
     }
 
     @Override
@@ -344,6 +350,31 @@ public final class LauncherActivity extends Activity {
         helpLp.topMargin = dp(14);
         helpLp.rightMargin = dp(16);
         rootLayout.addView(cornerRow, helpLp);
+
+        // 4. Subtle top-left APK Update notification pill (hidden until a newer GitHub Release is detected)
+        updateBadgeBtn = new TextView(this);
+        updateBadgeBtn.setText("UPDATE");
+        updateBadgeBtn.setTextSize(10.5f);
+        updateBadgeBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        updateBadgeBtn.setTextColor(0xFFFEE2E2);
+        updateBadgeBtn.setLetterSpacing(0.08f);
+        updateBadgeBtn.setGravity(Gravity.CENTER);
+        updateBadgeBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        GradientDrawable badgeBg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[] {0xD87F1D1D, 0xD8B91C1C});
+        badgeBg.setCornerRadius(dp(16));
+        badgeBg.setStroke(dp(1), 0x70FCA5A5);
+        updateBadgeBtn.setBackground(badgeBg);
+        updateBadgeBtn.setVisibility(View.GONE);
+        updateBadgeBtn.setOnClickListener(v -> {
+            if (availableUpdate != null) showUpdateDialog(availableUpdate);
+        });
+        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        badgeLp.topMargin = dp(14);
+        badgeLp.leftMargin = dp(16);
+        rootLayout.addView(updateBadgeBtn, badgeLp);
 
         setContentView(rootLayout);
     }
@@ -617,11 +648,13 @@ public final class LauncherActivity extends Activity {
         box.addView(head);
 
         TextView body = new TextView(this);
+        String curVer = UpdateChecker.getInstalledVersionName(this);
         body.setText(
                 "\n• SH2 & SH4 (Xbox ISO):\n"
                 + "  /storage/emulated/0/SilentHillCollection/\n\n"
                 + "• SH3 (PC — sh3.exe + data/):\n"
-                + "  /storage/emulated/0/SilentHillCollection/sh3_pc/"
+                + "  /storage/emulated/0/SilentHillCollection/sh3_pc/\n\n"
+                + "• Versi Aplikasi: v" + curVer
         );
         body.setTextSize(11.5f);
         body.setTextColor(0xFFD1D5DB);
@@ -635,6 +668,14 @@ public final class LauncherActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         actLp.topMargin = dp(12);
         box.addView(actions, actLp);
+
+        actions.addView(makeSmallActionBtn("Cek Update", 0xFF1F2937, v -> {
+            if (helpDialog != null) helpDialog.dismiss();
+            checkForUpdates(true);
+        }));
+
+        View sp0 = new View(this);
+        actions.addView(sp0, new LinearLayout.LayoutParams(dp(8), 1));
 
         actions.addView(makeSmallActionBtn(verticalMode ? "Carousel" : "List", 0xFF1F2937, v -> {
             verticalMode = !verticalMode;
@@ -665,6 +706,152 @@ public final class LauncherActivity extends Activity {
         }
         dlg.show();
         helpDialog = dlg;
+    }
+
+    // =========================================================================
+    // In-App GitHub Releases APK Update Checker & Notification Dialog
+    // =========================================================================
+
+    private void checkForUpdates(boolean manual) {
+        if (manual) {
+            Toast.makeText(this, "Mengecek update terbaru...", Toast.LENGTH_SHORT).show();
+        }
+        UpdateChecker.checkAsync(this, new UpdateChecker.Callback() {
+            @Override
+            public void onUpdateAvailable(UpdateChecker.ReleaseInfo info) {
+                if (isFinishing() || isDestroyed()) return;
+                availableUpdate = info;
+                if (updateBadgeBtn != null) {
+                    updateBadgeBtn.setText("\u25CF UPDATE " + info.tagName);
+                    if (updateBadgeBtn.getVisibility() != View.VISIBLE) {
+                        updateBadgeBtn.setAlpha(0f);
+                        updateBadgeBtn.setVisibility(View.VISIBLE);
+                        updateBadgeBtn.animate().alpha(1f).setDuration(300).start();
+                    }
+                }
+                if (manual || !UpdateChecker.isVersionSkipped(LauncherActivity.this, info.tagName)) {
+                    showUpdateDialog(info);
+                }
+            }
+
+            @Override
+            public void onUpToDate(String currentVersion, String latestTag) {
+                if (isFinishing() || isDestroyed()) return;
+                if (manual) {
+                    Toast.makeText(LauncherActivity.this,
+                            "Aplikasi sudah versi terbaru (v" + currentVersion + ")",
+                            Toast.LENGTH_SHORT).show();
+                }
+            }
+
+            @Override
+            public void onError(String message) {
+                if (isFinishing() || isDestroyed()) return;
+                if (manual) {
+                    Toast.makeText(LauncherActivity.this,
+                            "Gagal cek update (periksa koneksi internet)",
+                            Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+
+    private void showUpdateDialog(UpdateChecker.ReleaseInfo info) {
+        if (isFinishing() || isDestroyed()) return;
+        if (updateDialog != null && updateDialog.isShowing()) return;
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(16), dp(18), dp(14));
+        GradientDrawable boxBg = new GradientDrawable();
+        boxBg.setColor(0xF50D1017);
+        boxBg.setCornerRadius(dp(14));
+        boxBg.setStroke(dp(1), 0x55EF4444);
+        scroll.setBackground(boxBg);
+        scroll.addView(box);
+
+        TextView head = new TextView(this);
+        head.setText("Update APK Tersedia");
+        head.setTextSize(15f);
+        head.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        head.setTextColor(0xFFF8FAFC);
+        box.addView(head);
+
+        String sizeStr = info.formattedSize();
+        String verLine = "v" + info.currentVersion + "  \u2192  " + info.tagName
+                + (sizeStr.isEmpty() ? "" : "  \u00B7  " + sizeStr);
+        TextView verTv = new TextView(this);
+        verTv.setText(verLine);
+        verTv.setTextSize(12f);
+        verTv.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        verTv.setTextColor(0xFFFCA5A5);
+        LinearLayout.LayoutParams verLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        verLp.topMargin = dp(4);
+        box.addView(verTv, verLp);
+
+        TextView notesTv = new TextView(this);
+        notesTv.setText(info.notes);
+        notesTv.setTextSize(11.5f);
+        notesTv.setTextColor(0xFFD1D5DB);
+        notesTv.setLineSpacing(dp(2), 1.0f);
+        LinearLayout.LayoutParams notesLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        notesLp.topMargin = dp(10);
+        box.addView(notesTv, notesLp);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actLp.topMargin = dp(14);
+        box.addView(actions, actLp);
+
+        actions.addView(makeSmallActionBtn("Abaikan", 0xFF1F2937, v -> {
+            UpdateChecker.skipVersion(this, info.tagName);
+            if (updateDialog != null) updateDialog.dismiss();
+        }));
+
+        View sp1 = new View(this);
+        actions.addView(sp1, new LinearLayout.LayoutParams(dp(8), 1));
+
+        actions.addView(makeSmallActionBtn("Nanti", 0xFF1F2937, v -> {
+            if (updateDialog != null) updateDialog.dismiss();
+        }));
+
+        View sp2 = new View(this);
+        actions.addView(sp2, new LinearLayout.LayoutParams(dp(8), 1));
+
+        actions.addView(makeSmallActionBtn("Release", 0xFF374151, v -> {
+            if (updateDialog != null) updateDialog.dismiss();
+            openUrlExternal(info.htmlUrl);
+        }));
+
+        View sp3 = new View(this);
+        actions.addView(sp3, new LinearLayout.LayoutParams(dp(8), 1));
+
+        actions.addView(makeSmallActionBtn("Download APK", 0xFFB91C1C, v -> {
+            if (updateDialog != null) updateDialog.dismiss();
+            openUrlExternal(info.apkDownloadUrl);
+        }));
+
+        AlertDialog dlg = new AlertDialog.Builder(this).setView(scroll).create();
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        }
+        dlg.show();
+        updateDialog = dlg;
+    }
+
+    private void openUrlExternal(String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            startActivity(i);
+        } catch (Throwable e) {
+            Toast.makeText(this, "Tidak bisa membuka browser", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void showBackgroundPickerMenu() {

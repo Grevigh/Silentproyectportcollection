@@ -3391,7 +3391,13 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         // Streaming YUV video textures (YUY2=0x24, UYVY=0x25) are updated every frame via guest LockRect
         // without MarkDirty, so always check their signature to avoid 1-second freezes after black intro frames.
         bool streaming_yuv = (d.format == 0x24 || d.format == 0x25);
+#ifdef SH_GAME_SH3_PC
+        // PC Direct3D8 writes textures exclusively via LockRect/UnlockRect/UpdateTexture (which bump DirtyEpoch),
+        // so once a static texture is uploaded, skip periodic full-RAM MemSig re-hashing to avoid mobile bus spikes.
+        bool check_mem = !same || pal_changed || ep_changed || streaming_yuv || t.stable < 1;
+#else
         bool check_mem = !same || pal_changed || ep_changed || streaming_yuv || t.stable < 1 || ((presents_ + key) % 240 == 0);
+#endif
         if (check_mem) {
             uint64_t sig = MemSig(d.data, TotalSize(d)) ^ de ^ palette.hash;
             if (sig != t.sig || !same) {

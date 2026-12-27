@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "audio/audio.h"
+#include "core/config.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "kernel/memory.h"
@@ -27,14 +29,28 @@ using kernel::W32;
 constexpr uint32_t DS_OK = 0;
 constexpr uint32_t DSERR_INVALIDPARAM = 0x80070057u;
 constexpr uint32_t DSERR_NOINTERFACE = 0x80004002u;
+constexpr uint32_t DIERR_OBJECTNOTFOUND = 0x80070002u;
 
 // ============================================================================
 // DirectSound8 Real-Time Mixer (48 kHz Stereo Float via audio::StartOutput)
 // ============================================================================
 
+struct PcmBlock {
+    uint32_t va = 0;
+    uint32_t size = 0;
+    explicit PcmBlock(uint32_t bytes) : size(bytes) {
+        va = mem::AllocSystem(bytes, 16);
+        if (va) std::memset(kernel::HostPtr(va), 0, bytes);
+    }
+    ~PcmBlock() {
+        if (va) mem::FreeSystem(va);
+    }
+};
+
 struct DsBuffer {
     uint32_t id = 0;
     uint32_t guest_va = 0;
+    std::shared_ptr<PcmBlock> pcm;
     uint32_t pcm_va = 0;
     uint32_t pcm_size = 0;
     bool primary = false;
@@ -46,10 +62,20 @@ struct DsBuffer {
     uint32_t frequency = 44100;
     int32_t volume_mb = 0;  // millibels: 0 = full, -10000 = silent
     int32_t pan_mb = 0;     // -10000..+10000
+    float gain_l = 1.0f;
+    float gain_r = 1.0f;
     bool playing = false;
     bool looping = false;
     double play_pos_frames = 0.0;
     uint32_t refcount = 1;
+
+    void UpdateGains() {
+        float gain = (volume_mb <= -9999) ? 0.0f : std::pow(10.0f, float(volume_mb) / 2000.0f);
+        float pan_l = (pan_mb > 0) ? std::pow(10.0f, -float(pan_mb) / 2000.0f) : 1.0f;
+        float pan_r = (pan_mb < 0) ? std::pow(10.0f, float(pan_mb) / 2000.0f) : 1.0f;
+        gain_l = gain * pan_l;
+        gain_r = gain * pan_r;
+    }
 };
 
 std::mutex g_ds_mutex;
@@ -64,6 +90,10 @@ uint32_t g_vt_ds3dlistener = 0;
 
 void MixDirectSound(float* out, uint32_t frames) {
     std::memset(out, 0, size_t(frames) * 2 * sizeof(float));
+    const auto& cfg = br::config::Current();
+    if (cfg.muted || cfg.master_volume == 0) return;
+    const float master_gain = float(std::min<uint32_t>(cfg.master_volume, 100u)) * 0.01f;
+
     std::lock_guard<std::mutex> lk(g_ds_mutex);
     for (auto& kv : g_ds_buffers) {
         auto& buf = kv.second;
@@ -75,54 +105,116 @@ void MixDirectSound(float* out, uint32_t frames) {
         const uint8_t* pcm = static_cast<const uint8_t*>(kernel::HostPtr(buf->pcm_va));
         if (!pcm) continue;
 
-        float gain = (buf->volume_mb <= -9999) ? 0.0f : std::pow(10.0f, float(buf->volume_mb) / 2000.0f);
-        float pan_l = 1.0f, pan_r = 1.0f;
-        if (buf->pan_mb > 0) pan_l = std::pow(10.0f, -float(buf->pan_mb) / 2000.0f);
-        else if (buf->pan_mb < 0) pan_r = std::pow(10.0f, float(buf->pan_mb) / 2000.0f);
-        const float gl = gain * pan_l;
-        const float gr = gain * pan_r;
-
+        const float gl = buf->gain_l * master_gain;
+        const float gr = buf->gain_r * master_gain;
         const double step = double(buf->frequency ? buf->frequency : buf->sample_rate) / double(audio::kRate);
         double pos = buf->play_pos_frames;
+        const bool looping = buf->looping;
 
-        auto read_sample = [&](uint32_t frame_idx, int ch) -> float {
-            const uint8_t* p = pcm + size_t(frame_idx) * buf->block_align;
-            const int c = (buf->channels == 1) ? 0 : ch;
-            if (buf->bits_per_sample == 16) {
-                int16_t s = 0;
-                std::memcpy(&s, p + c * 2, 2);
-                return float(s) * (1.0f / 32768.0f);
+        if (gl <= 1e-6f && gr <= 1e-6f) {
+            // Silent playing buffer: advance play cursor cheaply without sampling PCM
+            pos += step * double(frames);
+            if (pos >= double(total_frames)) {
+                if (looping) pos = std::fmod(pos, double(total_frames));
+                else { buf->playing = false; pos = 0.0; }
             }
-            if (buf->bits_per_sample == 8) {
-                return (float(int(p[c]) - 128)) * (1.0f / 128.0f);
-            }
-            return 0.0f;
-        };
+            buf->play_pos_frames = pos;
+            continue;
+        }
 
-        for (uint32_t i = 0; i < frames; ++i) {
-            uint32_t idx0 = uint32_t(pos);
-            if (idx0 >= total_frames) {
-                if (buf->looping) {
-                    pos = std::fmod(pos, double(total_frames));
-                    idx0 = uint32_t(pos);
-                } else {
-                    buf->playing = false;
-                    pos = 0.0;
-                    break;
+        if (buf->bits_per_sample == 16 && buf->channels == 2 && buf->block_align == 4) {
+            // Fast path: 16-bit stereo PCM (BGM / Criware streams)
+            const auto* s16 = reinterpret_cast<const int16_t*>(pcm);
+            constexpr float kInv32768 = 1.0f / 32768.0f;
+            const float sl_scale = gl * kInv32768;
+            const float sr_scale = gr * kInv32768;
+            for (uint32_t i = 0; i < frames; ++i) {
+                uint32_t idx0 = uint32_t(pos);
+                if (idx0 >= total_frames) {
+                    if (looping) {
+                        pos = std::fmod(pos, double(total_frames));
+                        idx0 = uint32_t(pos);
+                    } else {
+                        buf->playing = false;
+                        pos = 0.0;
+                        break;
+                    }
                 }
+                uint32_t idx1 = idx0 + 1;
+                if (idx1 >= total_frames) idx1 = looping ? 0 : idx0;
+                const float frac = float(pos - double(idx0));
+                const float l0 = float(s16[idx0 * 2 + 0]);
+                const float r0 = float(s16[idx0 * 2 + 1]);
+                const float l1 = float(s16[idx1 * 2 + 0]);
+                const float r1 = float(s16[idx1 * 2 + 1]);
+                out[i * 2 + 0] += (l0 + (l1 - l0) * frac) * sl_scale;
+                out[i * 2 + 1] += (r0 + (r1 - r0) * frac) * sr_scale;
+                pos += step;
             }
-            uint32_t idx1 = idx0 + 1;
-            if (idx1 >= total_frames) idx1 = buf->looping ? 0 : idx0;
-            float frac = float(pos - double(idx0));
-
-            float sl = read_sample(idx0, 0) * (1.0f - frac) + read_sample(idx1, 0) * frac;
-            float sr = (buf->channels == 1)
-                           ? sl
-                           : (read_sample(idx0, 1) * (1.0f - frac) + read_sample(idx1, 1) * frac);
-
-            out[i * 2 + 0] += sl * gl;
-            out[i * 2 + 1] += sr * gr;
-            pos += step;
+        } else if (buf->bits_per_sample == 16 && buf->channels == 1 && buf->block_align == 2) {
+            // Fast path: 16-bit mono PCM (SFX / footsteps / voices)
+            const auto* s16 = reinterpret_cast<const int16_t*>(pcm);
+            constexpr float kInv32768 = 1.0f / 32768.0f;
+            const float sl_scale = gl * kInv32768;
+            const float sr_scale = gr * kInv32768;
+            for (uint32_t i = 0; i < frames; ++i) {
+                uint32_t idx0 = uint32_t(pos);
+                if (idx0 >= total_frames) {
+                    if (looping) {
+                        pos = std::fmod(pos, double(total_frames));
+                        idx0 = uint32_t(pos);
+                    } else {
+                        buf->playing = false;
+                        pos = 0.0;
+                        break;
+                    }
+                }
+                uint32_t idx1 = idx0 + 1;
+                if (idx1 >= total_frames) idx1 = looping ? 0 : idx0;
+                const float frac = float(pos - double(idx0));
+                const float s = float(s16[idx0]) + (float(s16[idx1]) - float(s16[idx0])) * frac;
+                out[i * 2 + 0] += s * sl_scale;
+                out[i * 2 + 1] += s * sr_scale;
+                pos += step;
+            }
+        } else {
+            // Generic fallback (8-bit or non-standard block_align)
+            auto read_sample = [&](uint32_t frame_idx, int ch) -> float {
+                const uint8_t* p = pcm + size_t(frame_idx) * buf->block_align;
+                const int c = (buf->channels == 1) ? 0 : ch;
+                if (buf->bits_per_sample == 16) {
+                    int16_t s = 0;
+                    std::memcpy(&s, p + c * 2, 2);
+                    return float(s) * (1.0f / 32768.0f);
+                }
+                if (buf->bits_per_sample == 8) {
+                    return static_cast<float>(static_cast<int>(p[c]) - 128) * (1.0f / 128.0f);
+                }
+                return 0.0f;
+            };
+            for (uint32_t i = 0; i < frames; ++i) {
+                uint32_t idx0 = uint32_t(pos);
+                if (idx0 >= total_frames) {
+                    if (looping) {
+                        pos = std::fmod(pos, double(total_frames));
+                        idx0 = uint32_t(pos);
+                    } else {
+                        buf->playing = false;
+                        pos = 0.0;
+                        break;
+                    }
+                }
+                uint32_t idx1 = idx0 + 1;
+                if (idx1 >= total_frames) idx1 = looping ? 0 : idx0;
+                float frac = float(pos - double(idx0));
+                float sl = read_sample(idx0, 0) * (1.0f - frac) + read_sample(idx1, 0) * frac;
+                float sr = (buf->channels == 1)
+                               ? sl
+                               : (read_sample(idx0, 1) * (1.0f - frac) + read_sample(idx1, 1) * frac);
+                out[i * 2 + 0] += sl * gl;
+                out[i * 2 + 1] += sr * gr;
+                pos += step;
+            }
         }
         buf->play_pos_frames = pos;
     }
@@ -192,15 +284,24 @@ WIN32_STDCALL(DSB_Release, 1) {
     uint32_t self = a[0];
     if (!self) return 0;
     uint32_t id = R32(self + 4);
-    std::lock_guard<std::mutex> lk(g_ds_mutex);
-    auto it = g_ds_buffers.find(id);
-    if (it == g_ds_buffers.end()) return 0;
-    if (--it->second->refcount == 0) {
-        it->second->playing = false;
-        g_ds_buffers.erase(it);
-        return 0;
+    std::shared_ptr<DsBuffer> victim;
+    uint32_t rem = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_ds_mutex);
+        auto it = g_ds_buffers.find(id);
+        if (it == g_ds_buffers.end()) return 0;
+        if (--it->second->refcount == 0) {
+            it->second->playing = false;
+            victim = std::move(it->second);
+            g_ds_buffers.erase(it);
+        } else {
+            rem = it->second->refcount;
+        }
     }
-    return it->second->refcount;
+    if (victim && victim->guest_va) {
+        mem::FreeSystem(victim->guest_va);
+    }
+    return rem;
 }
 
 WIN32_STDCALL(DSB_GetCaps, 2) {
@@ -348,6 +449,7 @@ WIN32_STDCALL(DSB_SetVolume, 2) {
     if (!b) return DSERR_INVALIDPARAM;
     std::lock_guard<std::mutex> lk(g_ds_mutex);
     b->volume_mb = std::clamp(int32_t(a[1]), -10000, 0);
+    b->UpdateGains();
     return DS_OK;
 }
 
@@ -356,6 +458,7 @@ WIN32_STDCALL(DSB_SetPan, 2) {
     if (!b) return DSERR_INVALIDPARAM;
     std::lock_guard<std::mutex> lk(g_ds_mutex);
     b->pan_mb = std::clamp(int32_t(a[1]), -10000, 10000);
+    b->UpdateGains();
     return DS_OK;
 }
 
@@ -416,9 +519,10 @@ WIN32_STDCALL(DS_CreateSoundBuffer, 4) {
     }
     if (!b->primary) {
         b->pcm_size = std::max<uint32_t>(bytes, 4096);
-        b->pcm_va = mem::AllocSystem(b->pcm_size, 16);
-        if (b->pcm_va) std::memset(kernel::HostPtr(b->pcm_va), 0, b->pcm_size);
+        b->pcm = std::make_shared<PcmBlock>(b->pcm_size);
+        b->pcm_va = b->pcm->va;
     }
+    b->UpdateGains();
 
     std::lock_guard<std::mutex> lk(g_ds_mutex);
     b->id = g_next_ds_id++;
@@ -512,66 +616,49 @@ uint32_t g_next_di_id = 1;
 uint32_t g_vt_di8 = 0;
 uint32_t g_vt_didev8 = 0;
 
-// DirectInput Keyboard scan codes (DIK_*)
-constexpr uint8_t DIK_ESCAPE = 0x01;
-constexpr uint8_t DIK_TAB = 0x0F;
-constexpr uint8_t DIK_Q = 0x10;
-constexpr uint8_t DIK_W = 0x11;
-constexpr uint8_t DIK_E = 0x12;
-constexpr uint8_t DIK_R = 0x13;
-constexpr uint8_t DIK_I = 0x17;
-constexpr uint8_t DIK_RETURN = 0x1C;
-constexpr uint8_t DIK_LCONTROL = 0x1D;
-constexpr uint8_t DIK_A = 0x1E;
-constexpr uint8_t DIK_S = 0x1F;
-constexpr uint8_t DIK_D = 0x20;
-constexpr uint8_t DIK_F = 0x21;
-constexpr uint8_t DIK_LSHIFT = 0x2A;
-constexpr uint8_t DIK_M = 0x32;
-constexpr uint8_t DIK_SPACE = 0x39;
-constexpr uint8_t DIK_UP = 0xC8;
-constexpr uint8_t DIK_LEFT = 0xCB;
-constexpr uint8_t DIK_RIGHT = 0xCD;
-constexpr uint8_t DIK_DOWN = 0xD0;
+// DirectInput8 Pad Polling Cache:
+// SH3's sub_004131B0 queries GetDeviceState 20-30 times per frame across all bound actions.
+// Caching input::Poll(0) for 2 ms avoids 1,500+ SDL/mutex locks per second with zero added latency.
+input::Pad PollPadCached() {
+    using clock = std::chrono::steady_clock;
+    static thread_local input::Pad s_pad{};
+    static thread_local int64_t s_last_us = 0;
+    int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                         clock::now().time_since_epoch())
+                         .count();
+    if (now_us - s_last_us >= 2000 || s_last_us == 0) {
+        s_pad = input::Poll(0);
+        s_last_us = now_us;
+    }
+    return s_pad;
+}
 
-void FillKeyboardFromPad(uint8_t* keys, const input::Pad& pad) {
+// Keep keyboard cleanly empty so gamepad inputs never collide with SH3's default keyboard bindings
+// (where DIK_A/D are Strafe instead of Turn, and arrows/Enter/Esc would double-step menus).
+void FillKeyboardFromPad(uint8_t* keys, const input::Pad&) {
     std::memset(keys, 0, 256);
-    if (!pad.connected) return;
-    // D-pad + Left Stick -> Arrow keys & WASD
-    bool up = (pad.buttons & 0x0001) || (pad.ly > 10000);
-    bool down = (pad.buttons & 0x0002) || (pad.ly < -10000);
-    bool left = (pad.buttons & 0x0004) || (pad.lx < -10000);
-    bool right = (pad.buttons & 0x0008) || (pad.lx > 10000);
-    if (up) { keys[DIK_UP] = 0x80; keys[DIK_W] = 0x80; }
-    if (down) { keys[DIK_DOWN] = 0x80; keys[DIK_S] = 0x80; }
-    if (left) { keys[DIK_LEFT] = 0x80; keys[DIK_A] = 0x80; }
-    if (right) { keys[DIK_RIGHT] = 0x80; keys[DIK_D] = 0x80; }
-
-    // Xbox pad buttons: Start=0x10, Back=0x20, L3=0x40, R3=0x80
-    // analog[0..7]: A, B, X, Y, Black(L1), White(R1), LT, RT
-    if (pad.buttons & 0x0010) keys[DIK_ESCAPE] = 0x80;   // Start -> Pause / Menu
-    if (pad.buttons & 0x0020) keys[DIK_I] = 0x80;        // Back -> Inventory
-    if (pad.analog[0] > 40) { keys[DIK_SPACE] = 0x80; keys[DIK_RETURN] = 0x80; }  // A -> Action/Confirm
-    if (pad.analog[1] > 40) keys[DIK_LSHIFT] = 0x80;     // B -> Run / Cancel
-    if (pad.analog[2] > 40) keys[DIK_F] = 0x80;          // X -> Flashlight
-    if (pad.analog[3] > 40) keys[DIK_M] = 0x80;          // Y -> Map
-    if (pad.analog[4] > 40) keys[DIK_Q] = 0x80;          // L1 -> Strafe Left
-    if (pad.analog[5] > 40) keys[DIK_E] = 0x80;          // R1 -> Strafe Right
-    if (pad.analog[6] > 40) keys[DIK_LCONTROL] = 0x80;   // LT -> Ready Weapon / Aim
-    if (pad.analog[7] > 40) keys[DIK_R] = 0x80;          // RT -> Reload / Attack
 }
 
 int32_t ScaleAxis(int16_t v, int32_t rmin, int32_t rmax, bool invert = false) {
-    // Apply clean deadzone so slight touch-stick noise never drifts menus
-    if (std::abs(int32_t(v)) < 4500) v = 0;
-    double norm = double(v) / 32767.0;
-    if (invert) norm = -norm;
-    norm = std::clamp(norm, -1.0, 1.0);
-    // Exact center for [0..65535] is 0x8000 (32768) when v == 0
-    if (v == 0) return (rmin == 0 && rmax == 65535) ? 0x8000 : ((rmin + rmax) / 2);
-    double mid = (rmin == 0 && rmax == 65535) ? 32768.0 : 0.5 * double(rmin + rmax);
+    // Tight 8% deadzone prevents touch/thumbstick drift while staying super responsive.
+    constexpr int32_t kDeadzone = 2500;
+    int32_t av = std::abs(int32_t(v));
+    if (av < kDeadzone) {
+        return (rmin == 0 && rmax == 65535) ? 0x8000 : ((rmin + rmax) / 2);
+    }
+    double mag = std::clamp(double(av - kDeadzone) / double(32767 - kDeadzone), 0.0, 1.0);
+    double sign = (v < 0) ? -1.0 : 1.0;
+    if (invert) sign = -sign;
+
+    if (rmin == 0 && rmax == 65535) {
+        // SH3's sub_00415F50 hardcodes a deadzone of 0x2000 (8192) around 0x8000 (32768).
+        // Remap [0..1] into [8300..32767] so analog movement responds immediately from the slightest tilt!
+        double offset = 8300.0 + mag * (32767.0 - 8300.0);
+        return std::clamp(int32_t(std::lround(32768.0 + sign * offset)), 0, 65535);
+    }
+    double mid = 0.5 * double(rmin + rmax);
     double half = 0.5 * double(rmax - rmin);
-    return std::clamp(int32_t(std::lround(mid + norm * half)), rmin, rmax);
+    return std::clamp(int32_t(std::lround(mid + sign * mag * half)), rmin, rmax);
 }
 
 void FillJoyStateFromPad(uint8_t* dst, uint32_t cb, const input::Pad& pad, const DiDevice& dev) {
@@ -586,16 +673,16 @@ void FillJoyStateFromPad(uint8_t* dst, uint32_t cb, const input::Pad& pad, const
     auto w32 = [&](uint32_t off, uint32_t val) {
         if (off + 4 <= cb) std::memcpy(dst + off, &val, 4);
     };
-    w32(0, uint32_t(lx));      // lX
-    w32(4, uint32_t(ly));      // lY
-    w32(8, uint32_t(rx));      // lZ
-    w32(12, uint32_t(center)); // lRx (MUST be centered 0x8000, not 0!)
-    w32(16, uint32_t(center)); // lRy (MUST be centered 0x8000, not 0!)
-    w32(20, uint32_t(ry));     // lRz
+    w32(0, uint32_t(lx));      // lX   -> SH3 left_x  (0x20)
+    w32(4, uint32_t(ly));      // lY   -> SH3 left_y  (0x21)
+    w32(8, uint32_t(rx));      // lZ   -> SH3 right_x (0x22)
+    w32(12, uint32_t(center)); // lRx  (centered 0x8000)
+    w32(16, uint32_t(center)); // lRy  (centered 0x8000)
+    w32(20, uint32_t(ry));     // lRz  -> SH3 right_y (0x23)
     w32(24, uint32_t(center)); // rglSlider[0] (centered)
     w32(28, uint32_t(center)); // rglSlider[1] (centered)
 
-    // POV hat (hundredths of a degree, 0xFFFFFFFF = centered)
+    // POV hat (hundredths of a degree, 0xFFFFFFFF = centered) -> SH3 POV0 (0x24)
     uint32_t pov = 0xFFFFFFFFu;
     bool u = (pad.buttons & 1) != 0, d = (pad.buttons & 2) != 0;
     bool l = (pad.buttons & 4) != 0, r = (pad.buttons & 8) != 0;
@@ -612,20 +699,26 @@ void FillJoyStateFromPad(uint8_t* dst, uint32_t cb, const input::Pad& pad, const
     w32(40, 0xFFFFFFFFu);
     w32(44, 0xFFFFFFFFu);
 
-    // rgbButtons[32] at offset 48
-    if (cb >= 48 + 12) {
-        dst[48 + 0] = pad.analog[0] > 40 ? 0x80 : 0;          // A (Action)
-        dst[48 + 1] = pad.analog[1] > 40 ? 0x80 : 0;          // B (Run / Cancel)
-        dst[48 + 2] = pad.analog[2] > 40 ? 0x80 : 0;          // X (Light)
-        dst[48 + 3] = pad.analog[3] > 40 ? 0x80 : 0;          // Y (Map)
-        dst[48 + 4] = pad.analog[4] > 40 ? 0x80 : 0;          // L1 (Strafe L)
-        dst[48 + 5] = pad.analog[5] > 40 ? 0x80 : 0;          // R1 (Strafe R)
-        dst[48 + 6] = pad.analog[6] > 40 ? 0x80 : 0;          // L2 (Aim / Ready)
-        dst[48 + 7] = pad.analog[7] > 40 ? 0x80 : 0;          // R2 (Attack)
-        dst[48 + 8] = (pad.buttons & 0x20) ? 0x80 : 0;        // Back (Inventory)
-        dst[48 + 9] = (pad.buttons & 0x10) ? 0x80 : 0;        // Start (Pause)
-        dst[48 + 10] = (pad.buttons & 0x40) ? 0x80 : 0;       // L3
-        dst[48 + 11] = (pad.buttons & 0x80) ? 0x80 : 0;       // R3
+    // rgbButtons[32] at offset 48 — 1:1 exact match to SH3 PC default gamepad table (0x7214E4):
+    //   pad.analog: [0]=A, [1]=B, [2]=X, [3]=Y, [4]=RB/R1, [5]=LB/L1, [6]=LT/L2, [7]=RT/R2
+    //   pad.buttons: 0x01=Up, 0x02=Down, 0x04=Left, 0x08=Right, 0x10=Start, 0x20=Back, 0x40=L3, 0x80=R3
+    if (cb >= 48 + 16) {
+        dst[48 + 0]  = pad.analog[3] > 40 ? 0x80 : 0;   // BTN[0]  -> Map (Y)
+        dst[48 + 1]  = pad.analog[0] > 40 ? 0x80 : 0;   // BTN[1]  -> Action / Enter (A)
+        dst[48 + 2]  = pad.analog[2] > 40 ? 0x80 : 0;   // BTN[2]  -> Dash/Run / Cancel (X)
+        dst[48 + 3]  = pad.analog[1] > 40 ? 0x80 : 0;   // BTN[3]  -> Flashlight (B)
+        dst[48 + 4]  = pad.analog[6] > 40 ? 0x80 : 0;   // BTN[4]  -> Search View / Camera (L2/LT)
+        dst[48 + 5]  = pad.analog[7] > 40 ? 0x80 : 0;   // BTN[5]  -> Ready Weapon / Aim (R2/RT)
+        dst[48 + 6]  = pad.analog[5] > 40 ? 0x80 : 0;   // BTN[6]  -> Strafe Left / Step L (L1/LB)
+        dst[48 + 7]  = pad.analog[4] > 40 ? 0x80 : 0;   // BTN[7]  -> Strafe Right / Step R (R1/RB)
+        dst[48 + 8]  = (pad.buttons & 0x20) ? 0x80 : 0; // BTN[8]  -> Item / Inventory / Skip (Back/Select)
+        dst[48 + 9]  = (pad.buttons & 0x10) ? 0x80 : 0; // BTN[9]  -> Pause (Start)
+        dst[48 + 10] = (pad.buttons & 0x40) ? 0x80 : 0; // BTN[10] -> Sub Equip / Block / Reload (L3)
+        dst[48 + 11] = (pad.buttons & 0x80) ? 0x80 : 0; // BTN[11] -> Zoom (R3)
+        dst[48 + 12] = (pad.buttons & 0x01) ? 0x80 : 0; // BTN[12] -> Front Move (D-Pad Up)
+        dst[48 + 13] = (pad.buttons & 0x08) ? 0x80 : 0; // BTN[13] -> Right Turn (D-Pad Right)
+        dst[48 + 14] = (pad.buttons & 0x02) ? 0x80 : 0; // BTN[14] -> Back Move (D-Pad Down)
+        dst[48 + 15] = (pad.buttons & 0x04) ? 0x80 : 0; // BTN[15] -> Left Turn (D-Pad Left)
     }
 }
 
@@ -648,9 +741,9 @@ WIN32_STDCALL(DID_GetCapabilities, 2) {
         W32(caps_va + 4, 0x1u);  // DIDC_ATTACHED
         if (d && d->kind == kDiGamepad) {
             W32(caps_va + 8, 0x00000115u);  // DI8DEVTYPE_GAMEPAD
-            W32(caps_va + 12, 4);           // dwAxes
-            W32(caps_va + 16, 12);          // dwButtons
-            W32(caps_va + 20, 1);           // dwPOVs
+            W32(caps_va + 12, 4);           // dwAxes (lX, lY, lZ, lRz)
+            W32(caps_va + 16, 16);          // dwButtons (BTN[0..15])
+            W32(caps_va + 20, 1);           // dwPOVs (POV0)
         } else if (d && d->kind == kDiMouse) {
             W32(caps_va + 8, 0x00000112u);  // DI8DEVTYPE_MOUSE
             W32(caps_va + 12, 3);
@@ -710,13 +803,39 @@ WIN32_STDCALL(DID_GetDeviceState, 3) {
         dev_copy = *d;
     }
     uint8_t* dst = static_cast<uint8_t*>(kernel::HostPtr(data_va));
-    input::Pad pad = input::Poll(0);
-    if (dev_copy.kind == kDiKeyboard && cb >= 256) {
-        FillKeyboardFromPad(dst, pad);
-    } else if (dev_copy.kind == kDiGamepad) {
-        FillJoyStateFromPad(dst, cb, pad, dev_copy);
+    if (dev_copy.kind == kDiGamepad) {
+        FillJoyStateFromPad(dst, cb, PollPadCached(), dev_copy);
+    } else if (dev_copy.kind == kDiKeyboard && cb >= 256) {
+        FillKeyboardFromPad(dst, input::Pad{});
     } else {
         std::memset(dst, 0, cb);
+    }
+    return DS_OK;
+}
+
+WIN32_STDCALL(DID_GetObjectInfo, 4) {
+    uint32_t self = a[0], out_va = a[1], obj = a[2], how = a[3];
+    DiDevice* d = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_di_mutex);
+        d = GetDiDev(self);
+    }
+    if (d && d->kind == kDiGamepad && how == 1u /*DIPH_BYOFFSET*/) {
+        // Only advertise the real axes (lX=0, lY=4, lZ=8, lRz=20), POV0 (32), and BTN[0..15] (48..63)
+        // so SH3's sub_004150C0 never wastes time or misreads unmapped axes/buttons.
+        bool valid = (obj == 0 || obj == 4 || obj == 8 || obj == 20 || obj == 32 || (obj >= 48 && obj < 64));
+        if (!valid) return DIERR_OBJECTNOTFOUND;
+        if (out_va) {
+            uint32_t sz = R32(out_va);
+            if (sz >= 32) {
+                std::memset(kernel::HostPtr(out_va + 4), 0, sz - 4);
+                W32(out_va + 20, obj);  // dwOfs
+                uint32_t dtype = (obj <= 20) ? 0x00000002u /*DIDFT_ABSAXIS*/
+                               : (obj == 32) ? 0x00000010u /*DIDFT_POV*/
+                                             : 0x00000004u /*DIDFT_PSHBUTTON*/;
+                W32(out_va + 24, dtype);
+            }
+        }
     }
     return DS_OK;
 }
@@ -862,7 +981,7 @@ void RegisterDSoundDInputImports() {
         thunk_DID_SetDataFormat,                                           // 11 (2)
         thunk_ComStubOk2,                                                  // 12 SetEventNotification (2)
         thunk_ComStubOk3,                                                  // 13 SetCooperativeLevel (3)
-        thunk_ComStubOk4,                                                  // 14 GetObjectInfo (4)
+        thunk_DID_GetObjectInfo,                                           // 14 GetObjectInfo (4)
         thunk_DID_GetDeviceInfo,                                           // 15 (2)
         thunk_ComStubOk3,                                                  // 16 RunControlPanel (3)
         thunk_ComStubOk4,                                                  // 17 Initialize (4)

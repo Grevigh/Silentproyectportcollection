@@ -2,6 +2,8 @@
 #include "app/app.h"
 #include "core/config.h"
 #include "core/log.h"
+#include "core/perf_hint.h"
+#include "input/pad_hub.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "x86_recomp_shared.h"
@@ -37,6 +39,9 @@ const GameInfo kGame = {
     nullptr,  // save
     []() {
         br::config::Load();
+        br::perf::JoinThread();
+        // Route right-side touch swipe to Right Stick (lZ/lRz) for smooth Search View / camera pan
+        br::pad::SetSwipeToRightStick(true);
         LOGI("game: Silent Hill 3 (PC Native Vulkan) initialized [lang=%u, scale=%u%%, fps=%u, aspect=%u]",
              br::config::Current().console_language,
              br::config::Current().render_scale,

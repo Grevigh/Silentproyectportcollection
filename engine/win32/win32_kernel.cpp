@@ -131,17 +131,52 @@ std::shared_ptr<WinHandle> LookupHandle(uint32_t id) {
 }
 
 // =============================================================================
-// Win32 CriticalSection map (keyed by guest RTL_CRITICAL_SECTION VA)
+// Win32 CriticalSection lock-free O(1) slot table (index stored in guest CS->DebugInfo)
 // =============================================================================
+constexpr uint32_t kCsTagMask = 0xC5000000u;
+constexpr uint32_t kMaxCsSlots = 4096u;
 std::mutex g_cs_map_lock;
-std::unordered_map<uint32_t, std::unique_ptr<std::recursive_mutex>> g_cs_map;
+std::array<std::atomic<std::recursive_mutex*>, kMaxCsSlots> g_cs_slots{};
+uint32_t g_cs_next_slot = 0;
+std::unordered_map<uint32_t, std::unique_ptr<std::recursive_mutex>> g_cs_fallback;
 
 std::recursive_mutex& GetCs(uint32_t va) {
+    if (va && mem::IsCommitted(va)) {
+        uint32_t tag = R32(va);
+        if ((tag & 0xFF000000u) == kCsTagMask) {
+            uint32_t idx = tag & 0x00FFFFFFu;
+            if (idx < kMaxCsSlots) {
+                if (auto* m = g_cs_slots[idx].load(std::memory_order_acquire)) {
+                    return *m;
+                }
+            }
+        }
+    }
     std::lock_guard<std::mutex> lk(g_cs_map_lock);
-    auto& p = g_cs_map[va];
+    if (va && mem::IsCommitted(va)) {
+        uint32_t tag = R32(va);
+        if ((tag & 0xFF000000u) == kCsTagMask) {
+            uint32_t idx = tag & 0x00FFFFFFu;
+            if (idx < kMaxCsSlots) {
+                if (auto* m = g_cs_slots[idx].load(std::memory_order_acquire)) return *m;
+            }
+        }
+        if (g_cs_next_slot < kMaxCsSlots) {
+            uint32_t idx = g_cs_next_slot++;
+            auto* m = new std::recursive_mutex();
+            g_cs_slots[idx].store(m, std::memory_order_release);
+            W32(va, kCsTagMask | idx);
+            return *m;
+        }
+    }
+    auto& p = g_cs_fallback[va];
     if (!p) p = std::make_unique<std::recursive_mutex>();
     return *p;
 }
+
+std::mutex g_path_cache_lock;
+std::unordered_map<std::string, std::string> g_path_cache;
+std::atomic<uint32_t> g_file_open_logs{0};
 
 // =============================================================================
 // MMIO handles (WINMM wav/riff reader)
@@ -250,10 +285,21 @@ std::string ResolveWinPath(const std::string& win_path, bool for_write) {
         std::error_code ec;
         if (fs::exists(in_save, ec)) return in_save;
     }
+    if (!for_write) {
+        std::lock_guard<std::mutex> lk(g_path_cache_lock);
+        auto it = g_path_cache.find(low);
+        if (it != g_path_cache.end()) return it->second;
+    }
     std::string resolved = ResolveCaseInsensitive(g_game_dir, p);
     if (for_write) {
         std::error_code ec;
         fs::create_directories(fs::path(resolved).parent_path(), ec);
+    } else {
+        std::error_code ec;
+        if (fs::exists(resolved, ec)) {
+            std::lock_guard<std::mutex> lk(g_path_cache_lock);
+            g_path_cache[low] = resolved;
+        }
     }
     return resolved;
 }
@@ -338,10 +384,15 @@ WIN32_STDCALL(IsProcessorFeaturePresent, 1) {
     return (a[0] == 3u || a[0] == 6u || a[0] == 8u) ? 1u : 0u;
 }
 
-WIN32_STDCALL(InitializeCriticalSection, 1) { (void)GetCs(a[0]); return 0; }
+WIN32_STDCALL(InitializeCriticalSection, 1) {
+    if (a[0] && mem::IsCommitted(a[0])) W32(a[0], 0u);
+    (void)GetCs(a[0]);
+    return 0;
+}
 WIN32_STDCALL(DeleteCriticalSection, 1) {
     std::lock_guard<std::mutex> lk(g_cs_map_lock);
-    g_cs_map.erase(a[0]);
+    if (a[0] && mem::IsCommitted(a[0])) W32(a[0], 0u);
+    g_cs_fallback.erase(a[0]);
     return 0;
 }
 WIN32_STDCALL(EnterCriticalSection, 1) { GetCs(a[0]).lock(); return 0; }
@@ -555,10 +606,14 @@ WIN32_STDCALL(CreateFileA, 7) {
     FILE* fp = std::fopen(host.c_str(), mode);
     if (!fp) {
         tl_last_err = 2u;  // ERROR_FILE_NOT_FOUND
-        LOGI("win32: CreateFileA MISS '%s' -> '%s'", raw.c_str(), host.c_str());
+        if (g_file_open_logs.fetch_add(1, std::memory_order_relaxed) < 64u) {
+            LOGI("win32: CreateFileA MISS '%s' -> '%s'", raw.c_str(), host.c_str());
+        }
         return 0xFFFFFFFFu;
     }
-    LOGI("win32: CreateFileA OK '%s' (%s)", raw.c_str(), mode);
+    if (g_file_open_logs.fetch_add(1, std::memory_order_relaxed) < 64u) {
+        LOGI("win32: CreateFileA OK '%s' (%s)", raw.c_str(), mode);
+    }
     auto h = std::make_shared<WinHandle>();
     h->kind = HandleKind::File;
     h->fp = fp;

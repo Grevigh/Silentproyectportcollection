@@ -134,15 +134,17 @@ uint32_t g_sh2_last_cam_commit_present = 0;
 std::chrono::steady_clock::time_point g_sh2_last_voice_tp{};
 bool g_sh2_had_voice = false;
 
-// Detect active SH2 in-engine cutscene OR voiced dialogue:
-//  - 0x00E76F94: GetCutsceneID() (sub_000D9F50) — non-zero for the ENTIRE duration of every in-engine
-//    cutscene (including silent intros before dialogue begins, so frame-counted subtitles never run 2x!).
-//  - 0x00D7EAC4: voice.afs single-line dialogue active (set in sub_0012C610, cleared in sub_0012C640).
-//  - 0x006AF580: Criware ADXT voice handle (ADXT_GetStat byte[+1] in 1..4).
-//  (Note: 0x00D7EAC0 is the ambient/BGM ADX init flag that stays 1 during gameplay — never gate on it!)
+// Detect active SH2 in-engine cutscene OR live voiced dialogue:
+//  - 0x004AFAC0 bits 0x40 & 0x80: SH2's true live cutscene flags:
+//      * bit 0x40 = standard in-engine cutscene (set at 0x000DC121, cleared at 0x000C9024 / 0x0001592D).
+//      * bit 0x80 = special scripted cutscene such as opening restroom/letter (set at 0x0017B1CB,
+//        cleared at 0x0017B3B6 / 0x000C9024).
+//    (NOTE: 0x00E76F94 CutsceneID is NOT cleared after 0x0017B1C0 restroom cutscene, and 0x00D7EAC4 is NOT
+//     cleared when ADXT voice finishes naturally — gating on either permanently locked post-cutscene gameplay to 30 FPS!)
+//  - 0x006AF580: Criware ADXT voice handle (live ADXT_GetStat byte[+1] in 1..4 = DECINFO/PREP/PLAYING/DECEND;
+//    transitions to 5=PLAYEND or 0=STOP as soon as speech ends).
 inline bool Sh2CutsceneOrVoiceActive() {
-    if (mem::IsCommitted(0x00E76F94u) && R32(0x00E76F94u) != 0u) return true;
-    if (mem::IsCommitted(0x00D7EAC4u) && R32(0x00D7EAC4u) != 0u) return true;
+    if (mem::IsCommitted(0x004AFAC0u) && (R32(0x004AFAC0u) & 0xC0u) != 0u) return true;
     bool playing = false;
     if (mem::IsCommitted(0x006AF580u)) {
         uint32_t adxt = R32(0x006AF580u);
@@ -159,7 +161,7 @@ inline bool Sh2CutsceneOrVoiceActive() {
     }
     if (g_sh2_had_voice) {
         float elapsed = std::chrono::duration<float>(now - g_sh2_last_voice_tp).count();
-        if (elapsed < 1.0f) return true;
+        if (elapsed < 0.35f) return true;
         g_sh2_had_voice = false;
     }
     return false;
@@ -195,10 +197,13 @@ inline void SyncSh2VBlankDiv() {
         if (*p != want) *p = want;
         if (want != s_last_div) {
             s_last_div = want;
-            uint32_t cid = mem::IsCommitted(0x00E76F94u) ? R32(0x00E76F94u) : 0u;
-            uint32_t dv = mem::IsCommitted(0x00D7EAC0u) ? R32(0x00D7EAC0u) : 0u;
-            uint32_t va = mem::IsCommitted(0x00D7EAC4u) ? R32(0x00D7EAC4u) : 0u;
-            LOGI("sh2: vblank_div=%u (cutscene_id=%u demo_voice=%u voice_afs=%u)", want, cid, dv, va);
+            uint32_t cs_flags = mem::IsCommitted(0x004AFAC0u) ? (R32(0x004AFAC0u) & 0xC0u) : 0u;
+            int adxt_stat = -1;
+            if (mem::IsCommitted(0x006AF580u)) {
+                uint32_t adxt = R32(0x006AF580u);
+                if (adxt && mem::IsCommitted(adxt + 2u)) adxt_stat = int(static_cast<int8_t>(G<uint8_t>(adxt + 1u)));
+            }
+            LOGI("sh2: vblank_div=%u (cs_flags=0x%02X adxt_stat=%d)", want, cs_flags, adxt_stat);
         }
     }
     // Sync SH2's native display refresh-rate divisor (0x0067A930, used by sub_0011BCA0: dt = vblanks / [0x67A930])
@@ -565,6 +570,8 @@ struct TppCamState {
     float spx = 0.0f, spy = 0.0f, spz = 0.0f;
     float prev_px = 0.0f, prev_py = 0.0f, prev_pz = 0.0f;
     float smooth_side = 340.0f;
+    float smooth_lift = 0.0f;         // smooth upward lift in tight spaces so eye clears James's head/shoulders
+    float smooth_corner_keep = 1.0f;  // smooth Step 3 corner guard factor (zero abrupt jumps)
     float game_ex = 0.0f, game_ey = 0.0f, game_ez = 0.0f;
     float game_tx = 0.0f, game_ty = 0.0f, game_tz = 0.0f;
     float blend_start_ex = 0.0f, blend_start_ey = 0.0f, blend_start_ez = 0.0f;
@@ -776,9 +783,10 @@ HLE_CDECL(SH2_CamCommit) {
             const float cy_p = g_tpp.spy - 640.0f;
             const float cz = g_tpp.spz;
 
-            // Step 1: Raycast right-shoulder offset at chest height (py-480) with hysteresis hold (zero jedag-jedug!)
+            // Step 1: Smooth shoulder-offset probe (right shoulder primary, gentle left-shoulder escape if
+            // squeezed right against a wall in narrow hallways/corners so James stays clearly visible!)
             constexpr float kWantSide = 340.0f;
-            constexpr float kSidePad = 220.0f;
+            constexpr float kSidePad = 210.0f;
             float safe_side = kWantSide;
             {
                 float hx = 0.0f, hy = 0.0f, hz = 0.0f;
@@ -788,25 +796,41 @@ HLE_CDECL(SH2_CamCommit) {
                                    hx, hy, hz)) {
                     float d_hit = std::hypot(hx - cx, hz - cz);
                     safe_side = std::clamp(d_hit - kSidePad, 0.0f, kWantSide);
+                    // If tightly pressed against a right wall (< 120mm clearance), check left shoulder room
+                    if (safe_side < 120.0f) {
+                        float lhx = 0.0f, lhy = 0.0f, lhz = 0.0f;
+                        float left_room = 240.0f;
+                        if (Sh2RaycastWall(ctx, cx, side_y, cz,
+                                           cx - rx_v * (240.0f + kSidePad), side_y, cz - rz_v * (240.0f + kSidePad),
+                                           lhx, lhy, lhz)) {
+                            left_room = std::max(0.0f, std::hypot(lhx - cx, lhz - cz) - kSidePad);
+                        }
+                        if (left_room > 150.0f) {
+                            safe_side = -std::min(left_room, 220.0f);
+                        }
+                    }
                 }
             }
             if (room_warp) {
                 g_tpp.smooth_side = safe_side;
                 g_tpp.side_hold = 0.0f;
-            } else if (safe_side < g_tpp.smooth_side) {
-                g_tpp.smooth_side = safe_side;
+                g_tpp.smooth_lift = 0.0f;
+                g_tpp.smooth_corner_keep = 1.0f;
+            } else if (std::fabs(safe_side) < std::fabs(g_tpp.smooth_side) || (safe_side * g_tpp.smooth_side < 0.0f)) {
+                // Smooth fast slide instead of instant snap when grazing walls/doorframes
+                g_tpp.smooth_side += (safe_side - g_tpp.smooth_side) * (1.0f - std::exp(-14.0f * dt));
                 g_tpp.side_hold = 0.22f;
             } else if (g_tpp.side_hold > 0.0f) {
                 g_tpp.side_hold = std::max(0.0f, g_tpp.side_hold - dt);
             } else {
-                g_tpp.smooth_side += (safe_side - g_tpp.smooth_side) * (1.0f - std::exp(-4.5f * dt));
+                g_tpp.smooth_side += (safe_side - g_tpp.smooth_side) * (1.0f - std::exp(-5.0f * dt));
             }
 
-            // Step 2: Clean dual-height wall/fence/railing collision probe (shoulder height + waist height)
-            // Only 2 rays (fast CPU, zero hallway molding snagging, catches BOTH tall walls & low fences/hedges!).
+            // Step 2: Multi-height + side-whisker wall/fence/railing collision probe
+            // Smoothly anticipates approaching corners/objects and keeps minimum 360mm standoff from James's body.
             constexpr float kBaseDist = 920.0f;
-            constexpr float kMinDist = 200.0f;
-            constexpr float kWallPad = 240.0f;
+            constexpr float kMinDist = 360.0f;
+            constexpr float kWallPad = 210.0f;
             float tx = cx + rx_v * g_tpp.smooth_side;
             float ty = cy_p;
             float tz = cz + rz_v * g_tpp.smooth_side;
@@ -817,7 +841,7 @@ HLE_CDECL(SH2_CamCommit) {
             float p_ez = tz - fz_v * probe_d;
 
             float safe_dist = kBaseDist;
-            auto check_ray = [&](float sx, float sy_r, float sz, float ex_r, float ey_r, float ez_r) {
+            auto check_ray = [&](float sx, float sy_r, float sz, float ex_r, float ey_r, float ez_r, float pad) {
                 float hx = 0.0f, hy = 0.0f, hz = 0.0f;
                 if (Sh2RaycastWall(ctx, sx, sy_r, sz, ex_r, ey_r, ez_r, hx, hy, hz)) {
                     float vx = hx - tx, vy = hy - ty, vz = hz - tz;
@@ -825,53 +849,96 @@ HLE_CDECL(SH2_CamCommit) {
                     if (along < 0.0f) {
                         along = std::hypot(hx - sx, hz - sz);
                     }
-                    safe_dist = std::min(safe_dist, std::clamp(along - kWallPad, kMinDist, kBaseDist));
+                    safe_dist = std::min(safe_dist, std::clamp(along - pad, kMinDist, kBaseDist));
                 }
             };
             // Ray A: James's upper spine -> camera eye (walls, partitions, doors, ceilings)
-            check_ray(cx, cy_p, cz, p_ex, raw_ey, p_ez);
-            // Ray B: James's waist height (py-260) -> camera XZ (catches low fences, hedges, railings, curbs!)
-            check_ray(cx, g_tpp.spy - 260.0f, cz, p_ex, g_tpp.spy - 260.0f, p_ez);
+            check_ray(cx, cy_p, cz, p_ex, raw_ey, p_ez, kWallPad);
+            // Ray B: James's waist height (py-260) -> camera XZ (catches low fences, hedges, railings, curbs)
+            check_ray(cx, g_tpp.spy - 260.0f, cz, p_ex, g_tpp.spy - 260.0f, p_ez, kWallPad);
+            // Ray C & D: Subtle ±115mm side whiskers at camera height to cushion corner transitions smoothly
+            constexpr float kWhisker = 115.0f;
+            check_ray(cx, cy_p, cz, p_ex + rx_v * kWhisker, raw_ey, p_ez + rz_v * kWhisker, kWallPad * 0.88f);
+            check_ray(cx, cy_p, cz, p_ex - rx_v * kWhisker, raw_ey, p_ez - rz_v * kWhisker, kWallPad * 0.88f);
 
-            // Strict zero-clip pull-in + 0.26s hysteresis hold + gentle glide-out (eliminates hallway jedag-jedug!)
+            // Silky exponential pull-in (no jarring snap!) + 0.24s hysteresis hold + gentle glide-out
             if (room_warp) {
                 g_tpp.smooth_dist = safe_dist;
                 g_tpp.wall_hold = 0.0f;
-            } else if (safe_dist < g_tpp.smooth_dist - 4.0f) {
-                g_tpp.smooth_dist = safe_dist;
-                g_tpp.wall_hold = 0.26f;
+            } else if (safe_dist < g_tpp.smooth_dist - 2.0f) {
+                float a_in = 1.0f - std::exp(-20.0f * dt);
+                g_tpp.smooth_dist += (safe_dist - g_tpp.smooth_dist) * a_in;
+                g_tpp.wall_hold = 0.24f;
             } else if (g_tpp.wall_hold > 0.0f) {
                 g_tpp.wall_hold = std::max(0.0f, g_tpp.wall_hold - dt);
             } else {
-                g_tpp.smooth_dist += (safe_dist - g_tpp.smooth_dist) * (1.0f - std::exp(-4.2f * dt));
+                g_tpp.smooth_dist += (safe_dist - g_tpp.smooth_dist) * (1.0f - std::exp(-4.8f * dt));
             }
 
-            // In very tight rooms/hallways, gently reduce shoulder offset so James stays comfortably in frame
-            float tight_k = std::clamp((g_tpp.smooth_dist - 200.0f) / 380.0f, 0.20f, 1.0f);
+            // In tight spaces (< 580mm), keep enough shoulder offset so the camera stays outside James's torso,
+            // AND gently lift eye upward over James's shoulder/head (clamped safely below ceiling) so it never clips him!
+            float tight_frac = std::clamp((580.0f - g_tpp.smooth_dist) / 220.0f, 0.0f, 1.0f);
+            float tight_k = std::clamp((g_tpp.smooth_dist - 220.0f) / 360.0f, 0.55f, 1.0f);
             float eff_side = g_tpp.smooth_side * tight_k;
+            float want_lift = tight_frac * 165.0f;
+            g_tpp.smooth_lift += (want_lift - g_tpp.smooth_lift) * (1.0f - std::exp(-12.0f * dt));
+
             tx = cx + rx_v * eff_side;
+            ty = cy_p - g_tpp.smooth_lift * 0.45f;  // -Y is UP in SH2
             tz = cz + rz_v * eff_side;
 
             float ex = tx - fx_v * g_tpp.smooth_dist;
-            float ey = std::clamp(ty - fy_v * g_tpp.smooth_dist, g_tpp.spy - 1150.0f, g_tpp.spy - 180.0f);
+            float ey = std::clamp(ty - fy_v * g_tpp.smooth_dist - g_tpp.smooth_lift * 0.55f,
+                                  g_tpp.spy - 1180.0f, g_tpp.spy - 240.0f);
             float ez = tz - fz_v * g_tpp.smooth_dist;
             float out_tx = tx;
             float out_ty = ty;
             float out_tz = tz;
 
-            // Step 3: Clean spine-to-final-eye corner guard (1 ray, zero unsmoothed lateral jumping!)
+            // Step 3: Smoothed spine-to-final-eye corner guard (eliminates abrupt jumps AND prevents body clipping!)
             {
+                float target_keep = 1.0f;
                 float hx = 0.0f, hy = 0.0f, hz = 0.0f;
                 if (Sh2RaycastWall(ctx, cx, cy_p, cz, ex, ey, ez, hx, hy, hz)) {
                     float vx = ex - cx, vy = ey - cy_p, vz = ez - cz;
                     float vlen = std::sqrt(vx * vx + vy * vy + vz * vz);
                     float hlen = std::sqrt((hx - cx) * (hx - cx) + (hy - cy_p) * (hy - cy_p) + (hz - cz) * (hz - cz));
                     if (vlen > 1.0f && hlen < vlen) {
-                        float keep = std::max(0.15f, (hlen - 180.0f) / vlen);
-                        ex = cx + vx * keep;
-                        ey = cy_p + vy * keep;
-                        ez = cz + vz * keep;
+                        // Never pull closer than 300mm from James's spine center (keeps near-plane out of his torso/head!)
+                        float min_keep = std::min(1.0f, 300.0f / vlen);
+                        target_keep = std::clamp((hlen - 165.0f) / vlen, min_keep, 1.0f);
                     }
+                }
+                if (room_warp) {
+                    g_tpp.smooth_corner_keep = target_keep;
+                } else if (target_keep < g_tpp.smooth_corner_keep) {
+                    g_tpp.smooth_corner_keep += (target_keep - g_tpp.smooth_corner_keep) * (1.0f - std::exp(-24.0f * dt));
+                } else {
+                    g_tpp.smooth_corner_keep += (target_keep - g_tpp.smooth_corner_keep) * (1.0f - std::exp(-8.0f * dt));
+                }
+                if (g_tpp.smooth_corner_keep < 0.999f) {
+                    ex = cx + (ex - cx) * g_tpp.smooth_corner_keep;
+                    ey = cy_p + (ey - cy_p) * g_tpp.smooth_corner_keep;
+                    ez = cz + (ez - cz) * g_tpp.smooth_corner_keep;
+                }
+            }
+
+            // Step 4: Hard body-exclusion cylinder around James's torso & head so tight corners NEVER clip inside him!
+            {
+                constexpr float kBodyRadius = 305.0f;
+                float bdx = ex - cx;
+                float bdz = ez - cz;
+                float bdist = std::hypot(bdx, bdz);
+                if (bdist < kBodyRadius && ey > g_tpp.spy - 980.0f) {
+                    // Elevate smoothly above James's head/shoulder when horizontally squeezed inside his body radius
+                    float squeeze = 1.0f - (bdist / kBodyRadius);
+                    float safe_y = std::min(ey, g_tpp.spy - (820.0f + squeeze * 180.0f));
+                    // Verify ceiling clearance above eye so we don't poke through a low ceiling
+                    float chx = 0.0f, chy = 0.0f, chz = 0.0f;
+                    if (Sh2RaycastWall(ctx, cx, cy_p, cz, ex, safe_y - 120.0f, ez, chx, chy, chz)) {
+                        safe_y = std::max(safe_y, chy + 140.0f);
+                    }
+                    ey = safe_y;
                 }
             }
 
