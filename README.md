@@ -66,11 +66,8 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 
 ## ✨ Full Feature List
 
-### 🎬 Dual-Mode Collection Launcher
-- **Two Switchable Layouts**: Classic **3D Perspective Carousel** with mirror floor reflections, or **Vertical Banner Mode** (hero artwork on the left + vertical game list on the right).
-- **Custom Background Picker (`BG`)**: Use any gallery **Image (`JPG`/`PNG`/`WEBP`)** or **looping muted Video (`MP4`)**, or auto-load `/storage/emulated/0/SilentHillCollection/background.{jpg,png,webp}`.
-- **Frosted-Glass Action Sheets**: Clean visual modals for background picker, storage paths, and collection info.
-- **In-App APK Update Notification**: Automatically checks GitHub Releases in the background when opening the launcher, displays a subtle top-left `UPDATE` badge and release-notes modal with one-tap direct APK download (plus manual *Cek Update* inside `?`).
+### 🎬 Collection Launcher
+- **Custom Background Picker (`BG`)**: Use any gallery **Image (`JPG`/`PNG`/`WEBP`)** or **looping muted Video (`MP4`)**, or auto-load 
 - **100% Isolated Multi-Process Architecture (`:sh2`, `:sh3`, `:sh4`)**:
   - Launcher uses 0 MB of native engine RAM.
   - Exiting a game cleanly terminates its isolated process and reclaims 100% of memory.
