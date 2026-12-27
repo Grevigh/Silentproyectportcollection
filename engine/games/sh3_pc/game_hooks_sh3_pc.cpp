@@ -1,8 +1,10 @@
 // Silent Hill 3 (PC, Windows PE32) game descriptor and runtime hooks.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <utility>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -19,6 +21,17 @@
 X86_EXTERN_FUNC(__imp__sub_0063B6AA);
 X86_EXTERN_FUNC(__imp__sub_0041B2C0);
 X86_EXTERN_FUNC(__imp__sub_0060DA50);
+// SH3 Over-The-Shoulder / Free TPP Camera Hooks (verified against sh3.exe & generated/sh3_pc)
+X86_EXTERN_FUNC(__imp__sub_004A17C0);  // PlayerUpdate
+X86_EXTERN_FUNC(__imp__sub_004A0BD0);  // CameraCommit (called from cameraTail 0x00471860 -> ret 0x0047186A)
+X86_EXTERN_FUNC(__imp__sub_004718B0);  // SetCameraMatrix(int parent, const float* matrix)
+X86_EXTERN_FUNC(__imp__sub_004A0F20);  // SetProjection(float h)
+X86_EXTERN_FUNC(__imp__sub_004B1A10);  // SegmentQuery(int* result, void* ignore, const float* from, const float* to, int mask)
+X86_EXTERN_FUNC(__imp__sub_0060CC90);  // ControlType() -> uint8_t (1 = 2D camera-relative)
+X86_EXTERN_FUNC(__imp__sub_00472E40);  // CameraCutLatch check in sub_004D3A50 (2D heading)
+X86_EXTERN_FUNC(__imp__sub_0060BAF0);  // atan2f in sub_004D3A50 (2D heading)
+X86_EXTERN_FUNC(__imp__sub_0046EEA0);  // SelectTarget(float* player, float* aimPoint)
+X86_EXTERN_FUNC(__imp__sub_004D4700);  // FaceTarget(int useAimPoint)
 
 namespace {
 bool g_sh3_custom_dt_valid = false;
@@ -446,6 +459,494 @@ X86_FUNC(sub_0062B4B4) {
 }
 X86_FUNC(sub_0062B4AE) { sub_0062B4B4(ctx, base); }
 
+// ============================================================================
+// Silent Hill 3 Over-The-Shoulder / Free TPP Camera Hook (360° Touch Swipe + Right Stick)
+// Modeled on SilentHill3.FusionFix (Camera.ixx) & adapted for Android touch/gamepad UX:
+//  - Respects br::config::Current().camera_mode (1 = Free TPP OTS, 0 = Classic Fixed)
+//    and br::config::Current().camera_fov (0 = default 60° vFOV / 50° aim, or 45..95° custom)
+//  - Auto-disables during cutscenes, scripted cameras, events, pause/menus, and death
+//  - 5-ray native SH3 SegmentQuery wall collision (mask 0x103E) + shoulder wall-check
+//  - Camera-relative 2D movement (ControlType + heading reference override)
+//  - Center-screen target priority (SelectTarget) + camera-aligned aiming (FaceTarget)
+// ============================================================================
+namespace {
+
+constexpr float kSh3Pi         = 3.14159265f;
+constexpr float kSh3Metre      = 500.0f;
+constexpr float kSh3RestPitch  = -0.10f;  // slightly looking down (Y points down in SH3)
+
+// Verified SH3 PC (sh3.exe) global addresses
+constexpr uint32_t kSh3PlayerPtrAddr       = 0x0712C100u;  // float* (pos[0..2], yaw=[5], hp=+0x180)
+constexpr uint32_t kSh3PlayerDtAddr        = 0x0712C108u;  // float
+constexpr uint32_t kSh3HeadingRefAddr      = 0x0712C12Cu;  // float[2]
+constexpr uint32_t kSh3HeadingSlotAddr     = 0x0712C134u;  // uint8_t[2]
+constexpr uint32_t kSh3LockedTargetAddr    = 0x0712C5A8u;  // int32_t
+constexpr uint32_t kSh3AimingAddr          = 0x0712C650u;  // uint8_t
+constexpr uint32_t kSh3ProjDistAddr        = 0x0712C720u;  // float
+constexpr uint32_t kSh3CameraModeAddr      = 0x0712C750u;  // int32_t
+constexpr uint32_t kSh3CameraFlagsAddr     = 0x0711A608u;  // uint32_t
+constexpr uint32_t kSh3RenderModeAddr      = 0x0081FAB5u;  // uint8_t
+constexpr uint32_t kSh3EventIdAddr         = 0x00BA9768u;  // int32_t
+constexpr uint32_t kSh3PauseActiveAddr     = 0x00BCC218u;  // uint8_t
+constexpr uint32_t kSh3AimCandidatesAddr   = 0x0089E3C8u;  // AimCandidate[20], stride 20 bytes
+constexpr uint32_t kSh3AimCandidateCntAddr = 0x0089E558u;  // int32_t (count = 20 - val)
+
+struct Sh3OtsCameraState {
+    bool  player_ticked    = false;
+    bool  active           = false;
+    bool  have_orbit       = false;
+    bool  prev_l2          = false;
+    int   inactive_frames  = 1000;
+    float yaw              = 0.0f;
+    float pitch            = kSh3RestPitch;
+    float current_dist     = 0.0f;
+    float current_shoulder = 0.0f;
+    float current_height   = 0.0f;
+    float current_zoom     = 1.0f;
+    float collision_dist   = 0.0f;
+    float recentre_time    = 0.0f;
+    float forward_x        = 0.0f;
+    float forward_z        = 1.0f;
+    float game_projection  = 448.0f;
+    float last_px          = 0.0f;
+    float last_pz          = 0.0f;
+    uint32_t scratch_va    = 0u;
+};
+Sh3OtsCameraState g_sh3_ots;
+
+inline float Sh3ReadF32(uint32_t va) {
+    return BitsFloat(kernel::R32(va));
+}
+inline void Sh3WriteF32(uint32_t va, float v) {
+    kernel::W32(va, FloatBits(v));
+}
+inline uint8_t Sh3ReadU8(uint32_t va) {
+    return *static_cast<const uint8_t*>(kernel::HostPtr(va));
+}
+inline void Sh3WriteU8(uint32_t va, uint8_t v) {
+    *static_cast<uint8_t*>(kernel::HostPtr(va)) = v;
+}
+inline float Sh3WrapAngle(float a) {
+    while (a >  kSh3Pi) a -= 2.0f * kSh3Pi;
+    while (a < -kSh3Pi) a += 2.0f * kSh3Pi;
+    return a;
+}
+inline float Sh3Approach(float current, float target, float rate, float dt) {
+    return target + (current - target) * std::exp(-rate * dt);
+}
+
+inline uint32_t Sh3GetPlayerVa() {
+    if (!mem::IsCommitted(kSh3PlayerPtrAddr)) return 0u;
+    uint32_t p = kernel::R32(kSh3PlayerPtrAddr);
+    if (!p || !mem::IsCommitted(p + 0x184u)) return 0u;
+    return p;
+}
+
+inline bool Sh3EnsureScratch() {
+    if (!g_sh3_ots.scratch_va) {
+        g_sh3_ots.scratch_va = mem::AllocSystem(256u);
+    }
+    return g_sh3_ots.scratch_va != 0u;
+}
+
+// Call SH3's cdecl SetCameraMatrix(0, matrix) on a safe isolated guest stack copy
+void Sh3CallSetCameraMatrix(const X86Context& parent_ctx, uint8_t* base, const float matrix[16]) {
+    if (!Sh3EnsureScratch()) return;
+    uint32_t mat_va = g_sh3_ots.scratch_va;  // +0x00 (64 bytes)
+    std::memcpy(base + mat_va, matrix, 64);
+
+    X86Context c = parent_ctx;
+    c.esp = (parent_ctx.esp - 64u) & ~15u;
+    kernel::W32(c.esp + 0u, 0xDEADC0DEu);
+    kernel::W32(c.esp + 4u, 0u);
+    kernel::W32(c.esp + 8u, mat_va);
+    __imp__sub_004718B0(c, base);
+}
+
+// Call SH3's cdecl SetProjection(h) on a safe isolated guest stack copy
+void Sh3CallSetProjection(const X86Context& parent_ctx, uint8_t* base, float h) {
+    if (!std::isfinite(h) || h < 50.0f || h > 5000.0f) return;
+    X86Context c = parent_ctx;
+    c.esp = (parent_ctx.esp - 64u) & ~15u;
+    kernel::W32(c.esp + 0u, 0xDEADC0DEu);
+    kernel::W32(c.esp + 4u, FloatBits(h));
+    __imp__sub_004A0F20(c, base);
+}
+
+// Distance along from->to that is free of walls [0..1] via SH3's native SegmentQuery (mask 0x103E)
+float Sh3FreeFraction(const X86Context& parent_ctx, uint8_t* base, const float from[3], const float to[3]) {
+    if (!Sh3EnsureScratch()) return 1.0f;
+    uint32_t res_va  = g_sh3_ots.scratch_va + 0x40u;  // 40 bytes (int[10])
+    uint32_t from_va = g_sh3_ots.scratch_va + 0x70u;  // 16 bytes (float[4])
+    uint32_t to_va   = g_sh3_ots.scratch_va + 0x80u;  // 16 bytes (float[4])
+
+    std::memset(base + res_va, 0, 40);
+    float a[4] = { from[0], from[1], from[2], 1.0f };
+    float b[4] = { to[0],   to[1],   to[2],   1.0f };
+    std::memcpy(base + from_va, a, 16);
+    std::memcpy(base + to_va,   b, 16);
+
+    X86Context c = parent_ctx;
+    c.esp = (parent_ctx.esp - 64u) & ~15u;
+    kernel::W32(c.esp + 0u,  0xDEADC0DEu);
+    kernel::W32(c.esp + 4u,  res_va);
+    kernel::W32(c.esp + 8u,  0u);        // ignore = nullptr
+    kernel::W32(c.esp + 12u, from_va);
+    kernel::W32(c.esp + 16u, to_va);
+    kernel::W32(c.esp + 20u, 0x103Eu);   // camera collision mask
+    __imp__sub_004B1A10(c, base);
+
+    if (kernel::R32(res_va) == 0u) return 1.0f;
+    float hit[3];
+    std::memcpy(hit, base + res_va + 4u, 12);
+    float dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 1.0f) return 1.0f;
+    float hx = hit[0] - a[0], hy = hit[1] - a[1], hz = hit[2] - a[2];
+    return std::clamp(std::sqrt(hx * hx + hy * hy + hz * hz) / len, 0.0f, 1.0f);
+}
+
+bool Sh3CanRunOts() {
+    if (!g_sh3_ots.player_ticked) return false;
+    if (br::config::Current().camera_mode != 1u) return false;
+    uint32_t player = Sh3GetPlayerVa();
+    if (!player) return false;
+    if (!mem::IsCommitted(kSh3CameraModeAddr) || !mem::IsCommitted(kSh3CameraFlagsAddr) ||
+        !mem::IsCommitted(kSh3RenderModeAddr) || !mem::IsCommitted(kSh3EventIdAddr) ||
+        !mem::IsCommitted(kSh3PauseActiveAddr)) {
+        return false;
+    }
+    int32_t  cam_mode   = static_cast<int32_t>(kernel::R32(kSh3CameraModeAddr));
+    uint32_t cam_flags  = kernel::R32(kSh3CameraFlagsAddr);
+    uint8_t  render_mod = Sh3ReadU8(kSh3RenderModeAddr);
+    int32_t  event_id   = static_cast<int32_t>(kernel::R32(kSh3EventIdAddr));
+    uint8_t  paused     = Sh3ReadU8(kSh3PauseActiveAddr);
+    if (cam_mode != 0 || (cam_flags & 3u) != 0u || render_mod == 2u || event_id != -1 || paused != 0u) {
+        return false;
+    }
+    float hp = Sh3ReadF32(player + 0x180u);
+    if (!std::isfinite(hp) || hp <= 0.0f) return false;
+    return true;
+}
+
+void Sh3BuildCameraMatrix(float pitch, float yaw, const float eye[3], float m[16]) {
+    float sy = std::sin(yaw), cy = std::cos(yaw);
+    float sp = std::sin(pitch), cp = std::cos(pitch);
+    const float rows[16] = {
+        cy,       0.0f, -sy,      0.0f,
+        sy * sp,  cp,    cy * sp, 0.0f,
+        sy * cp, -sp,    cy * cp, 0.0f,
+        eye[0],   eye[1], eye[2], 1.0f,
+    };
+    std::memcpy(m, rows, sizeof(rows));
+}
+
+void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
+    bool run = Sh3CanRunOts();
+    g_sh3_ots.player_ticked = false;
+
+    if (!run) {
+        if (g_sh3_ots.active) {
+            Sh3CallSetProjection(ctx, base, g_sh3_ots.game_projection);
+        }
+        g_sh3_ots.active = false;
+        g_sh3_ots.prev_l2 = false;
+        ++g_sh3_ots.inactive_frames;
+        // Re-enable touch swipe -> Right Stick when in Classic mode or native Search View
+        br::pad::SetSwipeToRightStick(true);
+        return;
+    }
+
+    uint32_t player = Sh3GetPlayerVa();
+    if (!player) return;
+
+    float px = Sh3ReadF32(player + 0x00u);
+    float py = Sh3ReadF32(player + 0x04u);
+    float pz = Sh3ReadF32(player + 0x08u);
+    float player_yaw = Sh3ReadF32(player + 0x14u);  // player[5]
+    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) || !std::isfinite(player_yaw)) {
+        return;
+    }
+
+    // Route right-screen touch swipe exclusively to our OTS camera (not DirectInput Right Stick)
+    br::pad::SetSwipeToRightStick(false);
+
+    float dt = mem::IsCommitted(kSh3PlayerDtAddr) ? std::clamp(Sh3ReadF32(kSh3PlayerDtAddr), 0.0f, 0.1f) : (1.0f / 60.0f);
+    if (dt < 0.0005f) {
+        dt = g_sh3_custom_dt_valid ? g_sh3_last_dt_sec : (1.0f / 60.0f);
+    }
+    bool aiming = mem::IsCommitted(kSh3AimingAddr) && (Sh3ReadU8(kSh3AimingAddr) != 0u);
+
+    // Coming back from cutscene, pause, or doorway teleport: smoothly reset behind Heather
+    float jump = std::hypot(px - g_sh3_ots.last_px, pz - g_sh3_ots.last_pz);
+    if (!g_sh3_ots.have_orbit || g_sh3_ots.inactive_frames > 30 || jump > 1500.0f) {
+        g_sh3_ots.yaw = Sh3WrapAngle(player_yaw);
+        g_sh3_ots.pitch = kSh3RestPitch;
+        g_sh3_ots.have_orbit = true;
+        g_sh3_ots.collision_dist = 0.0f;
+        g_sh3_ots.recentre_time = 0.0f;
+    }
+    g_sh3_ots.inactive_frames = 0;
+    g_sh3_ots.last_px = px;
+    g_sh3_ots.last_pz = pz;
+
+    // Consume right-side touch swipe & gamepad right stick + L2 recenter
+    float drag_dx = 0.0f, drag_dy = 0.0f, rx = 0.0f, ry = 0.0f;
+    bool l2_held = false;
+    br::pad::ConsumeCameraInput(drag_dx, drag_dy, rx, ry, l2_held);
+
+    constexpr float kTouchYawSens    = 0.0048f;
+    constexpr float kTouchPitchSens  = 0.0038f;
+    constexpr float kStickYawSpeed   = 2.40f;
+    constexpr float kStickPitchSpeed = 1.75f;
+    float sx = rx * std::fabs(rx);
+    float sy = ry * std::fabs(ry);
+
+    // SH3 convention: +yaw turns RIGHT, +pitch looks UP (because world Y points DOWN)
+    g_sh3_ots.yaw   = Sh3WrapAngle(g_sh3_ots.yaw + drag_dx * kTouchYawSens + sx * kStickYawSpeed * dt);
+    g_sh3_ots.pitch = std::clamp(g_sh3_ots.pitch - drag_dy * kTouchPitchSens + sy * kStickPitchSpeed * dt, -0.85f, 0.95f);
+
+    // L2 press smoothly recenters camera behind Heather (unless user is actively swiping)
+    if (l2_held && !g_sh3_ots.prev_l2) {
+        g_sh3_ots.recentre_time = 0.25f;
+    }
+    g_sh3_ots.prev_l2 = l2_held;
+    if (std::fabs(drag_dx) > 0.5f || std::fabs(rx) > 0.1f) {
+        g_sh3_ots.recentre_time = 0.0f;
+    }
+    if (g_sh3_ots.recentre_time > 0.0f) {
+        float t = std::min(1.0f, dt / g_sh3_ots.recentre_time);
+        g_sh3_ots.yaw = Sh3WrapAngle(g_sh3_ots.yaw + Sh3WrapAngle(player_yaw - g_sh3_ots.yaw) * t);
+        g_sh3_ots.pitch += (kSh3RestPitch - g_sh3_ots.pitch) * t;
+        g_sh3_ots.recentre_time = std::max(0.0f, g_sh3_ots.recentre_time - dt);
+    }
+
+    // Over-the-shoulder framing (tightens smoothly when aiming with R2)
+    float target_dist     = (aiming ? 1.00f : 1.75f) * kSh3Metre;
+    float target_shoulder = (aiming ? 0.48f : 0.38f) * kSh3Metre;
+    float target_height   = (aiming ? 1.45f : 1.50f) * kSh3Metre;
+
+    // SH3 native vertical FOV is 2*atan(224/448) = 53.13 deg; default OTS is 60 deg (50 deg aiming)
+    const uint32_t cfg_fov = br::config::Current().camera_fov;
+    float base_fov_deg = (cfg_fov > 0u) ? std::clamp(float(cfg_fov), 45.0f, 95.0f) : 60.0f;
+    float fov_deg = std::max(35.0f, base_fov_deg - (aiming ? 10.0f : 0.0f));
+    float vertical_rad = fov_deg * (kSh3Pi / 180.0f);
+    float target_zoom = 0.5f / std::tan(vertical_rad * 0.5f);
+
+    if (g_sh3_ots.current_dist <= 0.0f) {
+        g_sh3_ots.current_dist     = target_dist;
+        g_sh3_ots.current_shoulder = target_shoulder;
+        g_sh3_ots.current_height   = target_height;
+        g_sh3_ots.current_zoom     = target_zoom;
+    }
+    g_sh3_ots.current_dist     = Sh3Approach(g_sh3_ots.current_dist,     target_dist,     8.0f, dt);
+    g_sh3_ots.current_shoulder = Sh3Approach(g_sh3_ots.current_shoulder, target_shoulder, 8.0f, dt);
+    g_sh3_ots.current_height   = Sh3Approach(g_sh3_ots.current_height,   target_height,   8.0f, dt);
+    g_sh3_ots.current_zoom     = Sh3Approach(g_sh3_ots.current_zoom,     target_zoom,     8.0f, dt);
+
+    float sin_y = std::sin(g_sh3_ots.yaw),   cos_y = std::cos(g_sh3_ots.yaw);
+    float sin_p = std::sin(g_sh3_ots.pitch), cos_p = std::cos(g_sh3_ots.pitch);
+    float forward[3] = { sin_y * cos_p, -sin_p, cos_y * cos_p };
+    float right[3]   = { cos_y, 0.0f, -sin_y };
+    g_sh3_ots.forward_x = sin_y;
+    g_sh3_ots.forward_z = cos_y;
+
+    // Shoulder pivot above Heather's right shoulder (fades slightly when looking steeply up/down)
+    float centre[3] = { px, py - g_sh3_ots.current_height, pz };
+    float shoulder_amt = g_sh3_ots.current_shoulder * (0.6f + 0.4f * cos_p);
+    float shoulder[3] = {
+        centre[0] + right[0] * shoulder_amt,
+        centre[1],
+        centre[2] + right[2] * shoulder_amt
+    };
+
+    // Keep the shoulder pivot itself outside nearby walls
+    float shoulder_free = Sh3FreeFraction(ctx, base, centre, shoulder);
+    if (shoulder_free < 1.0f) {
+        float keep = std::max(0.0f, shoulder_free - 0.15f);
+        for (int i = 0; i < 3; ++i) {
+            shoulder[i] = centre[i] + (shoulder[i] - centre[i]) * keep;
+        }
+    }
+
+    float desired[3] = {
+        shoulder[0] - forward[0] * g_sh3_ots.current_dist,
+        shoulder[1] - forward[1] * g_sh3_ots.current_dist,
+        shoulder[2] - forward[2] * g_sh3_ots.current_dist
+    };
+
+    // 5-ray bundle wall collision using SH3's native SegmentQuery
+    constexpr float kRadius = 0.12f * kSh3Metre;
+    constexpr float kOffsets[5][2] = {
+        { 0.0f, 0.0f }, { kRadius, 0.0f }, { -kRadius, 0.0f }, { 0.0f, kRadius }, { 0.0f, -kRadius }
+    };
+    float frac = 1.0f;
+    for (const auto& off : kOffsets) {
+        float a[3], b[3];
+        for (int i = 0; i < 3; ++i) {
+            float side = right[i] * off[0] + (i == 1 ? off[1] : 0.0f);
+            a[i] = shoulder[i] + side * 0.25f;
+            b[i] = desired[i] + side;
+        }
+        frac = std::min(frac, Sh3FreeFraction(ctx, base, a, b));
+    }
+
+    float allowed = std::max(0.15f * kSh3Metre, frac * g_sh3_ots.current_dist - 0.10f * kSh3Metre);
+    if (g_sh3_ots.collision_dist <= 0.0f || allowed < g_sh3_ots.collision_dist) {
+        g_sh3_ots.collision_dist = allowed;  // pull in immediately to never clip behind walls
+    } else {
+        g_sh3_ots.collision_dist = Sh3Approach(g_sh3_ots.collision_dist, allowed, 4.0f, dt);  // ease back out smoothly
+    }
+    float dist = std::min(g_sh3_ots.collision_dist, g_sh3_ots.current_dist);
+
+    float eye[3] = {
+        shoulder[0] - forward[0] * dist,
+        shoulder[1] - forward[1] * dist,
+        shoulder[2] - forward[2] * dist
+    };
+
+    float matrix[16];
+    Sh3BuildCameraMatrix(g_sh3_ots.pitch, g_sh3_ots.yaw, eye, matrix);
+    Sh3CallSetCameraMatrix(ctx, base, matrix);
+
+    if (!g_sh3_ots.active) {
+        float cur_proj = mem::IsCommitted(kSh3ProjDistAddr) ? Sh3ReadF32(kSh3ProjDistAddr) : 448.0f;
+        g_sh3_ots.game_projection = (std::isfinite(cur_proj) && cur_proj >= 100.0f && cur_proj <= 4000.0f)
+            ? cur_proj : 448.0f;
+    }
+    Sh3CallSetProjection(ctx, base, g_sh3_ots.game_projection * g_sh3_ots.current_zoom);
+    g_sh3_ots.active = true;
+}
+
+}  // namespace
+
+// Track when Heather's player update runs (gates OTS camera to active gameplay only)
+X86_FUNC(sub_004A17C0) {
+    __imp__sub_004A17C0(ctx, base);
+    g_sh3_ots.player_ticked = true;
+}
+
+// Camera commit hook: when called from cameraTail (0x00471860 -> ret 0x0047186A),
+// apply our OTS camera matrix & projection right before SH3 builds the final view matrix.
+X86_FUNC(sub_004A0BD0) {
+    uint32_t ret_va = X86_MEM32(ctx.esp);
+    if (ret_va == 0x0047186Au) {
+        Sh3UpdateOtsCamera(ctx, base);
+    }
+    __imp__sub_004A0BD0(ctx, base);
+}
+
+// Force camera-relative ("2D") controls while Free TPP OTS camera is active
+X86_FUNC(sub_0060CC90) {
+    if (g_sh3_ots.active) {
+        ctx.eax = (ctx.eax & 0xFFFFFF00u) | 1u;
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_0060CC90(ctx, base);
+}
+
+// Prevent fixed-camera cut latching inside sub_004D3A50 (2D movement heading) while OTS is active
+X86_FUNC(sub_00472E40) {
+    uint32_t ret_va = X86_MEM32(ctx.esp);
+    if (g_sh3_ots.active && (ret_va == 0x004D3ACBu || ret_va == 0x004D3B80u)) {
+        Sh3WriteF32(kSh3HeadingRefAddr + 0u, g_sh3_ots.yaw);
+        Sh3WriteF32(kSh3HeadingRefAddr + 4u, g_sh3_ots.yaw);
+        Sh3WriteU8(kSh3HeadingSlotAddr + 1u, 0u);
+        ctx.eax = 0u;
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_00472E40(ctx, base);
+}
+
+// Supply OTS camera yaw as 2D movement heading reference inside sub_004D3A50
+X86_FUNC(sub_0060BAF0) {
+    uint32_t ret_va = X86_MEM32(ctx.esp);
+    if (g_sh3_ots.active && (ret_va == 0x004D3AA8u || ret_va == 0x004D3BBDu)) {
+        Sh3WriteF32(kSh3HeadingRefAddr + 0u, g_sh3_ots.yaw);
+        Sh3WriteF32(kSh3HeadingRefAddr + 4u, g_sh3_ots.yaw);
+        Sh3WriteU8(kSh3HeadingSlotAddr + 1u, 0u);
+        x87_push(ctx, static_cast<double>(g_sh3_ots.yaw));
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_0060BAF0(ctx, base);
+}
+
+// Auto-aim priority: when OTS is active, prefer the enemy closest to the center of the screen
+X86_FUNC(sub_0046EEA0) {
+    if (!g_sh3_ots.active || !mem::IsCommitted(kSh3AimCandidateCntAddr) || !mem::IsCommitted(kSh3AimCandidatesAddr + 400u)) {
+        __imp__sub_0046EEA0(ctx, base);
+        return;
+    }
+    int32_t raw_cnt = static_cast<int32_t>(kernel::R32(kSh3AimCandidateCntAddr));
+    int count = std::clamp(20 - raw_cnt, 0, 20);
+    uint32_t player_va = X86_MEM32(ctx.esp + 4u);
+    if (count <= 1 || !player_va || !mem::IsCommitted(player_va + 12u)) {
+        __imp__sub_0046EEA0(ctx, base);
+        return;
+    }
+
+    float px = Sh3ReadF32(player_va + 0u);
+    float pz = Sh3ReadF32(player_va + 8u);
+    struct AimCandidate { uint8_t data[20]; };
+    std::array<AimCandidate, 20> saved{};
+    std::memcpy(saved.data(), base + kSh3AimCandidatesAddr, static_cast<size_t>(count) * sizeof(AimCandidate));
+
+    std::array<std::pair<float, int>, 20> order{};
+    for (int i = 0; i < count; ++i) {
+        float key = 1000.0f + float(i);
+        uint32_t obj_va = 0u;
+        int32_t status = 0;
+        std::memcpy(&obj_va, saved[i].data + 0, 4);
+        std::memcpy(&status, saved[i].data + 4, 4);
+        if (obj_va && status == 1 && mem::IsCommitted(obj_va + 12u)) {
+            float ox = Sh3ReadF32(obj_va + 0u);
+            float oz = Sh3ReadF32(obj_va + 8u);
+            float dx = ox - px, dz = oz - pz;
+            float len = std::sqrt(dx * dx + dz * dz);
+            if (len > 1.0f) {
+                float dot = std::clamp((dx * g_sh3_ots.forward_x + dz * g_sh3_ots.forward_z) / len, -1.0f, 1.0f);
+                float angle = std::acos(dot);
+                if (angle < 0.45f) key = angle;
+            }
+        }
+        order[i] = { key, i };
+    }
+    std::stable_sort(order.begin(), order.begin() + count,
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (int i = 0; i < count; ++i) {
+        std::memcpy(base + kSh3AimCandidatesAddr + static_cast<uint32_t>(i) * 20u,
+                    saved[order[i].second].data, 20);
+    }
+
+    __imp__sub_0046EEA0(ctx, base);
+
+    std::memcpy(base + kSh3AimCandidatesAddr, saved.data(), static_cast<size_t>(count) * sizeof(AimCandidate));
+}
+
+// Aiming facing: when OTS is active and aiming with no locked target, smoothly turn Heather toward camera forward
+X86_FUNC(sub_004D4700) {
+    uint32_t player = Sh3GetPlayerVa();
+    bool aiming = mem::IsCommitted(kSh3AimingAddr) && (Sh3ReadU8(kSh3AimingAddr) != 0u);
+    int32_t locked = mem::IsCommitted(kSh3LockedTargetAddr)
+        ? static_cast<int32_t>(kernel::R32(kSh3LockedTargetAddr)) : 0;
+    if (g_sh3_ots.active && player && aiming && locked == 0) {
+        float target = std::atan2(g_sh3_ots.forward_x, g_sh3_ots.forward_z);
+        float dt = mem::IsCommitted(kSh3PlayerDtAddr)
+            ? std::clamp(Sh3ReadF32(kSh3PlayerDtAddr), 0.0f, 0.1f) : (1.0f / 60.0f);
+        float cur_yaw = Sh3ReadF32(player + 0x14u);
+        float delta = Sh3WrapAngle(target - cur_yaw);
+        float step = delta * std::min(1.0f, 15.0f * dt);
+        float next_yaw = Sh3WrapAngle(std::fabs(delta) < 0.01f ? target : cur_yaw + step);
+        Sh3WriteF32(player + 0x14u, next_yaw);
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_004D4700(ctx, base);
+}
+
 namespace app {
 
 uint32_t ConsoleLanguage() {
@@ -467,13 +968,15 @@ const GameInfo kGame = {
     []() {
         br::config::Load();
         br::perf::JoinThread();
-        // Route right-side touch swipe to Right Stick (lZ/lRz) for smooth Search View / camera pan
-        br::pad::SetSwipeToRightStick(true);
-        LOGI("game: Silent Hill 3 (PC Native Vulkan) initialized [lang=%u, scale=%u%%, fps=%u, aspect=%u]",
+        // When Free TPP OTS camera is enabled, swipe drives OTS look directly; in Classic mode, swipe pans Right Stick
+        br::pad::SetSwipeToRightStick(br::config::Current().camera_mode != 1u);
+        LOGI("game: Silent Hill 3 (PC Native Vulkan) initialized [lang=%u, scale=%u%%, fps=%u, aspect=%u, cam=%u, fov=%u]",
              br::config::Current().console_language,
              br::config::Current().render_scale,
              br::config::Current().fps_limit,
-             br::config::Current().aspect_mode);
+             br::config::Current().aspect_mode,
+             br::config::Current().camera_mode,
+             br::config::Current().camera_fov);
     },
     nullptr,  // update_config
     nullptr,  // on_frame
