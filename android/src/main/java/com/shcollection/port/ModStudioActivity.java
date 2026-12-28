@@ -17,6 +17,7 @@ public final class ModStudioActivity extends Activity {
     private GLSurfaceView surface;
     private TextView status, picker;
     private File cache, source;
+    private boolean heather;
     private TextView apply, export, reset;
     private float lastX;
     private boolean active;
@@ -51,7 +52,8 @@ public final class ModStudioActivity extends Activity {
         super.onCreate(state);
         String game=getIntent().getStringExtra("game");
         if (!"sh2".equals(game) && !"sh3".equals(game) && !"sh4".equals(game)) { finish(); return; }
-        cache=new File(getFilesDir(),game+"-studio.rig");
+        heather="sh3".equals(game);
+        cache=new File(getFilesDir(),heather?"sh3-heather.mod":game+"-studio.rig");
         source=new File(getFilesDir(),game+"-studio.glb");
         String target="sh2".equals(game)?"James":"sh3".equals(game)?"Heather":"Henry";
         LinearLayout root=new LinearLayout(this); root.setBackgroundColor(0xff0d111b);
@@ -97,9 +99,9 @@ public final class ModStudioActivity extends Activity {
             preview.skeleton=!preview.skeleton;
             ((TextView)v).setText(preview.skeleton?"Skeleton · On":"Skeleton · Off"); surface.requestRender();
         });
-        apply=label(box,"Enable in-game mesh test",v->saveRig());
-        reset=label(box,"Disable mesh test",v->{
-            status.setText(!cache.exists() || cache.delete()?"Mesh test off · next launch":"Cannot disable test");
+        apply=label(box,heather?"Apply Heather · Experimental":"Enable in-game mesh test",v->saveRig());
+        reset=label(box,heather?"Restore Original":"Disable mesh test",v->{
+            status.setText(!cache.exists() || cache.delete()?"Original model · next launch":"Cannot disable test");
             controls(true);
         });
         export=label(box,"Export original GLB",v->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -107,7 +109,7 @@ public final class ModStudioActivity extends Activity {
                 .putExtra(Intent.EXTRA_TITLE,game+"-mod.glb"),2));
         controls(true);
         label(box,"Back",v->finish()); setContentView(root);
-        if (source.isFile() || cache.isFile()) load(null);
+        if (source.isFile() || (!heather && cache.isFile())) load(null);
     }
 
     private void controls(boolean ready) {
@@ -150,6 +152,47 @@ public final class ModStudioActivity extends Activity {
         });
     }
 
+    private void writeHeather(StudioRig rig,OutputStream out) throws IOException {
+        File exe=ProjectStorage.findSh3PcExe(this);
+        if (exe==null) throw new IOException("Missing SH3");
+        int[] pixels=new int[512*512];
+        float[] uv=new float[rig.vertices.length/3];
+        android.graphics.Bitmap atlas=android.graphics.Bitmap.createBitmap(512,512,android.graphics.Bitmap.Config.ARGB_8888);
+        try {
+            android.graphics.Canvas canvas=new android.graphics.Canvas(atlas);
+            canvas.drawColor(0xffbec7d0);
+            int cols=rig.images.size()<2?1:rig.images.size()<=4?2:3, tile=512/cols;
+            for (int i=0;i<rig.images.size();i++) {
+                byte[] data=rig.images.get(i);
+                android.graphics.BitmapFactory.Options opt=new android.graphics.BitmapFactory.Options();
+                opt.inJustDecodeBounds=true;
+                android.graphics.BitmapFactory.decodeByteArray(data,0,data.length,opt);
+                int size=Math.max(opt.outWidth,opt.outHeight);
+                if (size<=0 || size>8192) continue;
+                opt.inJustDecodeBounds=false; opt.inSampleSize=1;
+                while (size>tile*opt.inSampleSize) opt.inSampleSize*=2;
+                android.graphics.Bitmap map=android.graphics.BitmapFactory.decodeByteArray(data,0,data.length,opt);
+                if (map==null) continue;
+                int x=i%cols*tile,y=i/cols*tile;
+                try { canvas.drawBitmap(map,null,new android.graphics.Rect(x,y,x+tile,y+tile),null); }
+                finally { map.recycle(); }
+            }
+            atlas.getPixels(pixels,0,512,0,0,512,512);
+            for (int[] batch:rig.batches) {
+                int slot=batch[2]; if (slot<0) continue;
+                for (int i=batch[0];i<batch[0]+batch[1];i++) {
+                    int v=rig.indices[i]*2;
+                    for (int k=0;k<2;k++) {
+                        float f=rig.uv[v+k];
+                        if (f<0 || f>1) f-=(float)Math.floor(f);
+                        uv[v+k]=((k==0?slot%cols:slot/cols)*tile+.5f+f*(tile-1))/512f;
+                    }
+                }
+            }
+        } finally { atlas.recycle(); }
+        StudioHeather.write(new File(exe.getParentFile(),"data/chrpl.arc"),rig,uv,pixels,out);
+    }
+
     private void saveRig() {
         StudioRig rig=preview.model;
         if (rig==null) return;
@@ -158,11 +201,11 @@ public final class ModStudioActivity extends Activity {
             try {
                 File tmp=File.createTempFile("rig-",".tmp",getFilesDir());
                 try {
-                    try (DataOutputStream out=new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))) { rig.save(out); }
+                    try (DataOutputStream out=new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))) { if (heather) writeHeather(rig,out); else rig.save(out); }
                     if (Thread.currentThread().isInterrupted() || !tmp.renameTo(cache)) throw new IOException();
                 } finally { tmp.delete(); }
-                done("Next launch: System → Mod Studio\nManual mesh test · no textures");
-            } catch (IOException e) { done("Cannot enable mesh test"); }
+                done(heather?"Heather mod ready · restart SH3":"Next launch: System → Mod Studio\nManual mesh test · no textures");
+            } catch (IOException | RuntimeException e) { done(heather?"Cannot apply · check SH3 archive and model":"Cannot enable mesh test"); }
         });
     }
 
@@ -175,7 +218,7 @@ public final class ModStudioActivity extends Activity {
                     if (isDestroyed() || isFinishing()) return;
                     preview.model=r; preview.zoom=1; preview.yaw=0;
                     done(r.indices.length/3+" tris · "+r.images.size()+" maps\n"+(r.mapped-r.inferred)+" named · "+r.inferred+" inferred · "+(r.vertices.length/6-r.mapped)+" auto"+
-                            (uri!=null && cache.exists()?"\nEnable to replace previous test":""));
+                            (uri!=null && cache.exists()?"\nApply to replace previous mod":""));
                     refresh();
                 });
             } catch (Exception | StackOverflowError e) { done("Use one GLB or a ZIP with one GLB · 48 MiB unpacked max"); }

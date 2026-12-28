@@ -17,6 +17,10 @@
 #include <vector>
 
 #include "core/log.h"
+#ifdef SH_GAME_SH3_PC
+#include "core/storage.h"
+#include "games/sh3_pc/heather_overlay.h"
+#endif
 #include "kernel/memory.h"
 
 namespace fs = std::filesystem;
@@ -717,6 +721,10 @@ WIN32_STDCALL(ReadFile, 5) {
         std::fseek(h->fp, long(off), SEEK_SET);
     }
     size_t got = std::fread(HostPtr(buf), 1, n, h->fp);
+#ifdef SH_GAME_SH3_PC
+    if (got && h->path.ends_with("/chrpl.arc"))
+        br::heather::Overlay(h->fp, HostPtr(buf), got);
+#endif
     if (n && h->path.find("/savedata/data.") != std::string::npos)
         LOG_FIRST(32, "win32: save read %s %zu/%u", h->path.c_str(), got, n);
     if (out_read && mem::IsCommitted(out_read)) W32(out_read, uint32_t(got));
@@ -908,7 +916,10 @@ WIN32_STDCALL(MapViewOfFile, 5) {
     if (!h->path.empty()) {
         if (FILE* fp = std::fopen(h->path.c_str(), "rb")) {
             std::fseek(fp, long(a[3]), SEEK_SET);
-            std::fread(HostPtr(va), 1, sz, fp);
+            [[maybe_unused]] size_t got = std::fread(HostPtr(va), 1, sz, fp);
+#ifdef SH_GAME_SH3_PC
+            if (got && h->path.ends_with("/chrpl.arc")) br::heather::Overlay(fp, HostPtr(va), got);
+#endif
             std::fclose(fp);
         }
     }
