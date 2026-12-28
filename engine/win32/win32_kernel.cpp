@@ -1327,71 +1327,98 @@ struct MmTimer {
     uint32_t cb_va = 0;
     uint32_t user_arg = 0;
     uint32_t flags = 0;
-    std::atomic<bool> stop{false};
+    std::chrono::steady_clock::time_point due{};
 };
 std::mutex g_timer_lock;
-std::unordered_map<uint32_t, std::shared_ptr<MmTimer>> g_timers;
+std::condition_variable g_timer_cv;
+std::unordered_map<uint32_t, MmTimer> g_timers;
 uint32_t g_next_timer_id = 1;
+bool g_timer_thread_started = false;
 
-static void TimerWorkerThunk(X86Context& ctx, uint8_t*) {
-    uint32_t id = R32(ctx.esp + 4u);
-    std::shared_ptr<MmTimer> tm;
-    {
-        std::lock_guard<std::mutex> lk(g_timer_lock);
-        auto it = g_timers.find(id);
-        if (it != g_timers.end()) tm = it->second;
-    }
-    if (!tm) {
-        kernel::Return(ctx, 0u, 1);
-        return;
-    }
-    const bool periodic = (tm->flags & 1u) != 0;
-    const uint32_t cb_type = tm->flags & 0x30u;  // 0x00=FUNCTION, 0x10=EVENT_SET, 0x20=EVENT_PULSE
-    auto next_tick = std::chrono::steady_clock::now();
-    const auto period = std::chrono::milliseconds(std::max<uint32_t>(tm->delay_ms, 1u));
-    while (!tm->stop.load(std::memory_order_relaxed)) {
-        next_tick += period;
-        std::this_thread::sleep_until(next_tick);
-        if (tm->stop.load(std::memory_order_relaxed)) break;
-        if (cb_type == 0x10u || cb_type == 0x20u) {
-            SignalEventHandle(tm->cb_va);
-        } else if (tm->cb_va) {
-            kernel::CallGuest(ctx, tm->cb_va, {tm->id, 0u, tm->user_arg, 0u, 0u});
+static void TimerDispatcherThunk(X86Context& ctx, uint8_t*) {
+    for (;;) {
+        std::vector<MmTimer> fired;
+        {
+            std::unique_lock<std::mutex> lk(g_timer_lock);
+            if (g_timers.empty()) {
+                g_timer_cv.wait(lk, [] { return !g_timers.empty(); });
+            }
+            auto now = std::chrono::steady_clock::now();
+            auto earliest = now + std::chrono::seconds(60);
+            for (const auto& [id, tm] : g_timers) {
+                if (tm.due < earliest) earliest = tm.due;
+            }
+            if (earliest > now) {
+                g_timer_cv.wait_until(lk, earliest);
+                now = std::chrono::steady_clock::now();
+            }
+            for (auto it = g_timers.begin(); it != g_timers.end();) {
+                if (it->second.due <= now) {
+                    fired.push_back(it->second);
+                    if (it->second.flags & 1u) {  // TIME_PERIODIC
+                        auto period = std::chrono::milliseconds(std::max<uint32_t>(it->second.delay_ms, 1u));
+                        it->second.due += period;
+                        if (it->second.due <= now) it->second.due = now + period;
+                        ++it;
+                    } else {  // TIME_ONESHOT
+                        it = g_timers.erase(it);
+                    }
+                } else {
+                    ++it;
+                }
+            }
         }
-        if (!periodic) break;
+        // Invoke callbacks outside g_timer_lock so one-shot callbacks (like SH3's 60 Hz timer)
+        // can re-arm timeSetEvent or call timeKillEvent without deadlocking or leaking guest stacks.
+        for (const auto& tm : fired) {
+            const uint32_t cb_type = tm.flags & 0x30u;  // 0x00=FUNCTION, 0x10=EVENT_SET, 0x20=EVENT_PULSE
+            if (cb_type == 0x10u || cb_type == 0x20u) {
+                SignalEventHandle(tm.cb_va);
+            } else if (tm.cb_va) {
+                kernel::CallGuest(ctx, tm.cb_va, {tm.id, 0u, tm.user_arg, 0u, 0u});
+            }
+        }
     }
-    kernel::Return(ctx, 0u, 1);
 }
 }  // namespace
 
 WIN32_STDCALL(timeSetEvent, 5) {
     uint32_t delay_ms = a[0], cb_va = a[2], user_arg = a[3], flags = a[4];
-    auto tm = std::make_shared<MmTimer>();
-    tm->delay_ms = std::max<uint32_t>(delay_ms, 1u);
-    tm->cb_va = cb_va;
-    tm->user_arg = user_arg;
-    tm->flags = flags;
+    uint32_t clamped = std::max<uint32_t>(delay_ms, 1u);
     uint32_t id = 0;
+    bool need_start = false;
     {
         std::lock_guard<std::mutex> lk(g_timer_lock);
         id = g_next_timer_id++;
-        tm->id = id;
+        MmTimer tm{};
+        tm.id = id;
+        tm.delay_ms = clamped;
+        tm.cb_va = cb_va;
+        tm.user_arg = user_arg;
+        tm.flags = flags;
+        tm.due = std::chrono::steady_clock::now() + std::chrono::milliseconds(clamped);
         g_timers[id] = tm;
+        if (!g_timer_thread_started) {
+            g_timer_thread_started = true;
+            need_start = true;
+        }
     }
-    LOGI("win32/winmm: timeSetEvent(delay=%ums, cb=%08X, flags=0x%X) -> id=%u", delay_ms, cb_va, flags, id);
-    static uint32_t s_worker_thunk = 0;
-    if (!s_worker_thunk) s_worker_thunk = dispatch::HostThunk(TimerWorkerThunk);
-    ThreadRef t = kernel::CreateThread(0x40000u, 0, 0, s_worker_thunk, id, false);
-    kernel::StartThread(t);
+    static uint32_t s_log_count = 0;
+    if (++s_log_count <= 8u) {
+        LOGI("win32/winmm: timeSetEvent(delay=%ums, cb=%08X, flags=0x%X) -> id=%u", delay_ms, cb_va, flags, id);
+    }
+    if (need_start) {
+        static uint32_t s_disp_thunk = 0;
+        if (!s_disp_thunk) s_disp_thunk = dispatch::HostThunk(TimerDispatcherThunk);
+        ThreadRef t = kernel::CreateThread(0x40000u, 0, 0, s_disp_thunk, 0u, false);
+        kernel::StartThread(t);
+    }
+    g_timer_cv.notify_all();
     return id;
 }
 WIN32_STDCALL(timeKillEvent, 1) {
     std::lock_guard<std::mutex> lk(g_timer_lock);
-    auto it = g_timers.find(a[0]);
-    if (it != g_timers.end()) {
-        it->second->stop.store(true, std::memory_order_relaxed);
-        g_timers.erase(it);
-    }
+    g_timers.erase(a[0]);
     return 0u;
 }
 WIN32_STDCALL(mmioOpenA, 3) {

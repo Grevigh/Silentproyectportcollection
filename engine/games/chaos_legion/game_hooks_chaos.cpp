@@ -8,7 +8,10 @@
 #include "core/log.h"
 #include "core/perf_hint.h"
 #include "input/pad_hub.h"
+#include "kernel/memory.h"
 #include "x86_recomp_shared.h"
+
+X86_EXTERN_FUNC(__imp__sub_0055C3F0);
 
 // D3DX8's bundled libjpeg/libpng image format probers use MSVC _setjmp3/longjmp (0x0057E6E8/0x0057E66C)
 // whenever probing non-JPEG/non-PNG files (all 2,445 Chaos Legion textures are TGA). Returning E_FAIL
@@ -24,6 +27,35 @@ X86_FUNC(sub_005160C6) {
 X86_FUNC(sub_00523692) {
     ctx.eax = 0x80004005u;  // E_FAIL
     ctx.esp += 4u;          // ret
+}
+
+// Guard SoundStream_Buffer::Open (0x0055C3F0) against divide-by-zero when Hetima System opens
+// MPEG-1 movie files (e.g. MOVIE\CAPROGO.MPG) whose audio WAVEFORMATEX has wBitsPerSample == 0
+// or uninitialized DirectShow format fields. Fails stream open cleanly instead of trapping at 0x0055C4E1.
+X86_FUNC(sub_0055C3F0) {
+    uint32_t src_obj = X86_MEM32(ctx.esp + 4u);
+    if (src_obj && mem::IsCommitted(src_obj + 0x120u)) {
+        uint32_t wfx_va = X86_MEM32(src_obj + 0x11Cu);
+        if (!wfx_va || !mem::IsCommitted(wfx_va + 0x10u)) {
+            LOGW("chaos: SoundStream_Buffer::Open skipped (null WAVEFORMATEX)");
+            ctx.eax &= 0xFFFFFF00u;  // al = 0
+            ctx.esp += 8u;           // ret 0x04
+            return;
+        }
+        uint16_t tag = X86_MEM16(wfx_va + 0u);
+        uint16_t ch = X86_MEM16(wfx_va + 2u);
+        uint32_t hz = X86_MEM32(wfx_va + 4u);
+        uint16_t bits = X86_MEM16(wfx_va + 0x0Eu);
+        uint32_t bps = (uint32_t(ch) * uint32_t(bits)) >> 3u;
+        if (bps == 0u) {
+            LOGW("chaos: SoundStream_Buffer::Open skipped invalid format (tag=0x%X ch=%u hz=%u bits=%u)",
+                 tag, ch, hz, bits);
+            ctx.eax &= 0xFFFFFF00u;  // al = 0
+            ctx.esp += 8u;           // ret 0x04
+            return;
+        }
+    }
+    __imp__sub_0055C3F0(ctx, base);
 }
 
 namespace app {
