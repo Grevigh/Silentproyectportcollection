@@ -205,7 +205,7 @@ jobs:
             **Silent Hill Collection ${{ inputs.release_tag || github.ref_name }}** — Native Android ARM64 Vulkan 1.1+ Multi-Game Engine & Launcher.
 
             ### What's New in ${{ inputs.release_tag || github.ref_name }}
-            - **Bonus Game: Chaos Legion (PC Native Vulkan)**: Full static x86→ARM64 recompilation (`:chaos`, `libchaosrecomp.so`) with official cover art, real D3D8 COM refcounting fix (fixes black screen after mode switch), Win32 timer/wait fixes, and right-screen swipe camera control.
+            - **Bonus Game: Chaos Legion (PC Native Vulkan)**: Full static x86→ARM64 recompilation (`:chaos`, `libchaosrecomp.so`) with official cover art, real D3D8 COM refcounting fix, `Hetima` DirectShow FMV auto-skip + `SoundStream_Buffer::Open` guard (fixes intro `CAPROGO.MPG` black screen & audio divide-by-zero), and right-screen swipe camera control.
             - **Hardware BC1–BC3 → ETC2/EAC Transcoding**: O(1) block transcoder for ARM Mali, PanVK, PowerVR & non-BC Adreno GPUs — cuts texture VRAM & L2/DRAM bandwidth by **4×–8×** vs BGRA8!
             - **Android Swapchain Pre-Rotation (`preTransform`)**: Eliminates SurfaceFlinger's per-frame GPU rotation pass and fixes widescreen aspect calculation on rotated displays.
             - **3-Tier big.LITTLE CPU Affinity Pinning**: Pins the game & Vulkan render threads onto big performance cores and isolates background PSO compilation onto LITTLE efficiency cores.
@@ -213,7 +213,9 @@ jobs:
             - **AMD FidelityFX FSR 1.0 (FP16 Single-Pass EASU + RCAS)**: New `FSR 1.0` option in **Settings → Video → Filter** for crisp upscaling (ideal with 75% Render Scale for locked 60 FPS on Mali-G57).
             - **Mobile GPU Driver Auto-Profiles**: Automatic tuning for Mali Legacy (G52/G57/G68), Mali Modern (G610+/Immortalis), PanVK, Adreno 6xx/7xx+, Turnip, and PowerVR.
             - **CPU Recompiler & Engine Boosts**: Hidden symbol visibility (eliminates 15k+ PLT/GOT stubs per `.so`), `__restrict` guest RAM pointers, `-ffp-contract=fast` FMA, Early-Z/FPK opaque shaders, and lock-free hot paths.
-            - **Launcher UI Fixes**: Cleaner Update APK popup (horizontal buttons, scrollable notes) and fixed vertical text wrapping in Help/About/Error dialogs.
+            - **SH4 Animation & Cutscene Sync Fix**: Synchronized all three SH4 timing globals (`0x00269778`, `0x0026977C`, and skeletal/cutscene step `0x00F2D600 = 30/fps`) to eliminate 60 FPS walk-sliding and real-time cutscene slow-motion/lag.
+            - **SH2 / SH3 / SH4 Mobile Shadow Gamma Lift**: Gentle zero-cost `pow(v, 0.86)` LUT lift makes dark corridors clearer on mobile IPS/OLED screens while keeping pure blacks deep and highlights unclipped.
+            - **Win32 Timer & Launcher UI Fixes**: Single-thread `timeSetEvent` dispatcher (fixes SH3 12-second stack crash), cleaner Update APK popup (horizontal buttons, scrollable notes), and fixed vertical text wrapping in Help/About/Error dialogs.
 
             ### Included Playable Titles
             - **Silent Hill 2: Restless Dreams** (Original Xbox XDK 3925 — `:sh2`)

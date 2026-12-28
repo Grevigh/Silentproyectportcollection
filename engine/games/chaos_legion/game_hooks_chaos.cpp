@@ -58,6 +58,17 @@ X86_FUNC(sub_0055C3F0) {
     __imp__sub_0055C3F0(ctx, base);
 }
 
+// Disable Hetima System (DirectShow MPEG-1 movie playback library, 0x0056FC70) on Android.
+// Chaos Legion's movie manager (0x004039B0) cleanly records g_MovieSystemEnabled = 0 at 0x006324D8
+// when Hetima_Init returns false, causing all movie state machines (0x00403A70/3AC0/3D20/41C0)
+// to skip unsupported DirectShow .mpg/.m1v videos cleanly (instead of hanging on black screen with
+// drw=0 during MOVIE\CAPROGO.MPG) and proceed straight to the D3D8 Title Screen and 3D gameplay.
+X86_FUNC(sub_0056FC70) {
+    LOGI("chaos: Hetima_Init disabled (DirectShow unavailable on Android; skipping FMVs cleanly)");
+    ctx.eax = 0u;
+    ctx.esp += 4u;  // cdecl ret
+}
+
 namespace app {
 
 uint32_t ConsoleLanguage() {

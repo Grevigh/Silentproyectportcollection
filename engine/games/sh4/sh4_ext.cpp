@@ -84,6 +84,8 @@ constexpr uint32_t kCamFovAddr       = 0x00F9BFB4;  // float vertical FOV in rad
 constexpr uint32_t kHenryPosAddr     = 0x00F99960;  // vec4(x, y, z, 1) — World Up is (0, -1, 0), units in mm
 constexpr uint32_t kHenryYawAddr     = 0x00F999EC;  // float Henry facing yaw (rad)
 constexpr uint32_t kTickRateAddr     = 0x00269778;  // int32 frame rate divisor read by sub_00157C40 (GetFrameDeltaTime)
+constexpr uint32_t kTickRateF32Addr  = 0x0026977C;  // float frame rate written alongside 0x00269778 at boot
+constexpr uint32_t kAnimStepAddr     = 0x00F2D600;  // float 30.0f/tick_rate animation & cutscene step (sub_0015BF40)
 
 inline float ReadF32(uint32_t va) {
     uint32_t u = R32(va);
@@ -160,19 +162,37 @@ void UpdateSh4TickRate() {
     const auto& cfg = br::config::Current();
     static auto prev = std::chrono::steady_clock::now();
     static float ema_fps = 60.0f;
+    static bool init = false;
     auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - prev).count();
     prev = now;
-    if (dt > 0.002f && dt < 0.25f) {
-        float inst = std::clamp(1.0f / dt, 24.0f, 120.0f);
-        ema_fps = ema_fps * 0.88f + inst * 0.12f;
+    if (!init) {
+        ema_fps = (cfg.fps_limit > 0 && cfg.fps_limit <= 35 && !cfg.frame_skip) ? 30.0f : 60.0f;
+        init = true;
+    } else if (dt > 0.002f && dt < 0.25f) {
+        float inst = std::clamp(1.0f / dt, 20.0f, 120.0f);
+        ema_fps = ema_fps * 0.85f + inst * 0.15f;
     }
-    if (cfg.fps_limit > 60 || cfg.fps_limit == 0) {
-        uint32_t target = uint32_t(std::clamp(std::lround(ema_fps), 30L, 120L));
-        W32(kTickRateAddr, target);
+
+    float eff_fps = 60.0f;
+    if (cfg.fps_limit > 0 && cfg.fps_limit <= 35 && !cfg.frame_skip) {
+        eff_fps = (ema_fps >= 28.5f) ? 30.0f : std::clamp(ema_fps, 20.0f, 30.0f);
+    } else if (cfg.fps_limit > 35 && cfg.fps_limit <= 60) {
+        // Snap cleanly to 60.0 at steady 60fps; adapt smoothly down during heavy cutscenes so
+        // real-time cutscenes stay at 1.0x real-time speed without slow-mo lag or audio drift.
+        eff_fps = (ema_fps >= 57.5f) ? 60.0f : std::clamp(ema_fps, 22.0f, 60.0f);
     } else {
-        W32(kTickRateAddr, 60u);
+        eff_fps = std::clamp(ema_fps, 22.0f, 120.0f);
     }
+
+    // Keep ALL THREE SH4 timing globals synchronized:
+    //  - 0x00269778 (int):   divisor for GetFrameDeltaTime (movement/physics/cameras)
+    //  - 0x0026977C (float): cached float tick rate
+    //  - 0x00F2D600 (float): 30.0f / eff_fps skeletal animation & cutscene keyframe step
+    //    (fixing Henry's 60fps walk-sliding and cutscene desync!)
+    W32(kTickRateAddr, uint32_t(std::clamp(std::lround(eff_fps), 20L, 120L)));
+    if (mem::IsCommitted(kTickRateF32Addr)) WriteF32(kTickRateF32Addr, eff_fps);
+    if (mem::IsCommitted(kAnimStepAddr)) WriteF32(kAnimStepAddr, 30.0f / eff_fps);
 }
 
 }  // namespace

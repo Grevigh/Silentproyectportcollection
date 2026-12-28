@@ -5062,13 +5062,27 @@ void VulkanBackend::UploadGammaRamp() {
     ramp_dirty_ = false;
     Alloc a = Upload(256 * 4, 16);
     bool identity = true;
+    auto lift = [](uint8_t v) -> uint8_t {
+#if !defined(SH_GAME_CHAOS)
+        // Gentle shadow-friendly gamma lift (CRT -> mobile IPS/OLED) for SH2/SH3/SH4:
+        // preserves pure black (0->0) and white (255->255) without washing out horror corridors.
+        if (v == 0 || v == 255) return v;
+        float f = std::pow(float(v) / 255.0f, 0.86f);
+        return uint8_t(std::clamp(int(std::lround(f * 255.0f)), 0, 255));
+#else
+        return v;
+#endif
+    };
     for (int i = 0; i < 256; i++) {
         uint8_t* p = a.cpu + i * 4;
-        p[0] = ramp_[512 + i];
-        p[1] = ramp_[256 + i];
-        p[2] = ramp_[i];
+        uint8_t r = lift(ramp_[i]);
+        uint8_t g = lift(ramp_[256 + i]);
+        uint8_t b = lift(ramp_[512 + i]);
+        p[0] = b;
+        p[1] = g;
+        p[2] = r;
         p[3] = 255;
-        identity &= ramp_[i] == i && ramp_[256 + i] == i && ramp_[512 + i] == i;
+        identity &= r == i && g == i && b == i;
     }
     gamma_ = !identity;
     Transition(lut_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
