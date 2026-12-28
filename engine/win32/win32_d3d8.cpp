@@ -1315,6 +1315,10 @@ WIN32_STDCALL(Dev_Reset, 2) {
     if (!w) w = 640;
     if (!h) h = 480;
     if (g_backend) g_backend->Flush();
+    // D3D8 spec: Reset() restores all render states, TSS, textures, streams & shaders to defaults
+    // so subsequent draws (e.g. SH3 Options menu / post-Reset font rendering) never inherit stale state!
+    g_recording_sb = false;
+    ResetDefaultState();
     InitBackBuffers(w, h, fmt);
     // Keep existing Vulkan swapchain/device alive (VulkanBackend::Init handles guest resize safely if called)
     if (g_backend) g_backend->Init(g_bb_width, g_bb_height);
@@ -1718,8 +1722,77 @@ WIN32_STDCALL(Dev_CopyRects, 6) {
     auto src = FindSurface(a[1]);
     auto dst = FindSurface(a[4]);
     if (!src || !dst) return D3DERR_INVALIDCALL;
+    uint32_t rects_va = a[2], count = a[3], points_va = a[5];
+    const bool src_is_cpu = (src->pool == 2u /*SYSTEMMEM*/ || !(src->usage & 1u /*RENDERTARGET*/));
+    MappedFmt smf{}, dmf{};
+    if (src_is_cpu && src->data_va && dst->data_va &&
+        MapPcFormat(src->pc_fmt, smf) && MapPcFormat(dst->pc_fmt, dmf) &&
+        smf.compressed == dmf.compressed &&
+        (smf.compressed ? (smf.block_bytes == dmf.block_bytes) : (smf.bpp == dmf.bpp))) {
+        // Perform CPU-surface CopyRects synchronously on the calling thread BEFORE returning so:
+        //  1) Stack-allocated RECT/POINT arrays and immediately-cleared SYSTEMMEM buffers (e.g. SH3's
+        //     512x512 dynamic font atlas at 0x0072C09C -> 0x0072C080) never race with async GpuQueue!
+        //  2) gpu::MarkDirty bumps DirtyEpoch immediately so VulkanBackend re-uploads updated glyphs!
+        const uint8_t* sp = static_cast<const uint8_t*>(kernel::HostPtr(src->data_va));
+        uint8_t* dp = static_cast<uint8_t*>(kernel::HostPtr(dst->data_va));
+        const uint32_t unit = smf.compressed ? 4u : 1u;
+        const uint32_t elem_bytes = smf.compressed ? smf.block_bytes : smf.bpp;
+        const int32_t sw_u = int32_t((src->width + unit - 1u) / unit);
+        const int32_t sh_u = int32_t((src->height + unit - 1u) / unit);
+        const int32_t dw_u = int32_t((dst->width + unit - 1u) / unit);
+        const int32_t dh_u = int32_t((dst->height + unit - 1u) / unit);
+        const uint32_t n = (count && rects_va) ? count : 1u;
+        for (uint32_t i = 0; i < n; ++i) {
+            int32_t x0 = 0, y0 = 0, x1 = int32_t(src->width), y1 = int32_t(src->height);
+            int32_t dx = 0, dy = 0;
+            if (count && rects_va) {
+                uint32_t r = rects_va + i * 16u;
+                x0 = int32_t(R32(r + 0));
+                y0 = int32_t(R32(r + 4));
+                x1 = int32_t(R32(r + 8));
+                y1 = int32_t(R32(r + 12));
+                dx = x0;
+                dy = y0;
+            }
+            if (points_va) {
+                dx = int32_t(R32(points_va + i * 8u + 0));
+                dy = int32_t(R32(points_va + i * 8u + 4));
+            }
+            const int32_t U = int32_t(unit);
+            int32_t sx0 = std::max(0, x0 / U);
+            int32_t sy0 = std::max(0, y0 / U);
+            int32_t sx1 = std::min(sw_u, (x1 + U - 1) / U);
+            int32_t sy1 = std::min(sh_u, (y1 + U - 1) / U);
+            int32_t tx0 = dx / U + (sx0 - x0 / U);
+            int32_t ty0 = dy / U + (sy0 - y0 / U);
+            if (tx0 < 0) { sx0 -= tx0; tx0 = 0; }
+            if (ty0 < 0) { sy0 -= ty0; ty0 = 0; }
+            int32_t cw = std::min(sx1 - sx0, dw_u - tx0);
+            int32_t ch = std::min(sy1 - sy0, dh_u - ty0);
+            if (cw <= 0 || ch <= 0) continue;
+            const size_t row_bytes = size_t(cw) * elem_bytes;
+            for (int32_t row = 0; row < ch; ++row) {
+                std::memcpy(dp + size_t(ty0 + row) * dst->pitch + size_t(tx0) * elem_bytes,
+                            sp + size_t(sy0 + row) * src->pitch + size_t(sx0) * elem_bytes,
+                            row_bytes);
+            }
+        }
+        if (dst->hdr_va) gpu::MarkDirty(dst->hdr_va);
+        if (dst->parent_tex_id) {
+            if (auto* t = TexById(dst->parent_tex_id)) {
+                if (t->hdr_va) gpu::MarkDirty(t->hdr_va);
+            }
+        }
+        return D3D_OK;
+    }
     if (g_backend) {
-        g_backend->Copy(ToGpuSurface(*src), ToGpuSurface(*dst), a[3], a[2], a[5]);
+        g_backend->Copy(ToGpuSurface(*src), ToGpuSurface(*dst), count, rects_va, points_va);
+    }
+    if (dst->hdr_va) gpu::MarkDirty(dst->hdr_va);
+    if (dst->parent_tex_id) {
+        if (auto* t = TexById(dst->parent_tex_id)) {
+            if (t->hdr_va) gpu::MarkDirty(t->hdr_va);
+        }
     }
     return D3D_OK;
 }
