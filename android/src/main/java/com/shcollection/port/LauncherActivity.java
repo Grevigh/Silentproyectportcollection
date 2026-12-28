@@ -81,7 +81,7 @@ public final class LauncherActivity extends Activity {
     private static final String KEY_LAYOUT_VERTICAL = "layout_vertical";
 
     private int selectedIndex = 0;
-    private View modsButton;
+    private TextView modsButton;
     private boolean verticalMode = false;
 
     private FrameLayout rootLayout;
@@ -335,9 +335,19 @@ public final class LauncherActivity extends Activity {
         cornerRow.setOrientation(LinearLayout.HORIZONTAL);
         cornerRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        modsButton = makeMinimalActionBtn("MODS", false, v -> startActivity(
+        modsButton = makeMinimalActionBtn("MODS", true, v -> startActivity(
                 new Intent(this, ModStudioActivity.class).putExtra("game", games[selectedIndex].id)));
-        cornerRow.addView(modsButton);
+        modsButton.setTextSize(14f);
+        modsButton.setTextColor(0xFFFFFFFF);
+        GradientDrawable modsGlass = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xF9A71F50, 0xF965102F});
+        modsGlass.setStroke(dp(1), 0xFFFFB7CB);
+        modsGlass.setCornerRadius(dp(10));
+        modsButton.setBackground(modsGlass);
+        LinearLayout.LayoutParams modsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        modsLp.rightMargin = dp(10);
+        cornerRow.addView(modsButton, modsLp);
 
         TextView bgBtn = new TextView(this);
         bgBtn.setText("BG");
@@ -620,9 +630,11 @@ public final class LauncherActivity extends Activity {
 
     private void selectGame(int index, boolean animate) {
         selectedIndex = Math.max(0, Math.min(games.length - 1, index));
-        if (modsButton != null) modsButton.setVisibility(
-                ProjectStorage.GAME_CHAOS.equals(games[selectedIndex].id) ? View.GONE : View.VISIBLE);
         GameEntry g = games[selectedIndex];
+        if (modsButton != null) {
+            modsButton.setVisibility(ProjectStorage.GAME_CHAOS.equals(g.id) ? View.GONE : View.VISIBLE);
+            modsButton.setText("MODS · " + g.id.toUpperCase(java.util.Locale.ROOT));
+        }
         backdropView.setTheme(g.posterBitmap, g.mistColor);
         updateCarouselPositions(animate);
         updateSelectedViews();

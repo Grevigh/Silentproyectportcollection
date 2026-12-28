@@ -105,3 +105,9 @@ const GameInfo kGame = {
 };
 
 }  // namespace app
+
+// 130686 advances to another region. Eight 28-byte entries fill +20..+FF;
+// leave through the normal finalizer before a ninth overwrites +100.
+bool Sh2RegionFull(X86Context& ctx, uint8_t* base) {
+    return X86_MEM32(ctx.edx + 0x1C) >= 8;
+}

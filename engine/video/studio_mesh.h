@@ -9,12 +9,15 @@
 #include <vector>
 #include <dxgiformat.h>
 #include "gpu/vertex.h"
+#include "core/log.h"
 
 // Session-only calibration. UI publishes a command, never touches renderer memory.
 namespace br::studio {
 enum Mode { Off, Scan, Hide, Replace };
 inline std::atomic<int> mode{Off}, selected{0}, available{0};
 inline std::atomic<bool> loaded{false};
+enum Result { Idle, Empty, Missing, Rejected, Hidden, Applied };
+inline std::atomic<int> result{Idle};
 
 struct Point { float x,y,z; };
 struct Mesh {
@@ -46,7 +49,7 @@ struct Mesh {
 };
 
 // Match topology and declaration, never a guest address (buffers are recycled).
-// Only explicitly selected, unique indexed draws are eligible. Reuse all of the
+// Only explicitly selected draw signatures are eligible. Reuse all of the
 // game's native vertex attributes except position, including skin weights/indices.
 class Adapter {
     struct Candidate { uint64_t key; unsigned count; unsigned hits; };
@@ -56,11 +59,12 @@ class Adapter {
     uint64_t bound=0;
     int current=Off, slot=0;
     bool consumed=false;
+    unsigned scanFrames=0, misses=0;
 
     static uint64_t signature(const gpu::Assembled& a) {
         uint64_t h=1469598103934665603ULL;
         auto mix=[&](uint32_t x){ h=(h^x)*1099511628211ULL; };
-        mix(a.regs); mix(a.vertex_count); mix(a.index_count); mix(a.strip); mix(a.buffers[0].stride);
+        mix(a.regs); mix(a.vertex_count); mix(a.index_count); mix(a.index_count ? 0 : a.draw_count); mix(a.strip); mix(a.buffers[0].stride);
         for (int i=0;i<16;i++) if (a.regs&(1<<i)) mix(a.elements[i].format|(a.elements[i].offset<<8));
         const auto* data=static_cast<const uint8_t*>(a.index_src);
         for (unsigned i=0;i<a.index_count;i++) {
@@ -123,45 +127,70 @@ public:
         mode=Off; available=0; bound=0; current=Off;
     }
     void frame() {
-        if (current==Scan && !scanning.empty()) {
+        if ((current==Hide || current==Replace) && !consumed && mode==current && selected==slot && ++misses==30) {
+            result=Missing;
+            LOGI("studio: mesh %d not visible for 30 frames",slot+1);
+        }
+        if (current==Scan && mode==Scan && (!scanning.empty() || ++scanFrames>=90)) {
             choices.clear();
-            for (auto c:scanning) if (c.hits==1) choices.push_back(c);
+            choices.swap(scanning);
             scanning.clear();
             std::sort(choices.begin(),choices.end(),[](auto a,auto b){return a.count>b.count;});
+            result=choices.empty()?Empty:Idle;
+            LOGI("studio: scan found %zu unique mesh candidates",choices.size());
             selected=0; available=int(choices.size());
             int expected=Scan; mode.compare_exchange_strong(expected,Off);
         }
+        if (mode!=current || selected!=slot || consumed) misses=0;
         current=mode.load(); slot=selected.load(); consumed=false;
+        if (current!=Scan) scanFrames=0;
         if (current==Scan || current==Off) bound=0;
         if (current!=Scan) scanning.clear();
     }
     // Return true only for the temporary isolate/hide test.
     bool draw(gpu::Assembled& a) {
-        if (current==Off || consumed || !loaded || a.pretransformed || a.topology!=gpu::Topology::Triangles ||
-            !a.index_src || a.index_count<120 || a.index_count>150000 || a.vertex_count<3 || a.vertex_count>65536 ||
+        if (current==Off || !loaded || a.pretransformed || a.topology!=gpu::Topology::Triangles ||
+            (a.index_count && !a.index_src) || a.vertex_count<3 || a.vertex_count>65536 ||
             a.buffer_count!=1 || !(a.regs&1) || a.elements[0].buffer!=0 || !a.buffers[0].src) return false;
         const auto& vb=a.buffers[0];
         auto fmt=a.elements[0].format;
         if ((fmt!=DXGI_FORMAT_R32G32B32_FLOAT && fmt!=DXGI_FORMAT_R32G32B32A32_FLOAT) ||
             vb.stride>256 || vb.stride<a.elements[0].offset+12u || vb.bytes<a.vertex_count*vb.stride) return false;
-        if (current!=Scan && (slot<0 || size_t(slot)>=choices.size() || choices[slot].count!=a.index_count)) return false;
+        const unsigned count=a.index_count ? a.index_count : a.draw_count;
+        if (count<60 || count>150000 || (!a.index_count && count>a.vertex_count)) return false;
+        if (current!=Scan && (slot<0 || size_t(slot)>=choices.size() || choices[slot].count!=count)) return false;
         uint64_t key=signature(a);
         if (current==Scan) {
             for (auto& c:scanning) if (c.key==key) { ++c.hits; return false; }
-            if (scanning.size()<512) scanning.push_back({key,a.index_count,1});
+            if (scanning.size()<512) scanning.push_back({key,count,1});
             return false;
         }
         if (choices[slot].key!=key) return false;
         consumed=true;
-        if (current==Hide) return true;
+        if (current==Hide) {
+            if (result!=Hidden && mode==Hide && selected==slot) {
+                result=Hidden;
+                LOGI("studio: hiding mesh %d (%u vertices, %u indices, %u passes at scan)",
+                     slot+1,a.vertex_count,a.index_count,choices[slot].hits);
+            }
+            return true;
+        }
         if (bound!=key) {
-            if (!bind(a)) { mode=Off; return false; }
+            if (!bind(a)) {
+                LOGI("studio: bind failed for mesh %d, vertex count=%u stride=%u",slot+1,a.vertex_count,vb.stride);
+                if (mode==Replace && selected==slot) { result=Rejected; mode=Off; }
+                return false;
+            }
             bound=key;
+        }
+        if (result!=Applied && mode==Replace && selected==slot) {
+            result=Applied;
+            LOGI("studio: geometry substituted for mesh %d (%zu vertices)",slot+1,model.points.size());
         }
         a.buffers[0]={stream.data(),uint32_t(stream.size()),vb.stride};
         a.vertex_count=uint32_t(model.points.size());
         a.index_src=model.indices.data(); a.index_count=uint32_t(model.indices.size());
-        a.base_vertex=0; a.index16=false; a.strip=false;
+        a.draw_count=0; a.base_vertex=0; a.index16=false; a.strip=false;
         return false;
     }
     bool transient(const void* ptr) const { return ptr==stream.data(); }

@@ -81,18 +81,30 @@ JNIEXPORT jstring JNICALL Java_com_shcollection_port_NativeEngine_nativeStudioMe
     using namespace br::studio;
     if (!loaded) return env->NewStringUTF("");
     int n = available.load();
-    if (action == 1) { available = 0; mode = Scan; }
-    else if (action == 4) mode = Off;
+    if (action == 1) { available = 0; result = Idle; mode = Scan; }
+    else if (action == 4) { mode = Off; result = Idle; }
     else if (n > 0 && (action == 2 || action == -2)) {
         const int next = mode == Hide ? (selected + (action > 0 ? 1 : n - 1)) % n : selected.load();
         selected = next;
+        result = Idle;
         mode = Hide;
-    } else if (action == 3 && n > 0 && mode == Hide) mode = Replace;
-    const int state = mode.load();
+    } else if (action == 3 && n > 0 && mode != Scan) {
+        if (mode == Replace) return env->NewStringUTF("Already testing. RESET to restore.");
+        if (mode != Hide) return env->NewStringUTF("Pick a mesh with < > first");
+        if (result != Hidden) return env->NewStringUTF("Resume until the selected mesh disappears");
+        result = Idle;
+        mode = Replace;
+    }
+    const int state = mode.load(), status = result.load();
     if (state == Scan) return env->NewStringUTF("Resume to scan");
-    if (!n) return env->NewStringUTF("Scan in gameplay");
+    if (status == Empty) return env->NewStringUTF("No mesh. Rescan with MC visible");
+    if (!n) return env->NewStringUTF("SCAN first, then RESUME");
+    if (status == Rejected) return env->NewStringUTF("Swap failed. Try another mesh");
+    const char* label = state == Off ? "Pick" : status == Missing ? "Not visible" :
+        state == Hide ? (status == Hidden ? "Hidden" : "Resume to hide") :
+        (status == Applied ? "Swapped" : "Resume to swap");
     char text[64];
-    std::snprintf(text, sizeof(text), "%s %d/%d", state == Replace ? "Testing" : state == Hide ? "Hidden" : "Ready", selected.load()+1, n);
+    std::snprintf(text, sizeof(text), "%s %d/%d", label, selected.load()+1, n);
     return env->NewStringUTF(text);
 #else
     return env->NewStringUTF("");

@@ -604,3 +604,15 @@ X86_FUNC(sub_000F2600) {
 
     __imp__sub_000F2600(ctx, base);
 }
+
+// The task dispatcher can run this callback during load, before FCC40
+// initializes the active player via 12CD60. Leave initialization to the guest.
+bool Sh4PlayerUnavailable(X86Context&, uint8_t* base) {
+    static thread_local bool waiting = false;
+    const bool missing = X86_MEM32(0xF9BFCC) == 0;
+    if (waiting != missing) {
+        LOGI("SH4: player task %s", missing ? "waiting for initialization" : "resumed");
+        waiting = missing;
+    }
+    return missing;
+}

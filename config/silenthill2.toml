@@ -303,3 +303,8 @@ XPP_MemoryUnitType           = 0x002254EC
 
 [abi]
 D3DDevice_SetTextureStageStateNotInline = ["ecx", "edx", "stack"]
+
+[[hook]]
+at = 0x00130686
+call = "Sh2RegionFull"
+on_true = 0x130698

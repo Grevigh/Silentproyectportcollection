@@ -133,3 +133,62 @@ const GameInfo kGame = {
 };
 
 }  // namespace app
+
+// Preflight the packed groups at 555C38 before 5559C0 relocates their
+// pointers in place. All cursor arithmetic must fit the 32-bit guest.
+namespace {
+bool MeshRange(uint64_t start, uint64_t size) {
+    if (start > UINT32_MAX || size > UINT32_MAX - start) return false;
+    for (uint64_t page = start & ~uint64_t(4095); page < start + size && size; page += 4096) {
+        if (!mem::IsCommitted(uint32_t(page))) return false;
+    }
+    return true;
+}
+
+bool CheckMeshGroups(uint8_t* base, uint32_t header, uint32_t data) {
+    if (!header || !data || !MeshRange(header, 0x130)) return false;
+    const uint32_t groups = X86_MEM32(header + 0x12C);
+    uint64_t cursor = data;
+    auto advance = [&](uint64_t bytes) {
+        if (!MeshRange(cursor, bytes)) return false;
+        cursor += bytes;
+        return true;
+    };
+    if (!advance(44ull * groups)) return false;
+    auto records = [&](uint32_t count) {
+        uint32_t record = uint32_t(cursor);
+        if (!advance(36ull * count)) return false;
+        for (uint32_t i = 0; i < count; ++i, record += 36) {
+            const uint64_t n = X86_MEM32(record + 4);
+            const uint64_t stride = X86_MEM32(record + 28);
+            if (!advance(n * stride) || !advance(2 * n + 2ull * X86_MEM32(record + 12))) return false;
+        }
+        return true;
+    };
+    for (uint32_t i = 0; i < groups; ++i) {
+        const uint32_t group = data + i * 44;
+        if (!records(X86_MEM32(group + 4))) return false;
+        for (uint32_t offset : {12u, 20u}) {
+            const uint32_t count = X86_MEM32(group + offset);
+            const uint32_t table = uint32_t(cursor);
+            if (!advance(8ull * count)) return false;
+            for (uint32_t j = 0; j < count; ++j) {
+                if (!records(X86_MEM32(table + j * 8 + 4))) return false;
+            }
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool ChaosInvalidMesh(X86Context& ctx, uint8_t* base) {
+    if (CheckMeshGroups(base, ctx.edx, ctx.eax)) return false;
+    LOGI("Chaos: rejected mesh resource=%08X header=%08X data=%08X", ctx.esi, ctx.edx, ctx.eax);
+    ctx.eax = 0;  // 555DF8 restores saved registers and releases locals.
+    return true;
+}
+
+bool ChaosOpenFailed(X86Context& ctx, uint8_t*) {
+    // 551C03 would otherwise report success with a null output to 551C60.
+    return ctx.eax == 0;
+}

@@ -663,6 +663,9 @@ public class ConsoleOverlayMenu extends FrameLayout {
 
     private void studioAction(int action) {
         String result = NativeEngine.nativeStudioMesh(action);
+        if (action != 2 && action != -2) {
+            for (RowItem row : rows) if (row.refresh != null) row.refresh.run();
+        }
         android.widget.Toast.makeText(getContext(), result, android.widget.Toast.LENGTH_SHORT).show();
     }
 
