@@ -713,22 +713,25 @@ HLE_STDCALL(D3DDevice_BlockUntilVerticalBlank, 0) {
         std::this_thread::sleep_for(std::chrono::microseconds(1000000u / hz));
         app::NotifyVBlankWait();
     }
-    // per-second stats: how often the title blocks and for how long, against the blanks that passed
-    static auto s_win = t0;
-    static uint32_t s_calls = 0, s_vb0 = kVBlank ? Dev(XDK_CDevice_VBlankCount) : 0;
-    static double s_wait_ms = 0;
+    // Periodic vblank telemetry (throttled to 30s & mutex-guarded so multi-thread waits never spam FUSE log flushes)
     auto t1 = clock::now();
-    s_calls++;
-    s_wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-    double span = std::chrono::duration<double>(t1 - s_win).count();
-    if (span >= 1.0) {
-        uint32_t vb = kVBlank ? Dev(XDK_CDevice_VBlankCount) : 0;
-        LOGI("perf: vblank wait calls %.1f/s avg wait %.1f ms | blanks %.1f/s", s_calls / span, s_wait_ms / s_calls,
-             (vb - s_vb0) / span);
-        s_win = t1;
-        s_calls = 0;
-        s_wait_ms = 0;
-        s_vb0 = vb;
+    {
+        std::lock_guard<std::mutex> lk(g_vblank_mtx);
+        static auto s_win = t0;
+        static uint32_t s_calls = 0, s_vb0 = kVBlank ? Dev(XDK_CDevice_VBlankCount) : 0;
+        static double s_wait_ms = 0;
+        s_calls++;
+        s_wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        double span = std::chrono::duration<double>(t1 - s_win).count();
+        if (span >= 30.0) {
+            uint32_t vb = kVBlank ? Dev(XDK_CDevice_VBlankCount) : 0;
+            LOGI("perf: vblank wait calls %.1f/s avg wait %.1f ms | blanks %.1f/s", s_calls / span, s_wait_ms / s_calls,
+                 (vb - s_vb0) / span);
+            s_win = t1;
+            s_calls = 0;
+            s_wait_ms = 0;
+            s_vb0 = vb;
+        }
     }
     return 0;
 }

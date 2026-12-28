@@ -781,7 +781,7 @@ void Write(Level lv, const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(g_log_mutex);
     auto now_flush = std::chrono::steady_clock::now();
     bool should_flush = (lv >= Level::Warn || lv == Level::Report ||
-                         std::chrono::duration_cast<std::chrono::milliseconds>(now_flush - g_last_flush).count() >= 250);
+                         std::chrono::duration_cast<std::chrono::milliseconds>(now_flush - g_last_flush).count() >= 2000);
     if (g_latest_file) {
         std::fwrite(line, 1, static_cast<size_t>(n), g_latest_file);
         if (should_flush) {

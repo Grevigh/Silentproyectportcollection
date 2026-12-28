@@ -1904,8 +1904,17 @@ private:
         VkDeviceSize off = 0;
         bool cached = false;
     };
+    struct StaticGeoFastSlot {
+        const uint8_t* src = nullptr;
+        uint64_t head = 0, mid = 0, tail = 0;
+        uint32_t bytes = 0;
+        uint32_t gen = 0;
+        VkDeviceSize off = 0;
+    };
     Buffer static_geo_;
     VkDeviceSize static_geo_used_ = 0;
+    uint32_t static_geo_gen_ = 1;
+    std::array<StaticGeoFastSlot, 256> static_geo_fast_{};
     std::unordered_map<const uint8_t*, StaticGeoEntry> static_geo_map_;
     bool LookupOrCacheStaticGeo(const uint8_t* src, uint32_t bytes, VkBuffer& out_buf, VkDeviceSize& out_off) {
         if (!src || bytes < 256u || bytes > (4u << 20)) return false;
@@ -1913,6 +1922,14 @@ private:
         std::memcpy(&head, src, 8);
         std::memcpy(&mid, src + (bytes >> 1), 8);
         std::memcpy(&tail, src + bytes - 8, 8);
+        const size_t fidx = ((reinterpret_cast<uintptr_t>(src) >> 4) ^ (bytes >> 3)) & 255u;
+        StaticGeoFastSlot& fs = static_geo_fast_[fidx];
+        if (static_geo_.buf && fs.gen == static_geo_gen_ && fs.src == src && fs.bytes == bytes &&
+            fs.head == head && fs.mid == mid && fs.tail == tail) {
+            out_buf = static_geo_.buf;
+            out_off = fs.off;
+            return true;
+        }
         if (static_geo_map_.size() >= 2048u && static_geo_map_.find(src) == static_geo_map_.end()) {
             for (auto it = static_geo_map_.begin(); it != static_geo_map_.end();) {
                 if (!it->second.cached && (presents_ + 1 - it->second.last_frame) > 4u) {
@@ -1925,6 +1942,7 @@ private:
         auto& e = static_geo_map_[src];
         if (e.bytes == bytes && e.head == head && e.mid == mid && e.tail == tail) {
             if (e.cached && static_geo_.buf) {
+                fs = {src, head, mid, tail, bytes, static_geo_gen_, e.off};
                 out_buf = static_geo_.buf;
                 out_off = e.off;
                 return true;
@@ -1940,6 +1958,7 @@ private:
                     static_geo_ = {};
                     static_geo_used_ = 0;
                     static_geo_map_.clear();
+                    static_geo_gen_++;
                     return false;
                 }
                 if (!static_geo_.buf) {
@@ -1954,6 +1973,7 @@ private:
                 e.off = aligned;
                 e.cached = true;
                 static_geo_used_ = aligned + bytes;
+                fs = {src, head, mid, tail, bytes, static_geo_gen_, aligned};
                 out_buf = static_geo_.buf;
                 out_off = aligned;
                 return true;

@@ -85,10 +85,10 @@ public final class Sh2ButtonAtlas {
             iconBmp = (isSh4 && btnSh4Cancel != null) ? btnSh4Cancel : btnB;
             frameRot = 78f;
         } else if ("X".equals(id)) {
-            iconBmp = btnX;
+            iconBmp = (isSh4 && btnSh4Equip != null) ? btnSh4Equip : btnX;
             frameRot = -58f;
         } else if ("Y".equals(id)) {
-            iconBmp = (isSh4 && btnSh4Equip != null) ? btnSh4Equip : btnY;
+            iconBmp = btnY;
             frameRot = 142f;
         }
         if (iconBmp == null || iconBmp.isRecycled()) return false;
