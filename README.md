@@ -34,7 +34,7 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 | **Silent Hill 2: Restless Dreams** *(USA)* | Original Xbox (`XDK 3925`) | `libsh2recomp.so` (`:sh2`) | ✅ **Playable (60/90 FPS)** | Smooth Free OTS TPP Camera + Wall & Body Collision Guard, Custom FOV, Live Cutscene 30→60/90 FPS Sync, Optional Film Grain |
 | **Silent Hill 3** *(EN)* | Windows PC (`PE32 sh3.exe`) | `libsh3pcrecomp.so` (`:sh3`) | ✅ **Playable (60 FPS)** | Static x86→ARM64 Recomp (17,737 funcs), Free OTS Swipe Camera, True Hor+ Widescreen, Shadow/PostFX/Film Grain Toggles, 48 kHz DSound8 |
 | **Silent Hill 4: The Room** *(USA)* | Original Xbox (`XDK 5849`) | `libsh4recomp.so` (`:sh4`) | ✅ **Playable (60 FPS)** | Room 302 FPV & Otherworld TPP Touch-Swipe Look, Wide Frustum Culling Fix, Hor+ Fill Screen, XMV FMV |
-| **Chaos Legion** *(EN · Bonus)* | Windows PC (`PE32 ChaosLegion.exe`) | `libchaosrecomp.so` (`:chaos`) | ✅ **Bonus Playable (60 FPS)** | Static x86→ARM64 Recomp (7,919 funcs), Native D3D8/DSound8/DInput8 → Vulkan, Right-Screen Swipe Camera |
+| **Chaos Legion** *(EN · Bonus)* | Windows PC (`PE32 ChaosLegion.exe`) | `libchaosrecomp.so` (`:chaos`) | Not Playable Rn  **Bonus Playable (60 FPS)** | Static x86→ARM64 Recomp (7,919 funcs), Native D3D8/DSound8/DInput8 → Vulkan, Right-Screen Swipe Camera |
 
 ---
 
