@@ -89,8 +89,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
         this.settings = settings;
         this.inGame = inGame;
         String game = ProjectStorage.getActiveGame();
-        boolean slots = inGame && (ProjectStorage.GAME_SH2.equals(game) || ProjectStorage.GAME_SH3.equals(game)
-                || ProjectStorage.GAME_SH4.equals(game));
+        boolean slots = inGame && ProjectStorage.GAME_SH3.equals(game);
         tabs = slots ? new String[]{"PERFORMANCE", "CAMERA", "CONTROLS", "AUDIO", "SYSTEM", "LOGS", "SAVE"}
                      : new String[]{"PERFORMANCE", "CAMERA", "CONTROLS", "AUDIO", "SYSTEM", "LOGS"};
         this.embedded = embedded;

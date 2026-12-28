@@ -12,7 +12,6 @@
 
 #include "core/config.h"
 #include "core/log.h"
-#include "core/save_anywhere.h"
 #include "input/pad_hub.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -342,102 +341,6 @@ X86_FUNC(sub_0002E8D0) {
     __imp__sub_0002E8D0(ctx, base);
 }
 
-X86_EXTERN_FUNC(__imp__sub_000FB600);
-X86_EXTERN_FUNC(__imp__sub_000D0010);
-X86_EXTERN_FUNC(__imp__sub_000D00F0);
-
-namespace {
-bool notebookFromOverlay = false;
-bool loadAfterPlay = false;
-
-// Run the guest's cdecl helpers on a copy; leave the interrupted call intact.
-uint32_t NotebookCall(const X86Context& parent, uint8_t* base,
-                      void (*fn)(X86Context&, uint8_t*), uint32_t arg = 0) {
-    X86Context call = parent;
-    call.esp -= 16;
-    X86_MEM32(call.esp) = 0xDEADC0DEu;
-    X86_MEM32(call.esp + 4) = arg;
-    fn(call, base);
-    return call.eax;
-}
-}  // namespace
-
-X86_EXTERN_FUNC(__imp__sub_000345D0);
-X86_EXTERN_FUNC(sub_00033FB0);
-X86_EXTERN_FUNC(sub_001532C0);
-X86_FUNC(sub_000345D0) {
-    __imp__sub_000345D0(ctx, base);
-    if (!loadAfterPlay) return;
-    loadAfterPlay = false;
-    // Same cleanup as the Start+Back soft reset at 340F4, followed by
-    // the title dispatcher entry 4 (34370). Never resume the old tasks.
-    if (R32(0xE49E60) != 0 || R32(0xE49E64) != 6 || R32(0xF9BFE0)) {
-        LOGI("SH4: load cancelled during transition");
-        return;
-    }
-    NotebookCall(ctx, base, sub_00033FB0);
-    NotebookCall(ctx, base, sub_001532C0, 4);
-    LOGI("SH4: native load menu");
-}
-
-// GameStatePlay checks menu input before updating the overlay. Use the same
-// submode as the notebook, without fabricating a Room 302 event object.
-X86_FUNC(sub_000FB600) {
-    const auto caller = X86_MEM32(ctx.esp);
-    __imp__sub_000FB600(ctx, base);
-    const auto stage = R32(kStageIdAddr);
-    const float hp = ReadF32(0xCB4FE8);  // PlayerHealAmount(0), 12CBF0
-    const bool playable = hp > 0 && hp <= ReadF32(0xCB500C) && caller == 0xF27C6 && !notebookFromOverlay && ctx.eax == 0 &&
-        stage > 0 && stage < 10 && R32(kCamPauseFlagAddr) == 0 &&
-        R32(0xC91BAC) == 1 && !R32(0xC91BB0) && !R32(0xC91BB4) &&
-        !R32(0xF9BFE0) && !R32(0xF9BFE4) && !R32(0xF9BFEC) &&
-        R32(0xF80D60) == R32(0xF80D64) && std::isfinite(ReadF32(kHenryPosAddr));
-    const auto action = br::save::Tick(playable);
-    if (action == br::save::Action::None) return;
-    if (action == br::save::Action::Load) {
-        // Wait until the nested play dispatcher unwinds before soft reset.
-        loadAfterPlay = true;
-        return;
-    }
-
-    // Reset and menu creation each allocate one entry from the native task pool.
-    unsigned freeTasks = 0;
-    for (unsigned i = 0; i < 300 && freeTasks < 2; ++i) {
-        if (!R32(0xDC9140 + i * 0x430 + 0x404)) ++freeTasks;
-    }
-    if (freeTasks < 2 || !NotebookCall(ctx, base, sub_000FB780)) {
-        LOGI("Save Anywhere: SH4 notebook busy");
-        return;
-    }
-    NotebookCall(ctx, base, sub_000D0090);
-    NotebookCall(ctx, base, sub_00033D00);
-    NotebookCall(ctx, base, sub_000D40A0, 0xD00F0);
-    notebookFromOverlay = true;
-    ctx.eax = 1;
-    LOGI("Save Anywhere: SH4 normal notebook menu");
-}
-
-// The notebook background texture is room-local. Draw the native slot list
-// over the fade elsewhere, without dereferencing an unloaded Room 302 sprite.
-X86_FUNC(sub_000D0010) {
-    if (notebookFromOverlay) {
-        ctx.esp += 4;
-        return;
-    }
-    __imp__sub_000D0010(ctx, base);
-}
-
-X86_FUNC(sub_000D00F0) {
-    __imp__sub_000D00F0(ctx, base);
-    if (notebookFromOverlay && X86_MEM8(0xBE7DF7)) {
-        notebookFromOverlay = false;
-        // Mirror the notebook event's completion and finish on save or cancel.
-        WriteF32(0xBE7DF0, 0.0f);
-        NotebookCall(ctx, base, sub_00033D10);
-        NotebookCall(ctx, base, sub_000D03D0);
-    }
-}
-
 // Sync SH4 frame delta-time rate on every main swap so 60/90 FPS runs at 100% real-time speed
 X86_FUNC(sub_00157B10) {
     UpdateSh4TickRate();
@@ -460,7 +363,7 @@ X86_FUNC(sub_000F2600) {
     // Keep both Room 302 timelines in native first person.
     const bool allow_ots = cfg.camera_mode == 1 && stage >= 2 && stage <= 9 && !paused &&
         !R32(0xF9BFE0) && !R32(0xF9BFE4) && !R32(0xF9BFEC) && !R32(0xC91BB4) &&
-        R32(0xC91BAC) && !notebookFromOverlay;
+        R32(0xC91BAC);
     if (!allow_ots) {
         g_ots.active = false;
         // Enable touch-swipe -> Right Stick in BOTH Room 302 FPV AND all Otherworld Third-Person stages
