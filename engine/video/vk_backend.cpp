@@ -1806,6 +1806,7 @@ private:
     std::vector<VkImageView> swap_views_;
     std::vector<VkSemaphore> swap_done_;
     bool vsync_ = true;
+    bool memory_budget_ = false;
     bool swap_stale_ = false;
     bool surface_lost_ = false;  // the driver said the window is gone: the surface is made again too
     uint32_t surface_failures_ = 0;  // presents in a row without a surface, for the log
@@ -2031,6 +2032,12 @@ private:
     Assembled asm_;
     OverlayTracker overlays_;
     std::vector<uint8_t> tex_px_;
+#if defined(SH_GAME_SH3_PC)
+    // One bounded shadow, never one per cached texture. Valid only for the
+    // image generation whose upload was actually recorded.
+    VkImage atlas_image_ = VK_NULL_HANDLE;
+    std::vector<uint8_t> atlas_pixels_;
+#endif
     std::vector<uint8_t> tex_dec_;
     std::unordered_map<uint32_t, Late> late_;
     std::mutex late_lock_;
@@ -2160,7 +2167,9 @@ bool VulkanBackend::PickDevice() {
             api_ = api;
             qfam_ = q;
             time_bits_ = qs[q].timestampValidBits;
+            memory_budget_ = HasExtension(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             dev_exts_ = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+            if (memory_budget_) dev_exts_.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             auto want = [&](const char* name) {
                 if (HasExtension(ext, name)) dev_exts_.push_back(name);
             };
@@ -3936,6 +3945,10 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
 
 bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key, bool use_r5g6b5) {
     Retire(tx.img);
+#if defined(SH_GAME_SH3_PC)
+    // Driver handles may be recycled on Options reset or cache eviction.
+    atlas_image_ = VK_NULL_HANDLE;
+#endif
     tx = Tex{};
     tx.d = d;
     bool bc = fi.compressed;
@@ -4038,6 +4051,25 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
             uint32_t row = bc ? std::max(1u, (mw + 3) / 4) * block : mw * bpp;
             uint32_t rows = bc ? std::max(1u, (mh + 3) / 4) : mh;
             size_t src_rows = pitch ? src->size() / pitch / md : 0;
+            uint32_t first_row = 0;
+#if defined(SH_GAME_SH3_PC)
+            // Glyph writes touch ~30 rows. Compare the decoded data exactly;
+            // a sampled hash can miss a cell. Graphics queues support unit
+            // transfer granularity. Keep the normal path for BC, mips and YUV.
+            const bool atlas = d.linear && !fi.compressed && fi.bits == 32 && !d.cube &&
+                tx.levels == 1 && mw == 512 && mh == 512 && md == 1 && pitch == row &&
+                src->size() == size_t(row) * rows;
+            if (atlas && atlas_image_ == tx.img.image && atlas_pixels_.size() == src->size()) {
+                auto same_row = [&](uint32_t y) {
+                    const size_t off = size_t(y) * row;
+                    return !std::memcmp(atlas_pixels_.data() + off, src->data() + off, row);
+                };
+                while (first_row < rows && same_row(first_row)) ++first_row;
+                if (first_row == rows) continue;
+                while (rows > first_row && same_row(rows - 1)) --rows;
+                rows -= first_row;
+            }
+#endif
             Alloc a = Upload(VkDeviceSize(row) * rows * md, 16);
             if (!a.cpu) continue;
             if (use_upload_cb && !CurrentFrame().upload_begun) {
@@ -4047,8 +4079,8 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
                 CurrentFrame().upload_begun = true;
                 cmd = CurrentFrame().upload_cb;
             }
-            if (pitch == row && src_rows == rows && src->size() >= size_t(row) * rows * md) {
-                std::memcpy(a.cpu, src->data(), size_t(row) * rows * md);
+            if (pitch == row && ((md == 1 && src_rows >= first_row + rows) || src_rows == rows)) {
+                std::memcpy(a.cpu, src->data() + size_t(first_row) * row, size_t(row) * rows * md);
             } else {
                 for (uint32_t z = 0; z < md; z++)
                     for (uint32_t y = 0; y < rows; y++) {
@@ -4058,6 +4090,17 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
                     }
             }
             VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, l, f, 1}, {0, 0, 0}, {mw, mh, md}};
+#if defined(SH_GAME_SH3_PC)
+            if (atlas) {
+                c.imageOffset.y = int32_t(first_row);
+                c.imageExtent.height = rows;
+                atlas_pixels_.resize(src->size());
+                std::memcpy(atlas_pixels_.data() + size_t(first_row) * row,
+                            src->data() + size_t(first_row) * row, size_t(rows) * row);
+                atlas_image_ = tx.img.image;
+                if (rows < mh) LOG_FIRST(4, "SH3: partial atlas upload %u/%u rows", rows, mh);
+            }
+#endif
             vkCmdCopyBufferToImage(cmd, a.buf, tx.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
         }
     if (use_upload_cb) {
@@ -4725,10 +4768,13 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
 
-    // Mobile TBDR optimization: if clearing depth/stencil mid-pass while already rendering to (color, ds),
-    // clear depth in-place via vkCmdClearAttachments instead of splitting the tile render pass.
-    if (!rt && ds && rendering_ && rend_depth_ == &ds->img && !rend_depth_ro_) {
-        ClearTarget(*ds, s, count, rects, flags, color, z, stencil);
+    // Clear compatible attachments in place rather than spilling the tile.
+    if (rendering_ && (rt || ds) && (!rt || rend_color_ == &rt->img) &&
+        (!ds || (rend_depth_ == &ds->img && !rend_depth_ro_))) {
+        // Keep color-only and combined clears in the same tile pass too.
+        // ClearTarget reopens a pass if a pending CPU upload ended it.
+        if (rt) ClearTarget(*rt, s, count, rects, flags, color, z, stencil);
+        if (ds) ClearTarget(*ds, s, count, rects, flags, color, z, stencil);
         return;
     }
 
@@ -5097,11 +5143,26 @@ void VulkanBackend::ReleaseOldTextures() {
     constexpr uint64_t kSweepEvery = 120;
     constexpr size_t kTexturesKept = 1280;  // keep recent room/camera textures resident to avoid CPU DXT re-decode hitches
     constexpr uint64_t kIdleFrames = 1800;  // 30s grace window before evicting unused textures
-    constexpr VkDeviceSize kTextureBytes = 320ull << 20;
     if (presents_ % kSweepEvery != 0) return;
+    VkDeviceSize textureBudget = 320ull << 20;
+    if (memory_budget_) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 heaps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+        vkGetPhysicalDeviceMemoryProperties2(pd_, &heaps);
+        for (uint32_t i = 0; i < heaps.memoryProperties.memoryHeapCount; ++i) {
+            if (!(heaps.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+            const auto limit = budget.heapBudget[i];
+            if (!limit) continue;
+            // Shared RAM pressure: age out cold images, never active room textures.
+            if (budget.heapUsage[i] >= limit - limit / 8) {
+                textureBudget = 128ull << 20;
+                LOG_FIRST(4, "vulkan: low heap headroom, reducing cold texture cache");
+            }
+        }
+    }
     VkDeviceSize bytes = 0;
     for (const auto& [key, t] : textures_) bytes += t.img.mem.size;
-    if (textures_.size() <= kTexturesKept && bytes <= kTextureBytes) return;
+    if (textures_.size() <= kTexturesKept && bytes <= textureBudget) return;
     std::vector<std::pair<uint64_t, uint64_t>> lru;  // last frame drawn, key
     bool erased = false;
     for (auto it = textures_.begin(); it != textures_.end();) {
@@ -5115,14 +5176,14 @@ void VulkanBackend::ReleaseOldTextures() {
             ++it;
         }
     }
-    if (bytes <= kTextureBytes) {
+    if (bytes <= textureBudget) {
         if (erased) tex_fast_.fill({});
         return;
     }
     // still over: the least recently drawn go, but none drawn in the last second; those are made again when drawn
     std::sort(lru.begin(), lru.end());
     for (const auto& [frame, key] : lru) {
-        if (bytes <= kTextureBytes || frame + kSweepEvery >= presents_) break;
+        if (bytes <= textureBudget || frame + kSweepEvery >= presents_) break;
         auto it = textures_.find(key);
         bytes -= it->second.img.mem.size;
         Retire(it->second.img);

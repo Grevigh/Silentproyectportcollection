@@ -121,8 +121,8 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeSetTouchPad
 }
 
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-JNIEXPORT jboolean JNICALL Java_com_shcollection_port_NativeEngine_nativeTriggerSaveAnywhere(JNIEnv*, jclass) {
-    return br::save::Request() ? JNI_TRUE : JNI_FALSE;
+JNIEXPORT jboolean JNICALL Java_com_shcollection_port_NativeEngine_nativeRequestSlotMenu(JNIEnv*, jclass, jboolean load) {
+    return br::save::Request(load == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 #endif
 

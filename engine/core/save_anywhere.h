@@ -21,25 +21,29 @@ inline bool Fresh(int64_t stamp) {
            config::Telemetry().frames_presented.load() - frame.load() <= 1;
 }
 
-inline bool Request() {
+// Encode the action and timestamp together so a duplicate tap cannot
+// change the operation that the guest is about to consume.
+inline bool Request(bool load = false) {
     auto stamp = ticket.load();
     while (Fresh(stamp)) {
-        if (ticket.compare_exchange_weak(stamp, -stamp)) return true;
+        if (ticket.compare_exchange_weak(stamp, -(stamp * 2 + int(load)))) return true;
     }
     LOGI("Save Anywhere: gameplay unavailable or already requested");
     return false;
 }
 
-inline bool Tick(bool eligible) {
+enum class Action { None, Save, Load };
+inline Action Tick(bool eligible) {
     auto previous = ticket.exchange(0);
     if (previous < 0) {
-        if (eligible && Fresh(-previous)) return true;
+        if (eligible && Fresh(-previous / 2))
+            return (-previous & 1) ? Action::Load : Action::Save;
         LOGI("Save Anywhere: expired or game state changed");
     }
     if (eligible) {
         frame.store(config::Telemetry().frames_presented.load());
         ticket.store(Now());
     }
-    return false;
+    return Action::None;
 }
 }  // namespace br::save

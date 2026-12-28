@@ -889,7 +889,15 @@ X86_FUNC(sub_004B9E70) {
         X86_MEM32(0xBCC65C + depth * 4) == 5 && X86_MEM32(0xBCC660 + depth * 4) == 0 &&
         X86_MEM32(0x898308) == 0 && X86_MEM32(0xBC9008) == 0 &&
         X86_MEM8(0x712C662) == 0 && Sh3InGameplay();
-    if (!br::save::Tick(playable)) return;
+    const auto action = br::save::Tick(playable);
+    if (action == br::save::Action::None) return;
+    if (action == br::save::Action::Load) {
+        // Title Load (5D965F): selector 2, mode 19. Do not run save setup.
+        X86_MEM8(0xBC31D0) = 2;
+        ctx.eax = 19;
+        LOGI("SH3: native load menu");
+        return;
+    }
     X86Context call = ctx;
     call.esp -= 8;
     X86_MEM32(call.esp) = 0x5E8AF8;

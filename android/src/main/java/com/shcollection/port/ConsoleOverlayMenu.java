@@ -41,7 +41,8 @@ public class ConsoleOverlayMenu extends FrameLayout {
     public static final int TAB_SYSTEM = 3;
     public static final int TAB_LOGS = 4;
 
-    private static final String[] TABS = {"PERFORMANCE", "CONTROLS", "AUDIO", "SYSTEM", "LOGS"};
+    private static final int TAB_SAVE = 5;
+    private final String[] tabs;
 
     private final SettingsStore settings;
     private final Callbacks callbacks;
@@ -85,6 +86,11 @@ public class ConsoleOverlayMenu extends FrameLayout {
         super(ctx);
         this.settings = settings;
         this.inGame = inGame;
+        String game = ProjectStorage.getActiveGame();
+        boolean slots = inGame && (ProjectStorage.GAME_SH2.equals(game) || ProjectStorage.GAME_SH3.equals(game)
+                || ProjectStorage.GAME_SH4.equals(game));
+        tabs = slots ? new String[]{"PERFORMANCE", "CONTROLS", "AUDIO", "SYSTEM", "LOGS", "SAVE"}
+                     : new String[]{"PERFORMANCE", "CONTROLS", "AUDIO", "SYSTEM", "LOGS"};
         this.embedded = embedded;
         this.callbacks = callbacks;
 
@@ -157,10 +163,10 @@ public class ConsoleOverlayMenu extends FrameLayout {
         tabBar = new LinearLayout(ctx);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        for (int i = 0; i < TABS.length; i++) {
+        for (int i = 0; i < tabs.length; i++) {
             final int idx = i;
             TextView tv = new TextView(ctx);
-            tv.setText(TABS[i]);
+            tv.setText(tabs[i]);
             tv.setTextSize(10);
             tv.setLetterSpacing(0.06f);
             tv.setTypeface(Typeface.DEFAULT_BOLD);
@@ -215,7 +221,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
     }
 
     public void selectTab(int idx) {
-        currentTab = (idx + TABS.length) % TABS.length;
+        currentTab = (idx + tabs.length) % tabs.length;
         focusedRow = 0;
         for (int i = 0; i < tabViews.size(); i++) {
             boolean sel = (i == currentTab);
@@ -281,6 +287,14 @@ public class ConsoleOverlayMenu extends FrameLayout {
         settings.save(getContext());
         settings.pushToNative();
         if (callbacks != null) callbacks.onSettingsChanged(settings);
+    }
+
+    private void requestSlotMenu(boolean load) {
+        if (NativeEngine.nativeRequestSlotMenu(load)) {
+            if (callbacks != null) callbacks.onCloseOverlay();
+        } else {
+            Toast.makeText(getContext(), "Return to gameplay and try again", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void rebuildTabContent() {
@@ -412,18 +426,12 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 settings.audioLatency = (settings.audioLatency + (dir == 0 ? 1 : dir) + latNames.length) % latNames.length;
             });
 
+        } else if (currentTab == TAB_SAVE) {
+            addActionRow("Save Anywhere", "SAVE", () -> requestSlotMenu(false));
+            addActionRow("Load Game", "LOAD", () -> requestSlotMenu(true));
+            addInfoRow("Load Game", "Unsaved progress may be lost");
+
         } else if (currentTab == TAB_SYSTEM) {
-            String game = ProjectStorage.getActiveGame();
-            if (inGame && (ProjectStorage.GAME_SH2.equals(game) || ProjectStorage.GAME_SH3.equals(game)
-                    || ProjectStorage.GAME_SH4.equals(game))) {
-                addActionRow("Save Anywhere", "SAVE", () -> {
-                    if (NativeEngine.nativeTriggerSaveAnywhere()) {
-                        if (callbacks != null) callbacks.onCloseOverlay();
-                    } else {
-                        Toast.makeText(getContext(), "Save unavailable right now", Toast.LENGTH_SHORT).show();
-                    }
-                });
-            }
             addToggleRow("FPS & Speed HUD", () -> settings.showFpsHud, v -> settings.showFpsHud = v);
             final String[] langs = {"", "English", "Japanese", "German", "French", "Spanish", "Italian"};
             addOptionRow("Console Language", () -> langs[Math.max(1, Math.min(6, settings.consoleLanguage))], dir -> {

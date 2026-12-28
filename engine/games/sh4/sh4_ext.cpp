@@ -347,6 +347,7 @@ X86_EXTERN_FUNC(__imp__sub_000D00F0);
 
 namespace {
 bool notebookFromOverlay = false;
+bool loadAfterPlay = false;
 
 // Run the guest's cdecl helpers on a copy; leave the interrupted call intact.
 uint32_t NotebookCall(const X86Context& parent, uint8_t* base,
@@ -360,6 +361,24 @@ uint32_t NotebookCall(const X86Context& parent, uint8_t* base,
 }
 }  // namespace
 
+X86_EXTERN_FUNC(__imp__sub_000345D0);
+X86_EXTERN_FUNC(sub_00033FB0);
+X86_EXTERN_FUNC(sub_001532C0);
+X86_FUNC(sub_000345D0) {
+    __imp__sub_000345D0(ctx, base);
+    if (!loadAfterPlay) return;
+    loadAfterPlay = false;
+    // Same cleanup as the Start+Back soft reset at 340F4, followed by
+    // the title dispatcher entry 4 (34370). Never resume the old tasks.
+    if (R32(0xE49E60) != 0 || R32(0xE49E64) != 6 || R32(0xF9BFE0)) {
+        LOGI("SH4: load cancelled during transition");
+        return;
+    }
+    NotebookCall(ctx, base, sub_00033FB0);
+    NotebookCall(ctx, base, sub_001532C0, 4);
+    LOGI("SH4: native load menu");
+}
+
 // GameStatePlay checks menu input before updating the overlay. Use the same
 // submode as the notebook, without fabricating a Room 302 event object.
 X86_FUNC(sub_000FB600) {
@@ -372,7 +391,13 @@ X86_FUNC(sub_000FB600) {
         R32(0xC91BAC) == 1 && !R32(0xC91BB0) && !R32(0xC91BB4) &&
         !R32(0xF9BFE0) && !R32(0xF9BFE4) && !R32(0xF9BFEC) &&
         R32(0xF80D60) == R32(0xF80D64) && std::isfinite(ReadF32(kHenryPosAddr));
-    if (!br::save::Tick(playable)) return;
+    const auto action = br::save::Tick(playable);
+    if (action == br::save::Action::None) return;
+    if (action == br::save::Action::Load) {
+        // Wait until the nested play dispatcher unwinds before soft reset.
+        loadAfterPlay = true;
+        return;
+    }
 
     // Reset and menu creation each allocate one entry from the native task pool.
     unsigned freeTasks = 0;
