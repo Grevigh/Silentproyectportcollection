@@ -17,7 +17,7 @@ public final class ModStudioActivity extends Activity {
     private GLSurfaceView surface;
     private TextView status, picker;
     private File cache, source;
-    private boolean heather;
+    private boolean heather, james;
     private TextView apply, export, reset;
     private float lastX;
     private boolean active;
@@ -53,7 +53,8 @@ public final class ModStudioActivity extends Activity {
         String game=getIntent().getStringExtra("game");
         if (!"sh2".equals(game) && !"sh3".equals(game) && !"sh4".equals(game)) { finish(); return; }
         heather="sh3".equals(game);
-        cache=new File(getFilesDir(),heather?"sh3-heather.mod":game+"-studio.rig");
+        james="sh2".equals(game);
+        cache=new File(getFilesDir(),james?"sh2-james.mod":heather?"sh3-heather.mod":game+"-studio.rig");
         source=new File(getFilesDir(),game+"-studio.glb");
         String target="sh2".equals(game)?"James":"sh3".equals(game)?"Heather":"Henry";
         LinearLayout root=new LinearLayout(this); root.setBackgroundColor(0xff0d111b);
@@ -99,8 +100,8 @@ public final class ModStudioActivity extends Activity {
             preview.skeleton=!preview.skeleton;
             ((TextView)v).setText(preview.skeleton?"Skeleton · On":"Skeleton · Off"); surface.requestRender();
         });
-        apply=label(box,heather?"Apply Heather · Experimental":"Enable in-game mesh test",v->saveRig());
-        reset=label(box,heather?"Restore Original":"Disable mesh test",v->{
+        apply=label(box,(heather || james)?"Apply "+target+" · Experimental":"Enable in-game mesh test",v->saveRig());
+        reset=label(box,(heather || james)?"Restore Original":"Disable mesh test",v->{
             status.setText(!cache.exists() || cache.delete()?"Original model · next launch":"Cannot disable test");
             controls(true);
         });
@@ -109,7 +110,7 @@ public final class ModStudioActivity extends Activity {
                 .putExtra(Intent.EXTRA_TITLE,game+"-mod.glb"),2));
         controls(true);
         label(box,"Back",v->finish()); setContentView(root);
-        if (source.isFile() || (!heather && cache.isFile())) load(null);
+        if (source.isFile() || (!heather && !james && cache.isFile())) load(null);
     }
 
     private void controls(boolean ready) {
@@ -152,9 +153,7 @@ public final class ModStudioActivity extends Activity {
         });
     }
 
-    private void writeHeather(StudioRig rig,OutputStream out) throws IOException {
-        File exe=ProjectStorage.findSh3PcExe(this);
-        if (exe==null) throw new IOException("Missing SH3");
+    private void writePlayer(StudioRig rig,OutputStream out) throws IOException {
         int[] pixels=new int[512*512];
         float[] uv=new float[rig.vertices.length/3];
         android.graphics.Bitmap atlas=android.graphics.Bitmap.createBitmap(512,512,android.graphics.Bitmap.Config.ARGB_8888);
@@ -190,7 +189,13 @@ public final class ModStudioActivity extends Activity {
                 }
             }
         } finally { atlas.recycle(); }
-        StudioHeather.write(new File(exe.getParentFile(),"data/chrpl.arc"),rig,uv,pixels,out);
+        if (james) {
+            StudioJames.write(rig,uv,pixels,out);
+        } else {
+            File exe=ProjectStorage.findSh3PcExe(this);
+            if (exe==null) throw new IOException("Missing SH3");
+            StudioHeather.write(new File(exe.getParentFile(),"data/chrpl.arc"),rig,uv,pixels,out);
+        }
     }
 
     private void saveRig() {
@@ -201,11 +206,11 @@ public final class ModStudioActivity extends Activity {
             try {
                 File tmp=File.createTempFile("rig-",".tmp",getFilesDir());
                 try {
-                    try (DataOutputStream out=new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))) { if (heather) writeHeather(rig,out); else rig.save(out); }
+                    try (DataOutputStream out=new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))) { if (heather || james) writePlayer(rig,out); else rig.save(out); }
                     if (Thread.currentThread().isInterrupted() || !tmp.renameTo(cache)) throw new IOException();
                 } finally { tmp.delete(); }
-                done(heather?"Heather mod ready · restart SH3":"Next launch: System → Mod Studio\nManual mesh test · no textures");
-            } catch (IOException | RuntimeException e) { done(heather?"Cannot apply · check SH3 archive and model":"Cannot enable mesh test"); }
+                done(james?"James mod ready · restart SH2":heather?"Heather mod ready · restart SH3":"Next launch: System → Mod Studio\nManual mesh test · no textures");
+            } catch (IOException | RuntimeException e) { done(james?"Cannot apply · try a simpler T-pose model":heather?"Cannot apply · check SH3 archive and model":"Cannot enable mesh test"); }
         });
     }
 

@@ -15,32 +15,8 @@ final class StudioHeather {
         ByteBuffer b=bytes(size); f.seek(at); f.readFully(b.array()); return b;
     }
 
-    // Cluster by bind position and dominant joint. Smaller grids are used only
-    // if the strips would exceed the original resource's byte budget.
-    private static int[] simplify(StudioRig r,int grid) {
-        int[] cells=new int[1<<16], keys=new int[cells.length], remap=new int[r.vertices.length/6];
-        int used=0;
-        for (int i=0;i<remap.length;i++) {
-            int p=i*6;
-            int key=joint(r,p);
-            for (int k=0;k<3;k++) key=key*512+Math.round(r.vertices[p+k]*grid);
-            int slot=(key*0x9e3779b9)>>>16;
-            while (cells[slot]!=0 && keys[slot]!=key) slot=(slot+1)&65535;
-            if (cells[slot]==0) {
-                if (++used>11000) return null;
-                keys[slot]=key; cells[slot]=i+1;
-            }
-            remap[i]=cells[slot]-1;
-        }
-        return remap;
-    }
-
-    private static int joint(StudioRig r,int p) {
-        return (int)r.vertices[p+(r.vertices[p+5]>=.5f?3:4)];
-    }
-
     private static void vertex(ByteBuffer out,StudioRig r,int id,ByteBuffer mdl,float[] uv) throws IOException {
-        int p=id*6, j=joint(r,p), bone=BONES[j], m=0xe0+bone*64;
+        int p=id*6, j=StudioRig.jointForVertex(r,p), bone=BONES[j], m=0xe0+bone*64;
         float x=r.vertices[p]*840, y=-(.5f+r.vertices[p+1])*840, z=r.vertices[p+2]*840;
         // Bring horizontal T-pose arms down to the native relaxed bind pose.
         if (j>=3 && j<=8) {
@@ -60,7 +36,7 @@ final class StudioHeather {
     }
 
     private static ByteBuffer build(StudioRig r,ByteBuffer mdl,float[] uv,int budget,int grid) throws IOException {
-        int[] remap=simplify(r,grid);
+        int[] remap=StudioRig.simplify(r,grid);
         if (remap==null) return null;
         ByteBuffer out=bytes(budget);
         int[] local=new int[remap.length], ids=new int[1200], strip=new int[3000];

@@ -7,6 +7,9 @@
 #include <map>
 
 #include "kernel/disc.h"
+#ifdef SH_GAME_SH2
+#include "games/sh2/james_overlay.h"
+#endif
 #include "kernel/kernel.h"
 #include "kernel/exports.h"
 
@@ -495,6 +498,12 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
     while (n < len) {
         uint32_t at = pages ? R32(pages + n / 0x1000 * 8) + n % 0x1000 : buf + n;
         uint32_t chunk = pages ? std::min(len - n, 0x1000 - n % 0x1000) : len;
+#ifdef SH_GAME_SH2
+        if (f->entry && br::james::Read(*MountedDisc(), *f->entry, pos + n, HostPtr(at), chunk)) {
+            n += chunk;
+            continue;
+        }
+#endif
         size_t done = f->entry ? MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk)
                       : write  ? std::fwrite(HostPtr(at), 1, chunk, f->fp)
                                : std::fread(HostPtr(at), 1, chunk, f->fp);

@@ -147,6 +147,30 @@ final class StudioRig {
         }
     }
 
+    // Cluster by bind position and dominant joint. Smaller grids are used only
+    // if the strips would exceed the original resource's byte budget.
+    static int[] simplify(StudioRig r,int grid) {
+        int[] cells=new int[1<<16], keys=new int[cells.length], remap=new int[r.vertices.length/6];
+        int used=0;
+        for (int i=0;i<remap.length;i++) {
+            int p=i*6;
+            int key=jointForVertex(r,p);
+            for (int k=0;k<3;k++) key=key*512+Math.round(r.vertices[p+k]*grid);
+            int slot=(key*0x9e3779b9)>>>16;
+            while (cells[slot]!=0 && keys[slot]!=key) slot=(slot+1)&65535;
+            if (cells[slot]==0) {
+                if (++used>11000) return null;
+                keys[slot]=key; cells[slot]=i+1;
+            }
+            remap[i]=cells[slot]-1;
+        }
+        return remap;
+    }
+
+    static int jointForVertex(StudioRig r,int p) {
+        return (int)r.vertices[p+(r.vertices[p+5]>=.5f?3:4)];
+    }
+
     static int bone(String name) {
         String n=name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]","").replace("mixamorig","");
         if (n.endsWith("hips") || n.equals("pelvis")) return 0;

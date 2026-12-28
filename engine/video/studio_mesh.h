@@ -123,8 +123,8 @@ class Adapter {
     }
 public:
     void init(const std::filesystem::path& dir,const char* game) {
-        // SH3 now selects Heather at archive read time. Ignore legacy scan caches.
-        loaded=std::strcmp(game,"sh3")!=0 && model.read(dir/(std::string(game)+"-studio.rig"));
+        // James and Heather use resource overlays. Ignore legacy scan caches.
+        loaded=std::strcmp(game,"sh3")!=0 && std::strcmp(game,"sh2")!=0 && model.read(dir/(std::string(game)+"-studio.rig"));
         mode=Off; available=0; bound=0; current=Off;
     }
     void frame() {
