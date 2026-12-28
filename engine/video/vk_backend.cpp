@@ -50,15 +50,17 @@ static_assert(sizeof(DrawConstants) <= kUboRange);
 
 // Fast single-tap blit shader for standard Present() without post-filter or gamma LUT:
 // eliminates nested loops, fwidth(), and branching across all 1M+ swapchain pixels on Mali GPUs.
+// xform carries the 2x2 Android swapchain pre-rotation matrix so SurfaceFlinger skips GPU rotation.
 const char* kFastBlitHlsl = R"(
-cbuffer B : register(b1) { float4 uvrect; float4 opts; };
+cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 src; float4 post; float4 xform; };
 Texture2D img : register(t0);
 SamplerState ls : register(s0);
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
     O o;
     float2 t = float2((id << 1) & 2, id & 2);
-    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+    float2 q = t * float2(2, -2) + float2(-1, 1);
+    o.p = float4(q.x * xform.x + q.y * xform.y, q.x * xform.z + q.y * xform.w, 0, 1);
     o.uv = uvrect.xy + t * uvrect.zw;
     return o;
 }
@@ -69,7 +71,7 @@ float4 psmain(O i) : SV_Target {
 
 // Single-tap gamma-LUT blit without fwidth() or nested supersampling loops (massive win on mobile TBDR GPUs)
 const char* kFastGammaBlitHlsl = R"(
-cbuffer B : register(b1) { float4 uvrect; float4 opts; };
+cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 src; float4 post; float4 xform; };
 Texture2D img : register(t0);
 Texture2D lut : register(t1);
 SamplerState ls : register(s0);
@@ -78,7 +80,8 @@ struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
     O o;
     float2 t = float2((id << 1) & 2, id & 2);
-    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+    float2 q = t * float2(2, -2) + float2(-1, 1);
+    o.p = float4(q.x * xform.x + q.y * xform.y, q.x * xform.z + q.y * xform.w, 0, 1);
     o.uv = uvrect.xy + t * uvrect.zw;
     return o;
 }
@@ -122,7 +125,7 @@ float4 psmain(O i) : SV_Target {
 // the present with the screen filter or anti-aliasing the player chose: the blit's, then post.x a filter (1 sharpen,
 // 2 vivid, 3 scanlines, 4 CRT) and post.y FXAA; src.xy a texel, src.z the frame's lines
 const char* kPresentHlsl = R"(
-cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 src; float4 post; };
+cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 src; float4 post; float4 xform; };
 Texture2D img : register(t0);
 Texture2D lut : register(t1);
 SamplerState ls : register(s0);
@@ -131,7 +134,8 @@ struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
     O o;
     float2 t = float2((id << 1) & 2, id & 2);
-    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+    float2 q = t * float2(2, -2) + float2(-1, 1);
+    o.p = float4(q.x * xform.x + q.y * xform.y, q.x * xform.z + q.y * xform.w, 0, 1);
     o.uv = uvrect.xy + t * uvrect.zw;
     return o;
 }
@@ -367,6 +371,75 @@ inline void ColourPalette(const uint8_t* b, bool dxt1, uint32_t pal[4]) {
     }
 }
 
+// Returns true iff every 8-byte DXT1 block across all levels/faces uses opaque 4-color mode (c0 > c1),
+// guaranteeing zero 1-bit punch-through alpha blocks so Mali/PowerVR can safely use 16-bit R5G6B5 (50% less bandwidth).
+bool IsDxt1AllOpaque(const TextureDesc& d, const uint8_t* p) {
+    if (!p || !d.data || !mem::IsCommitted(d.data)) return false;
+    const size_t bytes = TotalSize(d);
+    if (bytes < 8u || bytes > (16u << 20)) return false;
+    if (!mem::IsCommitted(d.data + uint32_t(bytes - 1u))) return false;
+    const size_t blocks = bytes >> 3;
+    for (size_t i = 0; i < blocks; ++i) {
+        const uint8_t* b = p + (i << 3);
+        const uint16_t c0 = uint16_t(b[0]) | (uint16_t(b[1]) << 8);
+        const uint16_t c1 = uint16_t(b[2]) | (uint16_t(b[3]) << 8);
+        if (c0 <= c1) return false;
+    }
+    return true;
+}
+
+// Fast opaque DXT1 -> 16-bit RGB565 (VK_FORMAT_R5G6B5_UNORM_PACK16): halves Mali-G57 texture RAM & L2 bandwidth.
+void DecodeDxt1To565(const std::vector<uint8_t>& in, uint32_t row_pitch, uint32_t w, uint32_t h, uint32_t z,
+                     std::vector<uint8_t>& out) {
+    const uint32_t bw = std::max(1u, (w + 3u) >> 2), bh = std::max(1u, (h + 3u) >> 2);
+    out.resize(size_t(w) * h * z * 2u);
+    uint16_t* dst16 = reinterpret_cast<uint16_t*>(out.data());
+    uint16_t pal[4];
+    uint16_t px[16];
+    for (uint32_t s = 0; s < z; s++) {
+        uint16_t* slice_dst = dst16 + size_t(s) * h * w;
+        for (uint32_t by = 0; by < bh; by++) {
+            const uint32_t y_base = by << 2;
+            const uint32_t y_lim = std::min(4u, h - y_base);
+            for (uint32_t bx = 0; bx < bw; bx++) {
+                const size_t at = (size_t(s) * bh + by) * row_pitch + size_t(bx) * 8u;
+                if (at + 8u > in.size()) {
+                    std::memset(px, 0, sizeof(px));
+                } else {
+                    const uint8_t* b = &in[at];
+                    const uint32_t c0 = uint32_t(b[0]) | (uint32_t(b[1]) << 8);
+                    const uint32_t c1 = uint32_t(b[2]) | (uint32_t(b[3]) << 8);
+                    const uint32_t r0 = (c0 >> 11) & 31u, g0 = (c0 >> 5) & 63u, b0 = c0 & 31u;
+                    const uint32_t r1 = (c1 >> 11) & 31u, g1 = (c1 >> 5) & 63u, b1 = c1 & 31u;
+                    pal[0] = uint16_t(c0);
+                    pal[1] = uint16_t(c1);
+                    if (c0 > c1) {
+                        const uint32_t r2 = ((2u * r0 + r1 + 1u) * 21846u) >> 16;
+                        const uint32_t g2 = ((2u * g0 + g1 + 1u) * 21846u) >> 16;
+                        const uint32_t b2 = ((2u * b0 + b1 + 1u) * 21846u) >> 16;
+                        const uint32_t r3 = ((r0 + 2u * r1 + 1u) * 21846u) >> 16;
+                        const uint32_t g3 = ((g0 + 2u * g1 + 1u) * 21846u) >> 16;
+                        const uint32_t b3 = ((b0 + 2u * b1 + 1u) * 21846u) >> 16;
+                        pal[2] = uint16_t((r2 << 11) | (g2 << 5) | b2);
+                        pal[3] = uint16_t((r3 << 11) | (g3 << 5) | b3);
+                    } else {
+                        pal[2] = uint16_t((((r0 + r1) >> 1) << 11) | (((g0 + g1) >> 1) << 5) | ((b0 + b1) >> 1));
+                        pal[3] = 0u;
+                    }
+                    uint32_t cbits;
+                    std::memcpy(&cbits, b + 4, 4);
+                    for (int i = 0; i < 16; i++) px[i] = pal[(cbits >> (i * 2)) & 3u];
+                }
+                const uint32_t x_base = bx << 2;
+                const uint32_t x_lim = std::min(4u, w - x_base);
+                for (uint32_t y = 0; y < y_lim; y++) {
+                    std::memcpy(slice_dst + size_t(y_base + y) * w + x_base, px + (y << 2), x_lim * 2u);
+                }
+            }
+        }
+    }
+}
+
 // a level of DXT1, 3 or 5 blocks (bw x bh per slice, row_pitch bytes a block row) into w x h BGRA texels
 void DecodeDxt(Host host, const std::vector<uint8_t>& in, uint32_t row_pitch, uint32_t w, uint32_t h, uint32_t z,
                std::vector<uint8_t>& out) {
@@ -587,7 +660,8 @@ struct Tex {
     Image img;
     TextureDesc d;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
-    bool decode = false;  // DXT decoded on the CPU
+    bool decode = false;      // DXT decoded on the CPU
+    bool decode_565 = false;  // all-opaque DXT1 decoded directly to 16-bit R5G6B5 (halves Mali texture bandwidth)
     uint32_t levels = 1;
     uint64_t sig = 0;
     uint64_t frame = 0;
@@ -1553,7 +1627,7 @@ private:
                                   DrawTextures& stages);
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                  DrawTextures& stages);
-    bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
+    bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key, bool use_r5g6b5 = false);
     void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
     void BuildPipelineKey(const State& s, const Assembled& a, const DrawShaders& sh, PsoKey& k);
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
@@ -1581,6 +1655,7 @@ private:
     VkQueue queue_ = VK_NULL_HANDLE;
     std::vector<const char*> dev_exts_;
     bool bc_ = false;
+    bool r5g6b5_ok_ = false;
     VkFormat depth_fmt_ = VK_FORMAT_D24_UNORM_S8_UINT;
     bool depth_linear_ = false;
     bool r32f_linear_ = false;
@@ -1620,6 +1695,7 @@ private:
     VkSwapchainKHR swap_ = VK_NULL_HANDLE;
     VkFormat swap_fmt_ = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D swap_extent_{};
+    VkSurfaceTransformFlagBitsKHR swap_transform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     std::vector<VkImage> swap_images_;
     std::vector<VkImageView> swap_views_;
     std::vector<VkSemaphore> swap_done_;
@@ -2058,8 +2134,16 @@ bool VulkanBackend::CreateDevice() {
     depth_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R32_SFLOAT, &fp);
     r32f_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    LOGI("vulkan: depth %s, BC textures %s, dyn13=%d, store_none=%d", depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
-         bc_ ? "on the GPU" : "decoded on the CPU", int(dyn_state13_), int(store_op_none_));
+    vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R5G6B5_UNORM_PACK16, &fp);
+    constexpr VkFormatFeatureFlags kNeed565 =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    r5g6b5_ok_ = (fp.optimalTilingFeatures & kNeed565) == kNeed565;
+    LOGI("vulkan: depth %s, BC textures %s%s, dyn13=%d, store_none=%d",
+         depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
+         bc_ ? "on the GPU" : "decoded on the CPU",
+         (!bc_ && r5g6b5_ok_) ? " (opaque DXT1->R5G6B5)" : "",
+         int(dyn_state13_), int(store_op_none_));
     return true;
 }
 
@@ -2107,19 +2191,36 @@ bool VulkanBackend::CreateSwapchain() {
                 break;
             }
     }
+    // Android Pre-Rotation (ARM Mali / Khronos best practice): match caps.currentTransform so SurfaceFlinger
+    // skips its extra per-frame GPU 90-degree rotation composition pass, cutting `acq` stalls & fillrate waste!
+    VkSurfaceTransformFlagBitsKHR pre_t = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    if ((caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+         caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ||
+         caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ||
+         caps.currentTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) &&
+        (caps.supportedTransforms & caps.currentTransform)) {
+        pre_t = caps.currentTransform;
+    } else if (!(caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)) {
+        pre_t = caps.currentTransform;
+    }
+    int swap_w = w, swap_h = h;
+    if (pre_t == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR || pre_t == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {
+        std::swap(swap_w, swap_h);
+    }
+    swap_w = std::clamp(swap_w, int(caps.minImageExtent.width), int(caps.maxImageExtent.width));
+    swap_h = std::clamp(swap_h, int(caps.minImageExtent.height), int(caps.maxImageExtent.height));
+
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = surface_;
     ci.minImageCount = std::max(caps.minImageCount, 3u);
     if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
     ci.imageFormat = chosen.format;
     ci.imageColorSpace = chosen.colorSpace;
-    ci.imageExtent = {uint32_t(w), uint32_t(h)};
+    ci.imageExtent = {uint32_t(swap_w), uint32_t(swap_h)};
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
-                          ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
-                          : caps.currentTransform;
+    ci.preTransform = pre_t;
     ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
                             ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
                             : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
@@ -2130,15 +2231,24 @@ bool VulkanBackend::CreateSwapchain() {
     if (swap_) vkQueueWaitIdle(queue_);
     VkSwapchainKHR fresh = VK_NULL_HANDLE;
     VkResult sr = vkCreateSwapchainKHR(dev_, &ci, nullptr, &fresh);
+    if (sr != VK_SUCCESS && pre_t != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
+        (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)) {
+        // Fallback cleanly to IDENTITY if a quirky driver rejects pre-rotated swapchain dimensions
+        pre_t = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        ci.preTransform = pre_t;
+        ci.imageExtent = {uint32_t(w), uint32_t(h)};
+        sr = vkCreateSwapchainKHR(dev_, &ci, nullptr, &fresh);
+    }
     if (sr != VK_SUCCESS) {
         if (sr == VK_ERROR_SURFACE_LOST_KHR || sr == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) surface_lost_ = true;
-        LOGE("vulkan: swap chain %dx%d failed (%d)", w, h, int(sr));
+        LOGE("vulkan: swap chain %dx%d failed (%d)", int(ci.imageExtent.width), int(ci.imageExtent.height), int(sr));
         return false;
     }
     DestroySwapchain();
     swap_ = fresh;
     swap_fmt_ = chosen.format;
     swap_extent_ = ci.imageExtent;
+    swap_transform_ = pre_t;
     uint32_t count = 0;
     vkGetSwapchainImagesKHR(dev_, swap_, &count, nullptr);
     swap_images_.resize(count);
@@ -2162,7 +2272,8 @@ bool VulkanBackend::CreateSwapchain() {
     const char* mode_str = mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO"
                          : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX"
                          : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" : "OTHER";
-    LOGI("vulkan: swap chain %ux%u, %u images, %s (%s)", w, h, count, vsync_ ? "vsync" : "no vsync", mode_str);
+    LOGI("vulkan: swap chain %ux%u (preTransform=0x%X), %u images, %s (%s)",
+         swap_extent_.width, swap_extent_.height, uint32_t(swap_transform_), count, vsync_ ? "vsync" : "no vsync", mode_str);
     return true;
 }
 
@@ -3393,8 +3504,8 @@ void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
 
 // src over the rect of dst through the blit shader: its constants first, then the rendering
 void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float uvrect[4], const BlitOptions& o) {
-    float c[8] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3], o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f,
-                  float(o.taps), o.mul};
+    float c[20] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3], o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f,
+                   float(o.taps), o.mul, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1};
     Alloc cb = Constants(c, sizeof(c));
     const bool simple_blit = (o.taps <= 1 && !o.alpha && !o.over && o.mul == 1.0f);
     const char* blit_src = simple_blit ? (o.gamma ? kFastGammaBlitHlsl : kFastBlitHlsl) : kBlitHlsl;
@@ -3586,12 +3697,13 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     return t.img.view;
 }
 
-bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key) {
+bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key, bool use_r5g6b5) {
     Retire(tx.img);
     tx = Tex{};
     tx.d = d;
     bool bc = fi.compressed;
     tx.decode = bc && !bc_;
+    tx.decode_565 = tx.decode && fi.host == Host::BC1 && use_r5g6b5 && r5g6b5_ok_;
     switch (fi.host) {
         case Host::BC1: tx.fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
         case Host::BC2: tx.fmt = VK_FORMAT_BC2_UNORM_BLOCK; break;
@@ -3599,7 +3711,7 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
         case Host::R32F: tx.fmt = VK_FORMAT_R32_SFLOAT; break;
         default: tx.fmt = kBgra; break;
     }
-    if (tx.decode) tx.fmt = kBgra;
+    if (tx.decode) tx.fmt = tx.decode_565 ? VK_FORMAT_R5G6B5_UNORM_PACK16 : kBgra;
     uint32_t w = d.width, h = d.height;
     tx.levels = d.levels;
     if (bc && ((w & 3) || (h & 3))) {
@@ -3667,12 +3779,18 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
             uint32_t mw = std::max(tx.img.w >> l, 1u), mh = std::max(tx.img.h >> l, 1u), md = std::max(tx.img.d >> l, 1u);
             const std::vector<uint8_t>* src = &px;
             if (tx.decode) {
-                DecodeDxt(fi.host, px, pitch, mw, mh, md, decoded);
-                pitch = mw * 4;
+                if (tx.decode_565) {
+                    DecodeDxt1To565(px, pitch, mw, mh, md, decoded);
+                    pitch = mw * 2;
+                } else {
+                    DecodeDxt(fi.host, px, pitch, mw, mh, md, decoded);
+                    pitch = mw * 4;
+                }
                 src = &decoded;
             }
-            // rows as Vulkan reads them packed: block rows for DXT, texel rows else
-            uint32_t row = bc ? std::max(1u, (mw + 3) / 4) * block : mw * 4;
+            // rows as Vulkan reads them packed: block rows for DXT, 2B/4B texel rows else
+            uint32_t bpp = tx.decode_565 ? 2u : 4u;
+            uint32_t row = bc ? std::max(1u, (mw + 3) / 4) * block : mw * bpp;
             uint32_t rows = bc ? std::max(1u, (mh + 3) / 4) : mh;
             size_t src_rows = pitch ? src->size() / pitch / md : 0;
             Alloc a = Upload(VkDeviceSize(row) * rows * md, 16);
@@ -3719,7 +3837,11 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     }
     Tex& tx = *tp;
     bool same = SameTexture(tx, d);
-    if (!same && !CreateTexture(tx, d, fi, key)) return VK_NULL_HANDLE;
+    const uint8_t* raw_p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+    if (!same) {
+        bool opaque_bc1 = (!bc_ && r5g6b5_ok_ && fi.host == Host::BC1) && IsDxt1AllOpaque(d, raw_p);
+        if (!CreateTexture(tx, d, fi, key, opaque_bc1)) return VK_NULL_HANDLE;
+    }
     Tex& t = tx;
     if (t.frame != presents_ + 1 || !same || t.palette != palette.hash) {
         t.frame = presents_ + 1;
@@ -3743,10 +3865,17 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         if (check_mem) {
             uint64_t sig = MemSig(d.data, TotalSize(d)) ^ de ^ palette.hash;
             if (sig != t.sig || !same) {
+                // If an existing 16-bit R5G6B5 DXT1 texture is dynamically rewritten with 1-bit alpha blocks,
+                // seamlessly promote it back to 32-bit BGRA so alpha cutouts are never lost.
+                if (t.decode_565 && !IsDxt1AllOpaque(d, raw_p)) {
+                    if (!CreateTexture(t, d, fi, key, false)) return VK_NULL_HANDLE;
+                    t.frame = presents_ + 1;
+                    t.palette = palette.hash;
+                    t.dirty_epoch = de;
+                }
                 t.sig = sig;
                 t.stable = 0;
-                UploadTexture(t, d, fi, static_cast<const uint8_t*>(kernel::HostPtr(d.data)),
-                              palette.va ? palette.colours : nullptr);
+                UploadTexture(t, d, fi, raw_p, palette.va ? palette.colours : nullptr);
             } else if (t.stable < 16) {
                 t.stable++;
             }
@@ -4550,9 +4679,16 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
     constexpr uint64_t kAcquireTimeout = 500'000'000;
     for (int tries = 0; tries < 2; tries++) {
         VkResult r = vkAcquireNextImageKHR(dev_, swap_, kAcquireTimeout, CurrentFrame().acquire, VK_NULL_HANDLE, &index);
-        // suboptimal is left alone: Android says so every frame on a turned screen, where only the compositor's
-        // rotation differs, and making the chain again each frame freed images the GPU was still drawing (Mali)
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) return true;
+        if (r == VK_SUCCESS) return true;
+        if (r == VK_SUBOPTIMAL_KHR) {
+            // Only recreate on SUBOPTIMAL when the physical rotation actually changed (e.g., phone flipped 180 deg)
+            VkSurfaceCapabilitiesKHR caps{};
+            if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps) == VK_SUCCESS &&
+                caps.currentTransform != swap_transform_) {
+                swap_stale_ = true;
+            }
+            return true;
+        }
         if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
         if (r == VK_ERROR_SURFACE_LOST_KHR) {
             surface_lost_ = true;
@@ -4575,11 +4711,28 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &b);
-    // the frame letterboxed to the game's aspect over black
-    float w = float(swap_extent_.width), h = float(swap_extent_.height);
-    float aspect = br::host::DisplayAspect(w / std::max(h, 1.0f));
-    float vw = std::min(w, h * aspect), vh = vw / aspect;
-    float c[16] = {0, 0, 1, 1, gamma_ ? 1.0f : 0.0f, 0, 1, 1};
+    // Logical display dimensions (un-swapped when Android pre-rotation swaps physical swapchain W/H)
+    const bool rot90 = (swap_transform_ == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+                        swap_transform_ == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+    float pw = float(swap_extent_.width), ph = float(swap_extent_.height);
+    float lw = rot90 ? ph : pw;
+    float lh = rot90 ? pw : ph;
+    float aspect = br::host::DisplayAspect(lw / std::max(lh, 1.0f));
+    float vw = std::min(lw, lh * aspect), vh = vw / aspect;
+    float mx = (lw - vw) * 0.5f, my = (lh - vh) * 0.5f;
+    // Physical letterbox viewport & 2x2 NDC pre-rotation matrix matching swap_transform_
+    float vp_x = rot90 ? my : mx;
+    float vp_y = rot90 ? mx : my;
+    float vp_w = rot90 ? vh : vw;
+    float vp_h = rot90 ? vw : vh;
+    float c[20] = {0, 0, 1, 1, gamma_ ? 1.0f : 0.0f, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1};
+    if (swap_transform_ == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) {
+        c[16] = 0.0f; c[17] = 1.0f; c[18] = -1.0f; c[19] = 0.0f;
+    } else if (swap_transform_ == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) {
+        c[16] = -1.0f; c[17] = 0.0f; c[18] = 0.0f; c[19] = -1.0f;
+    } else if (swap_transform_ == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {
+        c[16] = 0.0f; c[17] = -1.0f; c[18] = 1.0f; c[19] = 0.0f;
+    }
     const auto& cfg = br::config::Current();
     uint32_t filter = cfg.post_filter;
     bool fxaa = cfg.fxaa;
@@ -4603,7 +4756,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         const VkSampler samplers[4] = {linear_, point_, point_, point_};
         set = Set(views, samplers);
     }
-    bool covers_all = pipe && (vw >= w - 1.0f && vh >= h - 1.0f);
+    bool covers_all = pipe && (vw >= lw - 1.0f && vh >= lh - 1.0f);
     VkRenderingAttachmentInfoKHR ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
     ca.imageView = swap_views_[index];
     ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -4630,8 +4783,8 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     if (pipe) {
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         BindSet(set, cbuf.off, cbuf.off);
-        SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
-        SetScissor(0, 0, int32_t(w), int32_t(h));
+        SetViewport(vp_x, vp_y, vp_w, vp_h);
+        SetScissor(0, 0, int32_t(pw), int32_t(ph));
         vkCmdDraw(cb, 3, 1, 0, 0);
     }
     RenderUi();

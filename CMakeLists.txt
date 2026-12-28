@@ -143,7 +143,7 @@ function(add_sh_recomp_target TARGET_NAME GAME_MACRO CONFIG_TOML GEN_DIR)
         PROPERTIES COMPILE_OPTIONS "-include;${REPO}/engine/compat/crt_shim.h;-O3;-flto=thin;-fomit-frame-pointer;-ffp-contract=fast;-ffunction-sections;-fdata-sections"
     )
     set_source_files_properties(${RECOMP_SOURCES}
-        PROPERTIES COMPILE_OPTIONS "-O3;-w;-fno-strict-aliasing;-fsigned-char;-fomit-frame-pointer;-ffunction-sections;-fdata-sections"
+        PROPERTIES COMPILE_OPTIONS "-O3;-w;-fno-strict-aliasing;-fsigned-char;-fomit-frame-pointer;-ffp-contract=fast;-ffunction-sections;-fdata-sections"
     )
 
     target_link_libraries(${TARGET_NAME} PRIVATE
@@ -226,7 +226,7 @@ if(EXISTS "${XBE_GENERATED_SH3_PC}/x86_func_mapping.cpp")
         PROPERTIES COMPILE_OPTIONS "-include;${REPO}/engine/compat/crt_shim.h;-O3;-flto=thin;-fomit-frame-pointer;-ffp-contract=fast;-ffunction-sections;-fdata-sections"
     )
     set_source_files_properties(${SH3PC_RECOMP_SOURCES}
-        PROPERTIES COMPILE_OPTIONS "-O3;-w;-fno-strict-aliasing;-fsigned-char;-fomit-frame-pointer;-ffunction-sections;-fdata-sections"
+        PROPERTIES COMPILE_OPTIONS "-O3;-w;-fno-strict-aliasing;-fsigned-char;-fomit-frame-pointer;-ffp-contract=fast;-ffunction-sections;-fdata-sections"
     )
 
     target_link_libraries(sh3pcrecomp PRIVATE
@@ -296,7 +296,7 @@ if(EXISTS "${XBE_GENERATED_CHAOS}/x86_func_mapping.cpp")
         PROPERTIES COMPILE_OPTIONS "-include;${REPO}/engine/compat/crt_shim.h;-O3;-flto=thin;-fomit-frame-pointer;-ffp-contract=fast;-ffunction-sections;-fdata-sections"
     )
     set_source_files_properties(${CHAOS_RECOMP_SOURCES}
-        PROPERTIES COMPILE_OPTIONS "-O3;-w;-fno-strict-aliasing;-fsigned-char;-fomit-frame-pointer;-ffunction-sections;-fdata-sections"
+        PROPERTIES COMPILE_OPTIONS "-O3;-w;-fno-strict-aliasing;-fsigned-char;-fomit-frame-pointer;-ffp-contract=fast;-ffunction-sections;-fdata-sections"
     )
 
     target_link_libraries(chaosrecomp PRIVATE

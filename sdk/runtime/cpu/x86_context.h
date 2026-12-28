@@ -26,7 +26,7 @@ struct alignas(64) X86Context {
     void* host;
 };
 
-using X86Func = void(X86Context& __restrict ctx, uint8_t* base);
+using X86Func = void(X86Context& __restrict ctx, uint8_t* __restrict base);
 
 struct X86FuncMapping {
     uint32_t guest;

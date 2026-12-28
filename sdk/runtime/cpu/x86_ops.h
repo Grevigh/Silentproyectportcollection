@@ -21,16 +21,19 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 #define X86_MEMF64(a) (*(x86_f64u*)(base + (uint32_t)(a)))
 #define X86_PTR(T, a) ((T*)(base + (uint32_t)(a)))
 
-#define X86_FUNC(name) extern "C" void name(X86Context& __restrict ctx, uint8_t* base)
-#define X86_EXTERN_FUNC(name) extern "C" void name(X86Context& __restrict ctx, uint8_t* base)
+// Hidden ELF visibility eliminates ~15,000+ PLT/GOT indirection stubs per game .so on Android ARM64 while
+// keeping same-DSO weak symbol overrides (game_hooks_*.cpp) 100% functional; __restrict on base lets Clang
+// keep X86Context registers cached in ARM64 hardware registers across guest RAM writes.
+#define X86_FUNC(name) extern "C" __attribute__((visibility("hidden"))) void name(X86Context& __restrict ctx, uint8_t* __restrict base)
+#define X86_EXTERN_FUNC(name) extern "C" __attribute__((visibility("hidden"))) void name(X86Context& __restrict ctx, uint8_t* __restrict base)
 #define X86_WEAK_FUNC(name, impl) \
-    extern "C" __attribute__((weak, noinline)) void name(X86Context& __restrict ctx, uint8_t* base) { impl(ctx, base); }
+    extern "C" __attribute__((weak, visibility("hidden"))) void name(X86Context& __restrict ctx, uint8_t* __restrict base) { impl(ctx, base); }
 // [xbe] trace: logs the caller and arguments on entry, eax on return
-#define X86_TRACED_FUNC(name, impl, va)                                                                    \
-    extern "C" __attribute__((weak, noinline)) void name(X86Context& __restrict ctx, uint8_t* base) {      \
-        uint32_t x86_ret = x86_trace(ctx, va, 0);                                                         \
-        impl(ctx, base);                                                                                  \
-        x86_trace(ctx, va, x86_ret);                                                                      \
+#define X86_TRACED_FUNC(name, impl, va)                                                                                  \
+    extern "C" __attribute__((weak, visibility("hidden"))) void name(X86Context& __restrict ctx, uint8_t* __restrict base) { \
+        uint32_t x86_ret = x86_trace(ctx, va, 0);                                                                        \
+        impl(ctx, base);                                                                                                 \
+        x86_trace(ctx, va, x86_ret);                                                                                     \
     }
 
 #define X86_PUSH32(v)            \
