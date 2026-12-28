@@ -330,18 +330,6 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 });
             }
 
-            final String[] shadowModes = {"High", "Low (Half-Res)", "Off"};
-            addOptionRow("Shadow Quality", () -> shadowModes[settings.shadowQuality % shadowModes.length], dir -> {
-                settings.shadowQuality = (settings.shadowQuality + (dir == 0 ? 1 : dir) + shadowModes.length) % shadowModes.length;
-                settings.perfPreset = SettingsStore.PRESET_CUSTOM;
-            });
-
-            final String[] postFxModes = {"High", "Low (Half-Res)", "Fast"};
-            addOptionRow("Post-FX (DOF & Blur)", () -> postFxModes[settings.postFxQuality % postFxModes.length], dir -> {
-                settings.postFxQuality = (settings.postFxQuality + (dir == 0 ? 1 : dir) + postFxModes.length) % postFxModes.length;
-                settings.perfPreset = SettingsStore.PRESET_CUSTOM;
-            });
-
             if (!"sh4".equals(ProjectStorage.getActiveGame())) {
                 addToggleRow("Film Grain / Noise", () -> settings.filmGrain, v -> {
                     settings.filmGrain = v;

@@ -643,10 +643,36 @@ public final class LauncherActivity extends Activity {
         }
     }
 
+    private void stylePlayButton(TextView btn, boolean disabled) {
+        if (btn == null) return;
+        if (disabled) {
+            btn.setText("PLAY");
+            btn.setTextColor(0x99CBD5E1);
+            btn.setAlpha(0.65f);
+            GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[] {0xC0334155, 0xC0475569});
+            bg.setCornerRadius(dp(19));
+            bg.setStroke(dp(1), 0x4494A3B8);
+            btn.setBackground(bg);
+        } else {
+            btn.setText("PLAY");
+            btn.setTextColor(0xFFF8FAFC);
+            btn.setAlpha(1.0f);
+            GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[] {0xE0991B1B, 0xE0DC2626});
+            bg.setCornerRadius(dp(19));
+            bg.setStroke(dp(1), 0x55FCA5A5);
+            btn.setBackground(bg);
+        }
+    }
+
     private void updateSelectedViews() {
         GameEntry g = games[selectedIndex];
         dockTitleView.setText(g.title);
         heroTitleView.setText(g.title);
+        boolean isWip = ProjectStorage.GAME_CHAOS.equals(g.id);
+        stylePlayButton(dockPlayButton, isWip);
+        stylePlayButton(heroPlayButton, isWip);
 
         for (int i = 0; i < games.length; i++) {
             boolean active = (i == selectedIndex);
@@ -1308,11 +1334,15 @@ public final class LauncherActivity extends Activity {
     // =========================================================================
 
     private void launchSelectedGame() {
+        GameEntry g = games[selectedIndex];
+        if (ProjectStorage.GAME_CHAOS.equals(g.id)) {
+            Toast.makeText(this, "Chaos Legion masih dalam pengembangan (Coming Soon)", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (!ProjectStorage.hasAllFilesAccess(this)) {
             showStoragePermissionDialog();
             return;
         }
-        GameEntry g = games[selectedIndex];
         ProjectStorage.setActiveGame(g.id);
         if (!ProjectStorage.hasUsableIso(this)) {
             Toast.makeText(this, "File " + g.title + " belum ditemukan", Toast.LENGTH_SHORT).show();

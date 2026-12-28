@@ -146,8 +146,10 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeApplyConfig
     c.anisotropy = uint32_t(anisotropy);
     c.post_filter = uint32_t(postFilter);
     c.fxaa = (fxaa == JNI_TRUE);
-    c.shadow_quality = std::min(uint32_t(std::max(0, int(shadowQuality))), 2u);
-    c.postfx_quality = std::min(uint32_t(std::max(0, int(postFxQuality))), 2u);
+    c.shadow_quality = 0u;
+    c.postfx_quality = 0u;
+    (void)shadowQuality;
+    (void)postFxQuality;
     c.film_grain = (filmGrain == JNI_TRUE);
     c.camera_mode = uint32_t(cameraMode);
     c.camera_fov = (cameraFov <= 0) ? 0u : uint32_t(std::clamp(int(cameraFov), 40, 100));

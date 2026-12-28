@@ -33,9 +33,6 @@ X86_EXTERN_FUNC(__imp__sub_00472E40);  // CameraCutLatch check in sub_004D3A50 (
 X86_EXTERN_FUNC(__imp__sub_0060BAF0);  // atan2f in sub_004D3A50 (2D heading)
 X86_EXTERN_FUNC(__imp__sub_0046EEA0);  // SelectTarget(float* player, float* aimPoint)
 X86_EXTERN_FUNC(__imp__sub_004D4700);  // FaceTarget(int useAimPoint)
-X86_EXTERN_FUNC(__imp__sub_00490690);  // Soft Shadow Render Pass (early-out when shadow_quality == Off)
-X86_EXTERN_FUNC(__imp__sub_00491320);  // Soft Shadow Composite Pass 1 (early-out when shadow_quality == Off)
-X86_EXTERN_FUNC(__imp__sub_004913C0);  // Soft Shadow Composite Pass 2 (early-out when shadow_quality == Off)
 X86_EXTERN_FUNC(__imp__sub_0042BC50);  // Screen Filter / Noise Effect dispatcher ([0x0072D277] enable, [0x0072D270] mode)
 X86_EXTERN_FUNC(__imp__sub_00436180);  // Per-frame CPU DXT3 Film Grain texture generator (LockRect + LCG)
 X86_EXTERN_FUNC(__imp__sub_0043AB80);  // 3D Projection ScaleX (Hor+ true widescreen, no horizontal stretching)
@@ -1005,31 +1002,6 @@ X86_FUNC(sub_004D4700) {
         return;
     }
     __imp__sub_004D4700(ctx, base);
-}
-
-// Optional Performance Hook: skip ALL THREE SH3 Soft Shadow functions (render + both composite passes)
-// cleanly when Shadow Quality == Off (2) — matches SH3's native [0x008E2B88]==0 early-out so there is
-// ZERO render glitch, while Fog, Flashlight, and main scene lighting remain 100% untouched.
-X86_FUNC(sub_00490690) {
-    if (br::config::Current().shadow_quality >= 2u) {
-        ctx.esp += 4u;
-        return;
-    }
-    __imp__sub_00490690(ctx, base);
-}
-X86_FUNC(sub_00491320) {
-    if (br::config::Current().shadow_quality >= 2u) {
-        ctx.esp += 4u;
-        return;
-    }
-    __imp__sub_00491320(ctx, base);
-}
-X86_FUNC(sub_004913C0) {
-    if (br::config::Current().shadow_quality >= 2u) {
-        ctx.esp += 4u;
-        return;
-    }
-    __imp__sub_004913C0(ctx, base);
 }
 
 // Optional Performance Hook: SH3 Film Grain / Noise Filter toggle (default On).

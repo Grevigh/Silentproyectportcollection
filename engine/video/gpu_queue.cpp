@@ -34,6 +34,8 @@ constexpr uint32_t kBatchCommands = 64;
 constexpr uint32_t kHeaderBytes = 20;
 constexpr uint32_t kHeaderSlot = 32;
 constexpr uint32_t kHeaderRing = 1u << 20;  // guest memory for header copies; a copy is renewed after half a ring
+constexpr uint32_t kVbRingSize = 8u << 20;  // 8 MB rotating snapshot ring for dynamic VBs (eliminates SH2/SH4 WaitResource stalls!)
+constexpr uint32_t kMaxSnapVbBytes = 256u * 1024u;
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
@@ -139,6 +141,7 @@ public:
           vsc_range_(VscStateRange()),
           ff_ranges_(FixedStateRanges()) {
         ring_ = mem::AllocSystem(kHeaderRing, 64);
+        vb_ring_ = mem::AllocSystem(kVbRingSize, 64);
         cur_ = NewBatch();
         std::thread([this] { Run(); }).detach();
     }
@@ -157,7 +160,75 @@ public:
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         auto t = Clock::now();
-        SendState(s, false);
+        // Adaptive Dynamic-VB Snapshotting: for any Vertex Buffer that the game previously blocked on via
+        // WaitResource (D3D_BlockOnResource / BlockUntilNotBusy), snapshot the exact drawn vertex slice into
+        // vb_ring_ right now so the CPU can overwrite the original VB immediately on the next frame with 0ms stall!
+        std::array<State::Stream, 16> snap_streams;
+        uint32_t snap_mask = 0;
+        if (!dynamic_vbs_.empty() && vb_ring_ && count > 0) {
+            bool any_dyn = false;
+            for (const auto& st : s.streams) {
+                if (st.vb && dynamic_vbs_.count(st.vb)) {
+                    any_dyn = true;
+                    break;
+                }
+            }
+            if (any_dyn) {
+                uint32_t first_v = start;
+                uint32_t span = count;
+                if (indices) {
+                    uint16_t lo = 0xFFFFu, hi = 0u;
+                    uint32_t i = 0;
+                    if (count >= 8) {
+                        uint16x8_t vlo = vdupq_n_u16(0xFFFFu);
+                        uint16x8_t vhi = vdupq_n_u16(0u);
+                        for (; i + 8 <= count; i += 8) {
+                            uint16x8_t v = vld1q_u16(reinterpret_cast<const uint16_t*>(indices + i * 2));
+                            vlo = vminq_u16(vlo, v);
+                            vhi = vmaxq_u16(vhi, v);
+                        }
+                        lo = vminvq_u16(vlo);
+                        hi = vmaxvq_u16(vhi);
+                    }
+                    for (; i < count; ++i) {
+                        uint16_t v;
+                        std::memcpy(&v, indices + i * 2, 2);
+                        if (v < lo) lo = v;
+                        if (v > hi) hi = v;
+                    }
+                    first_v = uint32_t(lo) + s.base_vertex;
+                    span = uint32_t(hi - lo) + 1u;
+                }
+                snap_streams = s.streams;
+                for (size_t i = 0; i < 16; ++i) {
+                    const auto& st = s.streams[i];
+                    if (!st.vb || !dynamic_vbs_.count(st.vb)) continue;
+                    uint32_t stride = st.stride ? st.stride : (s.vs ? s.vs->stream_stride[i] : 0u);
+                    if (!stride || !span) continue;
+                    uint64_t byte_off64 = uint64_t(first_v) * stride;
+                    uint64_t byte_len64 = uint64_t(span) * stride;
+                    if (byte_len64 == 0 || byte_len64 > kMaxSnapVbBytes || byte_off64 > 0x08000000ull) continue;
+                    uint32_t byte_off = uint32_t(byte_off64);
+                    uint32_t byte_len = uint32_t(byte_len64);
+                    uint32_t src_va = mem::VirtualFromPhysical(kernel::R32(st.vb + 4));
+                    if (!src_va || !mem::IsCommitted(src_va + byte_off) ||
+                        !mem::IsCommitted(src_va + byte_off + byte_len - 1u)) {
+                        continue;
+                    }
+                    uint32_t snap_va = AllocVbSnap(byte_len);
+                    // Ensure snap_va - byte_off stays above physical RAM (<64MB) so VirtualFromPhysical(PhysicalFromVirtual) is identity
+                    if (!snap_va || snap_va <= byte_off || (snap_va - byte_off) < 0x10000000u) continue;
+                    std::memcpy(kernel::HostPtr(snap_va), kernel::HostPtr(src_va + byte_off), byte_len);
+                    uint8_t hdr[12] = {};
+                    std::memcpy(hdr, kernel::HostPtr(st.vb), 12);
+                    uint32_t fake_pa = mem::PhysicalFromVirtual(snap_va - byte_off);
+                    std::memcpy(hdr + 4, &fake_pa, 4);
+                    snap_streams[i].vb = Scratch(hdr, 12);
+                    snap_mask |= (1u << i);
+                }
+            }
+        }
+        SendState(s, false, snap_mask ? &snap_streams : nullptr, snap_mask);
         Cmd c{Op::Draw};
         c.a = prim;
         c.b = start;
@@ -169,7 +240,9 @@ public:
         cur_->cmds.push_back(c);
         for (uint32_t tex : s.textures) Use(tex);
         for (uint32_t pal : s.palettes) Use(pal);
-        for (const auto& st : s.streams) Use(st.vb);
+        for (size_t i = 0; i < s.streams.size(); ++i) {
+            if (!(snap_mask & (1u << i))) Use(s.streams[i].vb);
+        }
         Use(s.rt.header);
         Use(s.zs.header);
         Written(s.rt);
@@ -282,6 +355,12 @@ public:
     void WaitResource(uint32_t resource) override {
         auto it = last_use_.find(resource);
         if (it != last_use_.end()) Wait(it->second, WaitFor::Resource, "resource");
+        // Promote repeatedly-locked Vertex Buffers (D3DCOMMON_TYPE_VERTEXBUFFER == 0x00000) to adaptive
+        // snapshot mode so subsequent frames never stall waiting for the render thread / Present!
+        if (resource && vb_ring_ && mem::IsCommitted(resource) &&
+            (kernel::R32(resource) & 0x70000u) == 0u && dynamic_vbs_.size() < 256u) {
+            dynamic_vbs_.insert(resource);
+        }
     }
 
 private:
@@ -331,6 +410,25 @@ private:
         return at;
     }
 
+    uint32_t AllocVbSnap(uint32_t n) {
+        if (!vb_ring_ || n > kVbRingSize / 2) return 0;
+        uint32_t size = (n + 63u) & ~63u;
+        uint64_t off = vb_ring_pos_ % kVbRingSize;
+        if (off + size > kVbRingSize) {
+            vb_ring_pos_ += kVbRingSize - off;
+            off = 0;
+        }
+        uint64_t half_before = vb_ring_pos_ / (kVbRingSize / 2);
+        uint32_t at = vb_ring_ + uint32_t(off);
+        vb_ring_pos_ += size;
+        uint64_t half_after = vb_ring_pos_ / (kVbRingSize / 2);
+        if (half_after != half_before) {
+            if (vb_half_id_) Wait(vb_half_id_, WaitFor::Frame, nullptr);
+            vb_half_id_ = cur_->id;
+        }
+        return at;
+    }
+
     // A header as it is now. The console's push buffer takes a texture's format and address, and a surface's or vertex
     // buffer's address, when they are set; the title points the same header elsewhere before the GPU gets there.
     uint32_t Header(uint32_t header) {
@@ -373,7 +471,8 @@ private:
     }
 
     // what changed since the last command, in 64 byte pieces
-    void SendState(const State& s, bool is_clear = false) {
+    void SendState(const State& s, bool is_clear = false, const std::array<State::Stream, 16>* snap_streams = nullptr,
+                   uint32_t snap_mask = 0) {
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
         Cmd c{Op::State};
         size_t first = cur_->bytes.size();
@@ -392,8 +491,10 @@ private:
         std::array<uint32_t, 4> palettes;
         for (size_t i = 0; i < 4; i++) palettes[i] = Header(s.palettes[i]);
         Delta(&sent_.palettes, &palettes, sizeof(palettes));
-        auto streams = s.streams;
-        for (auto& st : streams) st.vb = Header(st.vb);
+        auto streams = snap_streams ? *snap_streams : s.streams;
+        for (size_t i = 0; i < streams.size(); ++i) {
+            if (!(snap_mask & (1u << i))) streams[i].vb = Header(streams[i].vb);
+        }
         Delta(&sent_.streams, &streams, sizeof(streams));
         Surface rt = s.rt;
         Surface zs = s.zs;
@@ -538,6 +639,10 @@ private:
     std::array<Recent<uint64_t>, 64> recent_uses_{};
     uint32_t ring_ = 0;
     uint64_t ring_pos_ = 0;
+    uint32_t vb_ring_ = 0;
+    uint64_t vb_ring_pos_ = 0;
+    uint64_t vb_half_id_ = 0;
+    std::unordered_set<uint32_t> dynamic_vbs_;
     Batch* cur_ = nullptr;
     State sent_;  // the state as the render thread will have it
     std::unordered_map<uint32_t, uint64_t> last_use_;

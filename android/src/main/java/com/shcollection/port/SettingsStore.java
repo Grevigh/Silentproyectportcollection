@@ -87,8 +87,8 @@ public final class SettingsStore {
             anisotropy = 0;
             postFilter = 0;
             fxaa = false;
-            shadowQuality = 1;
-            postFxQuality = 1;
+            shadowQuality = 0;
+            postFxQuality = 0;
             filmGrain = false;
         } else if (preset == PRESET_BALANCED) {
             renderScale = 100;
@@ -127,8 +127,8 @@ public final class SettingsStore {
         s.anisotropy = p.getInt("anisotropy", 2);
         s.postFilter = p.getInt("postFilter", 0);
         s.fxaa = p.getBoolean("fxaa", false);
-        s.shadowQuality = Math.max(0, Math.min(2, p.getInt("shadowQuality", 0)));
-        s.postFxQuality = Math.max(0, Math.min(2, p.getInt("postFxQuality", 0)));
+        s.shadowQuality = 0;
+        s.postFxQuality = 0;
         s.filmGrain = p.getBoolean("filmGrain", true);
         s.cameraMode = Math.max(0, Math.min(1, p.getInt("cameraMode", 1)));
         int savedFov = p.getInt("cameraFov", 0);

@@ -2008,8 +2008,6 @@ private:
     Target* draw_ds_ = nullptr;
     uint32_t guest_w_ = 640, guest_h_ = 480;
     float scale_ = 1.0f;
-    uint32_t shadow_q_ = 0;  // 0=High, 1=Low (Half-Res RT), 2=Off/Minimal
-    uint32_t postfx_q_ = 0;  // 0=High, 1=Low (Half-Res DOF/Blur), 2=Fast (Quarter-Res)
     Assembled asm_;
     OverlayTracker overlays_;
     std::vector<uint8_t> tex_px_;
@@ -2053,10 +2051,8 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     Begin();
     ui_ = InitUi();
     scale_ = app::RenderScale(guest_h_);
-    shadow_q_ = br::config::Current().shadow_quality;
-    postfx_q_ = br::config::Current().postfx_quality;
-    LOGI("vulkan: %ux%u guest, %ux%u screen, render scale %.3f (shd=%u, pfx=%u)", width, height,
-         swap_extent_.width, swap_extent_.height, scale_, shadow_q_, postfx_q_);
+    LOGI("vulkan: %ux%u guest, %ux%u screen, render scale %.3f", width, height,
+         swap_extent_.width, swap_extent_.height, scale_);
     return true;
 }
 
@@ -3634,31 +3630,8 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.depth = depth;
     t.gw = gw;
     t.gh = gh;
-    // Scale ONLY true small offscreen effect RTs (shadow maps & Blur/DOF/Bloom <= 320x256) per quality
-    // settings! NEVER shrink SH3's 512x512 main 3D scene RT or the 640x480 backbuffer so the main 3D
-    // picture, FOG, and Flashlight always stay 100% razor-sharp (zero blurriness / "butek").
-    float rt_scale = scale_;
-    const bool is_effect_rt = (gw < guest_w_ || gh < guest_h_) && (gw <= 320u && gh <= 256u);
-    if (is_effect_rt) {
-        const float base_eff = std::min(scale_, 1.0f);
-        auto q_scale = [&](uint32_t q) -> float {
-            if (q == 0u) return scale_;
-            return (q == 1u) ? (0.5f * base_eff) : (0.25f * base_eff);
-        };
-        const float shd_sc = q_scale(shadow_q_);
-        const float pfx_sc = q_scale(postfx_q_);
-        if (depth) {
-            rt_scale = shd_sc;
-        } else if (gw == gh && gw <= 256u) {
-            // Square <=256 RTs (SH3/SH2/SH4 soft shadows & DOF/blur): never larger than companion depth
-            rt_scale = std::min(shd_sc, pfx_sc);
-        } else {
-            rt_scale = pfx_sc;
-        }
-    }
-    const uint32_t min_dim = is_effect_rt ? 32u : 1u;
-    t.w = std::max(std::min(gw, min_dim), uint32_t(std::lround(gw * rt_scale)));
-    t.h = std::max(std::min(gh, min_dim), uint32_t(std::lround(gh * rt_scale)));
+    t.w = std::max(1u, uint32_t(std::lround(gw * scale_)));
+    t.h = std::max(1u, uint32_t(std::lround(gh * scale_)));
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                               (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     if (!CreateImage(t.img, depth ? depth_fmt_ : kBgra, t.w, t.h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) {
@@ -4346,10 +4319,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         pso_k.zslope = 0.0f;
         std::memset(pso_k.strides, 0, sizeof(pso_k.strides));
     }
-    // Compile cold 3D PSOs asynchronously on LITTLE cores after boot warmup; keep 2D/UI synchronous
-    // so menus, text, and screen fades never drop a frame.
-    const bool allow_async_pso = (presents_ > 30) && !a.pretransformed;
-    VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps, allow_async_pso);
+    // Compile synchronously using our warm disk cache + Vulkan 1.3 dynamic state so 3D characters,
+    // monsters, and shadows in SH2/SH3/SH4 NEVER blink or vanish for frames on cold PSO hits.
+    VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps, false);
     if (!pipe) return;
 
     // Only flush the upload ring if the two UBOs themselves would overflow f->upload.buf;
@@ -5134,9 +5106,7 @@ void VulkanBackend::ReleaseOldTextures() {
 
 void VulkanBackend::ApplySettings() {
     float want = app::RenderScale(guest_h_);
-    const uint32_t want_shd = br::config::Current().shadow_quality;
-    const uint32_t want_pfx = br::config::Current().postfx_quality;
-    if (std::fabs(want - scale_) <= 1e-4f && want_shd == shadow_q_ && want_pfx == postfx_q_) return;
+    if (std::fabs(want - scale_) <= 1e-4f) return;
     Submit(true, false);
     for (auto& [key, t] : targets_) {
         Retire(t.img);
@@ -5146,9 +5116,7 @@ void VulkanBackend::ApplySettings() {
     target_bloom_ = 0;
     draw_rt_ = draw_ds_ = nullptr;
     scale_ = want;
-    shadow_q_ = want_shd;
-    postfx_q_ = want_pfx;
-    LOGI("vulkan: settings applied (scale=%.3f, shd=%u, pfx=%u)", scale_, shadow_q_, postfx_q_);
+    LOGI("vulkan: settings applied (scale=%.3f)", scale_);
 }
 
 void VulkanBackend::SavePipelineCache() {
