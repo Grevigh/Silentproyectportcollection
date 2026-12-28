@@ -2,7 +2,7 @@
 
 # 🌫️ Silent Hill Collection — Native Android Port (ARM64 · Vulkan)
 
-**100% Native AOT x86 → ARM64 Static Recompilation of Silent Hill 2 (Xbox), Silent Hill 3 (PC) & Silent Hill 4 (Xbox) for Android Vulkan**
+**100% Native AOT x86 → ARM64 Static Recompilation of Silent Hill 2 (Xbox), Silent Hill 3 (PC), Silent Hill 4 (Xbox) & Chaos Legion (PC Bonus) for Android Vulkan**
 
 [![Platform](https://img.shields.io/badge/Platform-Android%2010%2B%20(ARM64--v8a)-3DDC84?logo=android&logoColor=white)](https://github.com/luhaouyu/SilentHillCollection/releases)
 [![Graphics](https://img.shields.io/badge/Graphics-Vulkan%201.1%2B-AC162C?logo=vulkan&logoColor=white)](#architecture--tools)
@@ -31,9 +31,10 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 
 | Game | Source Edition | Native Engine / Process | Status | Highlights |
 | :--- | :--- | :--- | :---: | :--- |
-| **Silent Hill 2: Restless Dreams** *(USA)* | Original Xbox (`XDK 3925`) | `libsh2recomp.so` (`:sh2`) | ✅ **Playable (60/90 FPS)** | Smooth Free OTS TPP Camera + Wall & Body Collision Guard, Custom FOV, Live Cutscene 30→60/90 FPS Sync, Clang PGO |
-| **Silent Hill 3** *(EN)* | Windows PC (`PE32 sh3.exe`) | `libsh3pcrecomp.so` (`:sh3`) | ✅ **Playable (Native)** | Static x86→ARM64 Recomp (17,737 funcs), Full 1:1 Analog/Gamepad/Swipe Mapping, O(1) D3D8/Win32/Vulkan + 48 kHz DSound8 |
-| **Silent Hill 4: The Room** *(USA)* | Original Xbox (`XDK 5849`) | `libsh4recomp.so` (`:sh4`) | ✅ **Playable (60 FPS)** | Room 302 FPV & Otherworld TPP Touch-Swipe Look, Wide Frustum Culling Fix, Hor+ Fill Screen, XMV FMV, Clang PGO |
+| **Silent Hill 2: Restless Dreams** *(USA)* | Original Xbox (`XDK 3925`) | `libsh2recomp.so` (`:sh2`) | ✅ **Playable (60/90 FPS)** | Smooth Free OTS TPP Camera + Wall & Body Collision Guard, Custom FOV, Live Cutscene 30→60/90 FPS Sync, Optional Film Grain |
+| **Silent Hill 3** *(EN)* | Windows PC (`PE32 sh3.exe`) | `libsh3pcrecomp.so` (`:sh3`) | ✅ **Playable (60 FPS)** | Static x86→ARM64 Recomp (17,737 funcs), Free OTS Swipe Camera, True Hor+ Widescreen, Shadow/PostFX/Film Grain Toggles, 48 kHz DSound8 |
+| **Silent Hill 4: The Room** *(USA)* | Original Xbox (`XDK 5849`) | `libsh4recomp.so` (`:sh4`) | ✅ **Playable (60 FPS)** | Room 302 FPV & Otherworld TPP Touch-Swipe Look, Wide Frustum Culling Fix, Hor+ Fill Screen, XMV FMV |
+| **Chaos Legion** *(EN · Bonus)* | Windows PC (`PE32 ChaosLegion.exe`) | `libchaosrecomp.so` (`:chaos`) | ✅ **Bonus Playable (60 FPS)** | Static x86→ARM64 Recomp (7,919 funcs), Native D3D8/DSound8/DInput8 → Vulkan, Right-Screen Swipe Camera |
 
 ---
 
@@ -68,19 +69,22 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 
 ### 🎬 Collection Launcher
 - **Custom Background Picker (`BG`)**: Use any gallery **Image (`JPG`/`PNG`/`WEBP`)** or **looping muted Video (`MP4`)**, or auto-load 
-- **100% Isolated Multi-Process Architecture (`:sh2`, `:sh3`, `:sh4`)**:
+- **100% Isolated Multi-Process Architecture (`:sh2`, `:sh3`, `:sh4`, `:chaos`)**:
   - Launcher uses 0 MB of native engine RAM.
   - Exiting a game cleanly terminates its isolated process and reclaims 100% of memory.
+  - Built-in real-time GitHub Releases update checker with changelog popup.
 - **Zero-Friction Auto Discovery**:
-  - Auto-scans `/storage/emulated/0/SilentHillCollection/` (and `/sh3_pc/` for Silent Hill 3 PC).
+  - Auto-scans `/storage/emulated/0/SilentHillCollection/` (including `sh3_pc/` for Silent Hill 3 PC and `chaos_legion/` for Chaos Legion PC).
   - Preserves existing **Silent Hill 2** saves & ISOs in `/storage/emulated/0/SilentHill2/`.
 
 ### 🎥 Unified Vulkan 1.1+ Graphics & Camera
-- **Single Shared Native Vulkan Renderer (`vk_backend.cpp`)** powering all 3 games (Adreno & Mali TBDR optimized):
-  - Pre-pass texture upload command buffer (zero mid-pass TBDR stalls), triple-buffered threaded GPU queue, 24 MB staging ring, persistent SPIR-V & pipeline caches.
-  - ARM64 NEON-accelerated YUY2/UYVY FMV decoding & hardware blitting.
-  - Translates **Xbox NV2A** vertex/pixel combiners AND **PC Direct3D 8 (`vs_1_1`, `ps_1_1`–`ps_1_4`)** bytecode natively into HLSL → SPIR-V via in-process `glslang`.
-  - **Clang Profile-Guided Optimization (PGO) + ThinLTO** trained on real Android device profiles.
+- **Single Shared Native Vulkan Renderer (`vk_backend.cpp`)** powering all 4 games (Adreno, Mali & PowerVR TBDR optimized):
+  - **Hardware BC1–BC3 → ETC2/EAC O(1) Transcoder** on Mali, PanVK, PowerVR & non-BC Adreno GPUs (cuts texture VRAM & bandwidth **4×–8×** vs BGRA8).
+  - **Android Swapchain Pre-Rotation (`preTransform`)**, **Vulkan 1.3 Extended Dynamic State**, **Early-Z/FPK Opaque Pixel Shaders**, **`STORE_OP_NONE` Read-Only Depth**, and pre-pass texture uploads (zero mid-pass TBDR tile flushes).
+  - **Async Background PSO Compiler** pinned to LITTLE cores + **3-Tier big.LITTLE CPU Affinity** pinning game & render threads to big cores + Android ADPF hints.
+  - **AMD FidelityFX FSR 1.0 (FP16 Single-Pass EASU + RCAS)** filter in Settings, alongside Sharpen, Vivid, CRT, and FXAA.
+  - Translates **Xbox NV2A** vertex/pixel combiners AND **PC Direct3D 8 (`vs_1_1`, `ps_1_1`–`ps_1_4`)** bytecode natively into FP16-optimized HLSL → SPIR-V via in-process `glslang`.
+  - Hidden-visibility, `__restrict`, `-ffp-contract=fast` FMA + **Clang ThinLTO** (optional PGO) recompiled ARM64 codegen.
 - **Free Over-The-Shoulder (OTS) TPP Camera *(Silent Hill 2)***:
   - Toggle between **Free OTS TPP** and **Classic Fixed Camera** live in Settings.
   - Smooth exponential wall-collision spring, multi-angle corner whiskers, left-shoulder fallback, and tight-space body-exclusion cylinder prevent both abrupt snapping and clipping into James; right-side touch drag / Right Stick orbits smoothly; L2 re-centers.
@@ -141,6 +145,12 @@ All three games share **one unified static-recompilation & Vulkan engine**:
      ├── sh3.exe
      └── data/
      ```
+   - **Chaos Legion *(Bonus Game)* (Windows PC files — `ChaosLegion.exe` + game folders):**
+     ```text
+     /storage/emulated/0/SilentHillCollection/chaos_legion/
+     ├── ChaosLegion.exe
+     └── TIM/ ...
+     ```
 3. Launch **Silent Hill Collection**, grant **All files access**, pick your game, and tap **PLAY**.
 
 ### Verified Executables
@@ -149,6 +159,7 @@ All three games share **one unified static-recompilation & Vulkan engine**:
 | **Silent Hill 2: Restless Dreams** | Original Xbox ISO (`default.xbe`) | `d17c832b5a2ea08ec98360e2e5e16e012793caa2` |
 | **Silent Hill 3** | Windows PC (`sh3_pc/sh3.exe` + `data/`) | `aa2aca6dba19bf510c9c2e92eefdc15e98266581` |
 | **Silent Hill 4: The Room** | Original Xbox ISO (`default.xbe`) | `b1de953b8a85c99a60442ab9c3e0a5e60c8823f9` |
+| **Chaos Legion** *(Bonus)* | Windows PC (`chaos_legion/ChaosLegion.exe`) | `e92a05946c13d293cc9b29d5d23de7d8296b1d69` |
 
 ---
 
@@ -156,9 +167,9 @@ All three games share **one unified static-recompilation & Vulkan engine**:
 
 | Device / SoC | GPU | Recommended Settings | Performance |
 | :--- | :--- | :--- | :--- |
-| **TECNO KN3 (UNISOC T7250)** | Mali-G57 (Vulkan 1.3) | 100% Scale · 60 FPS · Aniso 2x · PGO | **SH2 / SH4:** Locked 60 FPS · **SH3 PC:** Locked 30 FPS (100%) |
-| **MediaTek Helio G99** | Mali-G57 MC2 | 100% Scale · 60 FPS · Aniso 2x | **SH2 / SH4:** 55–60 FPS · **SH3 PC:** Locked 30 FPS |
-| **Snapdragon 680 / 7xx / 8xx** | Adreno 6xx / 7xx | 100–200% Scale · 60/90 FPS · Aniso 4x–8x | **SH2 / SH4:** 60–90 FPS · **SH3 PC:** Full Speed |
+| **TECNO KN3 (UNISOC T7250)** | Mali-G57 (Vulkan 1.3) | 75% Scale + FSR 1.0 · 60 FPS · Aniso 2x | **SH2 / SH4:** Locked 60 FPS · **SH3 PC:** ~59.4–60 FPS (stable!) |
+| **MediaTek Helio G99** | Mali-G57 MC2 | 75–100% Scale + FSR 1.0 · 60 FPS · Aniso 2x | **SH2 / SH4 / SH3 PC:** 55–60 FPS |
+| **Snapdragon 680 / 7xx / 8xx** | Adreno 6xx / 7xx | 100–200% Scale · 60/90 FPS · Aniso 4x–8x | **SH2 / SH4 / SH3 PC / Chaos:** 60–90 FPS |
 
 ---
 
