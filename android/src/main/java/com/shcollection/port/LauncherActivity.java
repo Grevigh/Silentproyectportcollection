@@ -478,7 +478,11 @@ public final class LauncherActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         dockPlayButton = makePlayButton();
-        dockPlayButton.setOnClickListener(v -> launchSelectedGame());
+        dockPlayButton.setOnClickListener(v -> launchSelectedGame(false));
+        dockPlayButton.setOnLongClickListener(v -> {
+            launchSelectedGame(true);
+            return true;
+        });
         LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(dp(140), dp(36));
         playLp.topMargin = dp(8);
         carouselDock.addView(dockPlayButton, playLp);
@@ -514,7 +518,11 @@ public final class LauncherActivity extends Activity {
         leftHero.addView(heroTitleView);
 
         heroPlayButton = makePlayButton();
-        heroPlayButton.setOnClickListener(v -> launchSelectedGame());
+        heroPlayButton.setOnClickListener(v -> launchSelectedGame(false));
+        heroPlayButton.setOnLongClickListener(v -> {
+            launchSelectedGame(true);
+            return true;
+        });
         LinearLayout.LayoutParams hPlayLp = new LinearLayout.LayoutParams(dp(148), dp(38));
         hPlayLp.topMargin = dp(16);
         leftHero.addView(heroPlayButton, hPlayLp);
@@ -1334,9 +1342,13 @@ public final class LauncherActivity extends Activity {
     // =========================================================================
 
     private void launchSelectedGame() {
+        launchSelectedGame(false);
+    }
+
+    private void launchSelectedGame(boolean forceWip) {
         GameEntry g = games[selectedIndex];
-        if (ProjectStorage.GAME_CHAOS.equals(g.id)) {
-            Toast.makeText(this, "Chaos Legion masih dalam pengembangan (Coming Soon)", Toast.LENGTH_SHORT).show();
+        if (!forceWip && ProjectStorage.GAME_CHAOS.equals(g.id)) {
+            Toast.makeText(this, "Chaos Legion masih dalam pengembangan (tahan PLAY untuk dev test)", Toast.LENGTH_SHORT).show();
             return;
         }
         if (!ProjectStorage.hasAllFilesAccess(this)) {

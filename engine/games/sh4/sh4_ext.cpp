@@ -67,9 +67,13 @@ X86_FUNC(sub_001B28DF) {
 X86_FUNC(sub_001B2903) { ctx.eax = 0; ctx.esp += 4 + 12; }  // IDirectSoundBuffer_SetDopplerFactor
 
 // -----------------------------------------------------------------------------
-// 3. Silent Hill 4 Free OTS TPP Camera + Custom FOV + 60/90 FPS Real-Time Sync
+// 3. Silent Hill 4 Free OTS TPP Camera + Custom FOV + Widescreen Culling + 60/90 FPS Sync
 // -----------------------------------------------------------------------------
+X86_EXTERN_FUNC(__imp__sub_0001F930);  // Native SH4 SetSkeletalAnimFps(float fps)
+X86_EXTERN_FUNC(__imp__sub_00020F90);  // Native SH4 AnimBlend::SetDuration(blend, float sec)
 X86_EXTERN_FUNC(__imp__sub_00023730);  // Native SH4 Camera::BuildFrustumPlanes(Camera* eax)
+X86_EXTERN_FUNC(__imp__sub_00029F20);  // Native SH4 World/Room 302 block AABB frustum culler
+X86_EXTERN_FUNC(__imp__sub_0002E8D0);  // Native SH4 Model (0xFFFF0003) AABB frustum culler
 X86_EXTERN_FUNC(__imp__sub_000F2600);  // Normal gameplay camera commit
 X86_EXTERN_FUNC(__imp__sub_001035E0);  // Native SH4 camera wall-collision pushback(out_push_vec, test_pos)
 X86_EXTERN_FUNC(__imp__sub_00157B10);  // End-of-frame swap wrapper
@@ -80,12 +84,32 @@ namespace {
 constexpr uint32_t kStageIdAddr      = 0x00F9BED0;  // 1 = Room 302 FPV, 10 = Room 302 Past FPV, else Otherworld TPP
 constexpr uint32_t kCamPauseFlagAddr = 0x00F9C04C;  // 0 = active gameplay, 1 = paused/cutscene
 constexpr uint32_t kCamWorldMatAddr  = 0x00F9BF34;  // 4x4 row-major float camera world matrix (Right, Up, Fwd, Eye)
-constexpr uint32_t kCamFovAddr       = 0x00F9BFB4;  // float vertical FOV in radians
+constexpr uint32_t kCamFovAddr       = 0x00F9BFB4;  // float horizontal FOV in radians
 constexpr uint32_t kHenryPosAddr     = 0x00F99960;  // vec4(x, y, z, 1) — World Up is (0, -1, 0), units in mm
 constexpr uint32_t kHenryYawAddr     = 0x00F999EC;  // float Henry facing yaw (rad)
 constexpr uint32_t kTickRateAddr     = 0x00269778;  // int32 frame rate divisor read by sub_00157C40 (GetFrameDeltaTime)
 constexpr uint32_t kTickRateF32Addr  = 0x0026977C;  // float frame rate written alongside 0x00269778 at boot
-constexpr uint32_t kAnimStepAddr     = 0x00F2D600;  // float 30.0f/tick_rate animation & cutscene step (sub_0015BF40)
+constexpr uint32_t kAnimStepAddr     = 0x00F2D600;  // float 30.0f/tick_rate cutscene/event timeline step (sub_0015BF40)
+constexpr uint32_t kSkelAnimFpsAddr  = 0x00B134E8;  // float skeletal anim FPS (set by sub_0001F930)
+constexpr uint32_t kSkelAnimDtAddr   = 0x00B134EC;  // float skeletal anim dt (1.0f / fps)
+constexpr uint32_t kSkelAnimStepAddr = 0x00B134F0;  // int32 fixed-point 8.8 anim step: round(7680.0f / fps) = 0x100@30, 0x80@60
+constexpr uint32_t kWorldVpMatAddr   = 0x00FB4EC0;  // 4x4 ViewProj copied by sub_00029F20 for Room/Stage AABB culling
+constexpr uint32_t kModelCullCtxPtr  = 0x00BA5FEC;  // pointer to model render ctx; +0xE060 is exclusive CPU clip X-scale
+
+float g_sh4_eff_fps = 60.0f;
+bool  g_sh4_fps_init = false;
+
+inline float DefaultTargetSh4Fps() {
+    const auto& cfg = br::config::Current();
+    return (cfg.fps_limit > 0 && cfg.fps_limit <= 35 && !cfg.frame_skip) ? 30.0f : 60.0f;
+}
+
+inline float Sh4WidescreenCullScale() {
+    const auto& cfg = br::config::Current();
+    if (cfg.aspect_mode == 2) return 2.25f;  // 20:9 / ultrawide Fill + generous fast-turn margin
+    if (cfg.aspect_mode == 1) return 1.65f;  // 16:9 widescreen + margin
+    return 1.0f;
+}
 
 inline float ReadF32(uint32_t va) {
     uint32_t u = R32(va);
@@ -162,13 +186,12 @@ void UpdateSh4TickRate() {
     const auto& cfg = br::config::Current();
     static auto prev = std::chrono::steady_clock::now();
     static float ema_fps = 60.0f;
-    static bool init = false;
     auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - prev).count();
     prev = now;
-    if (!init) {
-        ema_fps = (cfg.fps_limit > 0 && cfg.fps_limit <= 35 && !cfg.frame_skip) ? 30.0f : 60.0f;
-        init = true;
+    if (!g_sh4_fps_init) {
+        ema_fps = DefaultTargetSh4Fps();
+        g_sh4_fps_init = true;
     } else if (dt > 0.002f && dt < 0.25f) {
         float inst = std::clamp(1.0f / dt, 20.0f, 120.0f);
         ema_fps = ema_fps * 0.85f + inst * 0.15f;
@@ -178,44 +201,143 @@ void UpdateSh4TickRate() {
     if (cfg.fps_limit > 0 && cfg.fps_limit <= 35 && !cfg.frame_skip) {
         eff_fps = (ema_fps >= 28.5f) ? 30.0f : std::clamp(ema_fps, 20.0f, 30.0f);
     } else if (cfg.fps_limit > 35 && cfg.fps_limit <= 60) {
-        // Snap cleanly to 60.0 at steady 60fps; adapt smoothly down during heavy cutscenes so
-        // real-time cutscenes stay at 1.0x real-time speed without slow-mo lag or audio drift.
-        eff_fps = (ema_fps >= 57.5f) ? 60.0f : std::clamp(ema_fps, 22.0f, 60.0f);
+        // Snap cleanly to 60.0 at steady 60fps (down to 55fps EMA so minor frame jitter never
+        // wobbles skeletal step_fp8); adapt smoothly down during heavy cutscenes.
+        eff_fps = (ema_fps >= 55.0f) ? 60.0f : std::clamp(ema_fps, 22.0f, 60.0f);
     } else {
         eff_fps = std::clamp(ema_fps, 22.0f, 120.0f);
     }
+    g_sh4_eff_fps = eff_fps;
 
-    // Keep ALL THREE SH4 timing globals synchronized:
+    // Keep ALL SIX SH4 timing globals synchronized:
     //  - 0x00269778 (int):   divisor for GetFrameDeltaTime (movement/physics/cameras)
     //  - 0x0026977C (float): cached float tick rate
-    //  - 0x00F2D600 (float): 30.0f / eff_fps skeletal animation & cutscene keyframe step
-    //    (fixing Henry's 60fps walk-sliding and cutscene desync!)
+    //  - 0x00F2D600 (float): 30.0f / eff_fps cutscene/event timeline step (sub_0015BF40)
+    //  - 0x00B134E8 (float): skeletal anim FPS (sub_0001F930)
+    //  - 0x00B134EC (float): skeletal anim dt = 1.0f / eff_fps
+    //  - 0x00B134F0 (int32): fixed-point 8.8 skeletal keyframe step (0x100@30fps, 0x80@60fps)
+    //    Fixing Henry's 60fps walk-sliding (legs previously stepped 0x100/frame = 2x speed!).
     W32(kTickRateAddr, uint32_t(std::clamp(std::lround(eff_fps), 20L, 120L)));
     if (mem::IsCommitted(kTickRateF32Addr)) WriteF32(kTickRateF32Addr, eff_fps);
     if (mem::IsCommitted(kAnimStepAddr)) WriteF32(kAnimStepAddr, 30.0f / eff_fps);
+    if (mem::IsCommitted(kSkelAnimFpsAddr)) WriteF32(kSkelAnimFpsAddr, eff_fps);
+    if (mem::IsCommitted(kSkelAnimDtAddr)) WriteF32(kSkelAnimDtAddr, 1.0f / eff_fps);
+    if (mem::IsCommitted(kSkelAnimStepAddr)) {
+        W32(kSkelAnimStepAddr, uint32_t(std::clamp(std::lround(7680.0f / eff_fps), 64L, 384L)));
+    }
 }
 
 }  // namespace
 
-// Widen ONLY SH4's CPU frustum culling planes in widescreen (16:9 / Fill) with generous fast-turn margin
-// so side buildings, walls, and Room 302 furniture NEVER pop out or flicker when turning quickly left/right!
-// (Projection matrix in sub_000235F0 stays at native 4:3 so Vulkan Hor+ Flatten produces zero distortion.)
+// Boot-time skeletal anim FPS setup: replace hardcoded 30.0f/25.0f with our target/active FPS
+// so skeletal animations initialized before the first frame swap start at 0x80 (60fps) from frame 0.
+X86_FUNC(sub_0001F930) {
+    uint32_t arg_va = ctx.esp + 4u;
+    if (mem::IsCommitted(arg_va + 4u)) {
+        float orig = ReadF32(arg_va);
+        if (std::isfinite(orig) && orig > 1.0f) {
+            float target = g_sh4_fps_init ? g_sh4_eff_fps : DefaultTargetSh4Fps();
+            WriteF32(arg_va, target);
+            __imp__sub_0001F930(ctx, base);
+            WriteF32(arg_va, orig);
+            return;
+        }
+    }
+    __imp__sub_0001F930(ctx, base);
+}
+
+// Skeletal animation crossfade blender (sub_00020F90(blend, duration_sec)):
+// Native code divides by (duration_sec * 30.0f), snapping walk/turn/stop blends at 2x speed at 60fps.
+// Temporarily scale duration_sec by (eff_fps / 30.0f) so blends last the exact real-time duration.
+X86_FUNC(sub_00020F90) {
+    uint32_t arg_va = ctx.esp + 8u;
+    if (mem::IsCommitted(arg_va + 4u)) {
+        float orig = ReadF32(arg_va);
+        float eff  = g_sh4_fps_init ? g_sh4_eff_fps : DefaultTargetSh4Fps();
+        float scale = eff / 30.0f;
+        if (std::isfinite(orig) && orig != 0.0f && std::fabs(scale - 1.0f) > 0.01f) {
+            WriteF32(arg_va, orig * scale);
+            __imp__sub_00020F90(ctx, base);
+            WriteF32(arg_va, orig);
+            return;
+        }
+    }
+    __imp__sub_00020F90(ctx, base);
+}
+
+// Widen SH4's camera frustum culling planes in widescreen (16:9 / Fill) on the HORIZONTAL axis:
+// In SH4's camera struct (verified from sub_000235F0 & sub_00023F70):
+//  - [cam + 0x40] is HORIZONTAL FOV (fov_x, rad) -> HALF_X = near * tan(fov_x / 2)
+//  - [cam + 0x48] is HEIGHT / WIDTH (~0.75f)     -> HALF_Y = HALF_X * [cam + 0x48]
+// Widen fov_x by `widen` and compensate [cam + 0x48] so left/right frustum planes expand while
+// top/bottom planes stay intact (projection matrix in sub_000235F0 remains native 4:3 for Hor+).
 X86_FUNC(sub_00023730) {
     uint32_t cam = ctx.eax;
-    const auto& cfg = br::config::Current();
-    if (cfg.aspect_mode != 0 && cam && mem::IsCommitted(cam + 76u)) {
-        float orig_aspect = ReadF32(cam + 72u);
-        if (std::isfinite(orig_aspect) && orig_aspect > 0.5f && orig_aspect < 4.0f) {
-            float cull_aspect = (cfg.aspect_mode == 2) ? 2.85f : 2.20f;
-            if (cull_aspect > orig_aspect) {
-                WriteF32(cam + 72u, cull_aspect);
-                __imp__sub_00023730(ctx, base);
-                WriteF32(cam + 72u, orig_aspect);
+    float widen = Sh4WidescreenCullScale();
+    if (widen > 1.0f && cam && mem::IsCommitted(cam + 0x4Cu)) {
+        float orig_fov    = ReadF32(cam + 0x40u);
+        float orig_aspect = ReadF32(cam + 0x48u);
+        if (std::isfinite(orig_fov) && orig_fov > 0.1f && orig_fov < 2.8f &&
+            std::isfinite(orig_aspect) && orig_aspect > 0.2f && orig_aspect < 4.0f) {
+            float half_tan = std::tan(orig_fov * 0.5f);
+            float wide_fov = std::min(2.85f, 2.0f * std::atan(half_tan * widen));
+            float wide_tan = std::tan(wide_fov * 0.5f);
+            float comp_aspect = (wide_tan > 1e-4f) ? (orig_aspect * (half_tan / wide_tan)) : orig_aspect;
+            WriteF32(cam + 0x40u, wide_fov);
+            WriteF32(cam + 0x48u, comp_aspect);
+            __imp__sub_00023730(ctx, base);
+            WriteF32(cam + 0x40u, orig_fov);
+            WriteF32(cam + 0x48u, orig_aspect);
+            return;
+        }
+    }
+    __imp__sub_00023730(ctx, base);
+}
+
+// Primary World / Room 302 stage block AABB frustum culler (0xFC030001 blocks, called by sub_00029A40/2B4A0):
+// Copies the native 4:3 ViewProj from 0x00FB4EC0..0x00FB4EFF and culls blocks whose 8 AABB corners
+// fall outside |clip_x| <= |clip_w|. Temporarily scale column 0 (0x00FB4EC0/D0/E0/F0) by 1/widen
+// so side walls and ceiling corners in Room 302 never pop out into white void in 16:9 / 20:9 Fill!
+X86_FUNC(sub_00029F20) {
+    float widen = Sh4WidescreenCullScale();
+    if (widen > 1.0f && mem::IsCommitted(kWorldVpMatAddr + 0x34u)) {
+        float inv = 1.0f / widen;
+        float m0 = ReadF32(kWorldVpMatAddr + 0x00u);
+        float m1 = ReadF32(kWorldVpMatAddr + 0x10u);
+        float m2 = ReadF32(kWorldVpMatAddr + 0x20u);
+        float m3 = ReadF32(kWorldVpMatAddr + 0x30u);
+        WriteF32(kWorldVpMatAddr + 0x00u, m0 * inv);
+        WriteF32(kWorldVpMatAddr + 0x10u, m1 * inv);
+        WriteF32(kWorldVpMatAddr + 0x20u, m2 * inv);
+        WriteF32(kWorldVpMatAddr + 0x30u, m3 * inv);
+        __imp__sub_00029F20(ctx, base);
+        WriteF32(kWorldVpMatAddr + 0x00u, m0);
+        WriteF32(kWorldVpMatAddr + 0x10u, m1);
+        WriteF32(kWorldVpMatAddr + 0x20u, m2);
+        WriteF32(kWorldVpMatAddr + 0x30u, m3);
+        return;
+    }
+    __imp__sub_00029F20(ctx, base);
+}
+
+// Secondary Character/Prop model (0xFFFF0003) AABB frustum culler (called by sub_0002DA90):
+// Reads exclusive CPU clip X-scale at [[0x00BA5FEC] + 0xE060]. Temporarily scale by 1/widen
+// so room furniture, doors, and side characters stay rendered at ultrawide screen edges.
+X86_FUNC(sub_0002E8D0) {
+    float widen = Sh4WidescreenCullScale();
+    if (widen > 1.0f && mem::IsCommitted(kModelCullCtxPtr + 4u)) {
+        uint32_t mctx = R32(kModelCullCtxPtr);
+        if (mctx && mem::IsCommitted(mctx + 0xE064u)) {
+            float orig_sx = ReadF32(mctx + 0xE060u);
+            if (std::isfinite(orig_sx) && orig_sx != 0.0f) {
+                WriteF32(mctx + 0xE060u, orig_sx / widen);
+                __imp__sub_0002E8D0(ctx, base);
+                WriteF32(mctx + 0xE060u, orig_sx);
                 return;
             }
         }
     }
-    __imp__sub_00023730(ctx, base);
+    __imp__sub_0002E8D0(ctx, base);
 }
 
 // Sync SH4 frame delta-time rate on every main swap so 60/90 FPS runs at 100% real-time speed
