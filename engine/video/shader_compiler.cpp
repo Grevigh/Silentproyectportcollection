@@ -26,7 +26,7 @@ std::mutex g_mem_mutex;
 std::unordered_map<uint64_t, std::vector<uint32_t>> g_mem_cache;
 std::atomic<bool> g_initialized{false};
 std::atomic<int> g_fg_waiters{0};
-constexpr uint32_t kCacheRevision = 8;
+
 
 struct PrecompileJob {
     std::string hlsl;
@@ -97,10 +97,10 @@ bool LoadCached(uint64_t hash, std::vector<uint32_t>& spirv) {
     std::ifstream in(CacheFile(hash), std::ios::binary | std::ios::ate);
     if (!in) return false;
     std::streamsize bytes = in.tellg();
-    if (bytes <= 0 || (bytes % 4) != 0) return false;
+    if (bytes < 20 || bytes > (16 << 20) || (bytes % 4) != 0) return false;
     spirv.resize(static_cast<size_t>(bytes) / 4);
     in.seekg(0);
-    if (!in.read(reinterpret_cast<char*>(spirv.data()), bytes)) return false;
+    if (!in.read(reinterpret_cast<char*>(spirv.data()), bytes) || spirv[0] != 0x07230203u) return false;
     {
         std::lock_guard<std::mutex> lk(g_mem_mutex);
         g_mem_cache.emplace(hash, spirv);
@@ -215,6 +215,10 @@ void Init(const std::filesystem::path& cache_dir) {
     g_cache_dir = ec ? std::filesystem::path() : cache_dir;
     g_initialized.store(true, std::memory_order_release);
     LOGI("shader: SPIR-V disk cache at %s", g_cache_dir.string().c_str());
+}
+
+bool ReadCached(uint64_t hash, std::vector<uint32_t>& spirv) {
+    return LoadCached(hash, spirv);
 }
 
 void PrecompileAsync(std::string hlsl, const char* entry, Stage stage, uint64_t hash) {

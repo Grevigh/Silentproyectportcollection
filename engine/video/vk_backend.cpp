@@ -41,6 +41,9 @@
 #include "video/etc2_transcode.h"
 #include "video/gpu_profile.h"
 #include "video/shader_compiler.h"
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
+#include "video/studio_mesh.h"
+#endif
 
 namespace gpu {
 
@@ -1746,6 +1749,13 @@ private:
     void ReleaseOldTextures();
     void ApplySettings();
     void SavePipelineCache();
+    void WarmGuestPipelines();
+    VkShaderModule CachedModule(uint64_t hash);
+    std::filesystem::path HistoryPath() const;
+    static constexpr size_t kHistoryLimit = 2048;
+    std::vector<PsoKey> history_;
+    size_t history_saved_ = 0;
+    uint64_t draw_hits_ = 0, draw_misses_ = 0, compile_us_ = 0;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
@@ -2030,6 +2040,9 @@ private:
     uint32_t guest_w_ = 640, guest_h_ = 480;
     float scale_ = 1.0f;
     Assembled asm_;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
+    br::studio::Adapter studio_;
+#endif
     OverlayTracker overlays_;
     std::vector<uint8_t> tex_px_;
 #if defined(SH_GAME_SH3_PC)
@@ -2072,9 +2085,20 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
         return true;
     }
     br::shader::Init(br::storage::Paths().shader_cache);
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
+    studio_.init(br::storage::Paths().internal_dir,
+#ifdef SH_GAME_SH3_PC
+                 "sh3"
+#else
+                 br::storage::kGameId
+#endif
+    );
+#endif
     if (!CreateInstance() || !CreateSurface() || !PickDevice() || !CreateDevice()) return false;
     alloc_.Init(pd_, dev_);
     if (!CreateLayouts() || !CreateFrames() || !CreateSwapchain() || !CreateFixedImages()) return false;
+    // Replay before the guest's first frame, never during a resolution reset.
+    WarmGuestPipelines();
     Begin();
     ui_ = InitUi();
     scale_ = app::RenderScale(guest_h_);
@@ -3516,9 +3540,66 @@ VkPipeline VulkanBackend::CompilePipeline(const PsoKey& k, VkShaderModule vs, Vk
     return pipe;
 }
 
+// History contains no driver handles. Bump the schema when changing key semantics.
+std::filesystem::path VulkanBackend::HistoryPath() const {
+    return br::storage::Paths().shader_cache / ("guest_v1_" + std::to_string(br::shader::kCacheRevision) +
+        "_" + std::to_string(sizeof(PsoKey)) + "_" + std::to_string(depth_fmt_) +
+        (dynamic_ ? "_dyn" : "_rp") + (dyn_state13_ ? "_13.bin" : "_11.bin"));
+}
+
+VkShaderModule VulkanBackend::CachedModule(uint64_t hash) {
+    if (auto it = modules_.find(hash); it != modules_.end()) return it->second;
+    std::vector<uint32_t> code;
+    if (!br::shader::ReadCached(hash, code)) return VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    ci.codeSize = code.size() * sizeof(uint32_t);
+    ci.pCode = code.data();
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev_, &ci, nullptr, &module) != VK_SUCCESS) return VK_NULL_HANDLE;
+    modules_.emplace(hash, module);
+    return module;
+}
+
+void VulkanBackend::WarmGuestPipelines() {
+    if (br::storage::Paths().shader_cache.empty()) return;
+    std::ifstream file(HistoryPath(), std::ios::binary | std::ios::ate);
+    if (!file) return;
+    const std::streamoff bytes = file.tellg();
+    if (bytes <= 8 || bytes > std::streamoff(8 + kHistoryLimit * sizeof(PsoKey)) ||
+        (bytes - 8) % sizeof(PsoKey)) return;
+    std::vector<PsoKey> keys((bytes - 8) / sizeof(PsoKey));
+    uint64_t checksum = 0;
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(&checksum), sizeof(checksum)) ||
+        !file.read(reinterpret_cast<char*>(keys.data()), bytes - 8) ||
+        checksum != FastKeyHash(keys.data(), bytes - 8)) return;
+    const auto start = std::chrono::steady_clock::now();
+    for (const auto& k : keys) {
+        if (k.buffers > 16 || (k.regs >> 16) || k.has_ds > 1 || k.has_rt > 1) continue;
+        const auto h = FastKeyHash(&k, sizeof(k));
+        if (pipelines_.count(h)) continue;
+        auto vs = CachedModule(k.vs);
+        auto ps = CachedModule(k.ps);
+        if (!vs || !ps) continue;
+        VkRenderPass rp = dynamic_ ? VK_NULL_HANDLE
+            : Pass(k.has_rt ? VkFormat(k.rtfmt) : VK_FORMAT_UNDEFINED, k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED);
+        if (!dynamic_ && !rp) continue;
+        // A failed precompile must not become a permanent null entry on draw.
+        if (auto pipe = CompilePipeline(k, vs, ps, rp, cache_)) {
+            pipelines_.emplace(h, pipe);
+            history_.push_back(k);
+        }
+    }
+    history_saved_ = history_.size();
+    cache_pipes_saved_ = pipelines_.size();
+    LOGR("vulkan: startup warmup %zu/%zu guest pipelines in %.1f ms", history_.size(), keys.size(),
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+}
+
 VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, bool allow_async) {
     uint64_t h = FastKeyHash(&k, sizeof(k));
     auto& fast = pso_fast_[h & 63u];
+    ++draw_hits_;
     if (fast.p != VK_NULL_HANDLE && fast.h == h) return fast.p;
     if (auto it = pipelines_.find(h); it != pipelines_.end()) {
         fast = {h, it->second};
@@ -3552,8 +3633,14 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     VkRenderPass rp = dynamic_ ? VK_NULL_HANDLE
                                : Pass(k.has_rt ? VkFormat(k.rtfmt) : VK_FORMAT_UNDEFINED,
                                       k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED);
+    --draw_hits_;
+    ++draw_misses_;
+    const auto start = std::chrono::steady_clock::now();
     VkPipeline pipe = CompilePipeline(k, vs, ps, rp, cache_);
-    if (pipe != VK_NULL_HANDLE) gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
+    compile_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+    if (!pipe) return VK_NULL_HANDLE;
+    if (history_.size() < kHistoryLimit) history_.push_back(k);
+    gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
     pipelines_[h] = pipe;
     fast = {h, pipe};
     return pipe;
@@ -4315,6 +4402,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (DepthCopy(s)) return;
     Assembled& a = asm_;
     if (!Assemble(s, prim, start, count, indices, a)) return;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
+    if (s.rs[kRsZEnable] && studio_.draw(a)) return;
+#endif
 
     // the targets, CPU writes to them first
     Target* rt = EnsureTarget(s.rt, false);
@@ -4488,6 +4578,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         bool is_temp = !a.vertices.empty() || (!a.gathered[i].empty() && b.src == a.gathered[i].data());
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
+        is_temp |= studio_.transient(b.src);
+#endif
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
         if (!is_temp && LookupOrCacheStaticGeo(b.src, b.bytes, vbufs[i], voffs[i])) {
             continue;
@@ -5209,6 +5302,21 @@ void VulkanBackend::ApplySettings() {
 }
 
 void VulkanBackend::SavePipelineCache() {
+    // Persist recipes independently: the driver blob may stay the same size.
+    if (history_.size() != history_saved_ && !br::storage::Paths().shader_cache.empty()) {
+        const auto path = HistoryPath();
+        auto tmp = path;
+        tmp += ".tmp";
+        const auto bytes = history_.size() * sizeof(PsoKey);
+        const uint64_t checksum = FastKeyHash(history_.data(), bytes);
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+        out.write(reinterpret_cast<const char*>(history_.data()), bytes);
+        out.close();
+        std::error_code ec;
+        if (out) std::filesystem::rename(tmp, path, ec);
+        if (out && !ec) history_saved_ = history_.size();
+    }
     static std::atomic<bool> s_saving{false};
     if (s_saving.exchange(true)) return;
     if (async_cache_ != VK_NULL_HANDLE && async_cache_dirty_.exchange(false, std::memory_order_relaxed)) {
@@ -5271,6 +5379,9 @@ void VulkanBackend::Present(const Surface& front) {
     }
     gpu::g_perf_acq_ns.fetch_add(acq_ns, std::memory_order_relaxed);
     presents_++;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
+    studio_.frame();
+#endif
     overlays_.NextFrame(presents_, float(guest_w_), float(guest_h_));
     presents_seen_.store(presents_);
     frame_++;
@@ -5291,7 +5402,13 @@ void VulkanBackend::Present(const Surface& front) {
     }
     // Persist pipeline cache asynchronously once after boot warmup (frame 300), then every 10s
     // whenever >= 8 new pipelines were compiled so new room PSOs never recompile on future boots.
-    if (presents_ == 300 || (presents_ % 600 == 0 && pipelines_.size() >= cache_pipes_saved_ + 8)) {
+    if (presents_ % 600 == 0 && draw_misses_) {
+        LOGR("vulkan: guest PSO hits=%llu misses=%llu synchronous creation=%.2f ms",
+             (unsigned long long)draw_hits_, (unsigned long long)draw_misses_, compile_us_ / 1000.0);
+        draw_hits_ = draw_misses_ = compile_us_ = 0;
+    }
+    if (presents_ == 300 || (presents_ % 600 == 0 &&
+        (history_.size() != history_saved_ || pipelines_.size() >= cache_pipes_saved_ + 8))) {
         SavePipelineCache();
         cache_pipes_saved_ = pipelines_.size();
     }

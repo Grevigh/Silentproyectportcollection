@@ -1,0 +1,105 @@
+package com.shcollection.port;
+
+import java.io.*;
+import java.util.Locale;
+
+// Normalized XYZ + two joint indices and the first joint's weight.
+final class StudioRig {
+    static final int[] PARENT={0,0,1,1,3,4,1,6,7,0,9,10,0,12,13};
+    final float[] joints=new float[45];
+    final float[] vertices;
+    final int[] indices;
+    int mapped;
+
+    static void check(boolean ok) throws IOException {
+        if (!ok) throw new IOException("Invalid or unsupported GLB / preview limit exceeded");
+    }
+
+    StudioRig(int n,int count) throws IOException {
+        check(n>=3 && n<=150000 && count>=3 && count<=600000 && count%3==0);
+        vertices=new float[6*n]; indices=new int[count];
+    }
+
+    void save(DataOutputStream out) throws IOException {
+        out.writeInt(0x52494701); out.writeInt(vertices.length/6); out.writeInt(indices.length); out.writeInt(mapped);
+        for (float f:joints) out.writeFloat(f);
+        for (float f:vertices) out.writeFloat(f);
+        for (int i:indices) out.writeInt(i);
+    }
+
+    static StudioRig load(DataInputStream in) throws IOException {
+        check(in.readInt()==0x52494701);
+        StudioRig r=new StudioRig(in.readInt(),in.readInt());
+        r.mapped=in.readInt();
+        for (float[] a:new float[][]{r.joints,r.vertices}) for (int i=0;i<a.length;i++) check(Float.isFinite(a[i]=in.readFloat()));
+        for (int i=0;i<r.vertices.length;i+=6) for (int k=i+3;k<=i+4;k++) check(r.vertices[k]>=0 && r.vertices[k]<15);
+        for (int i=0;i<r.indices.length;i++) {
+            int v=in.readInt(); check(v>=0 && v<r.vertices.length/6); r.indices[i]=v;
+        }
+        check(in.read()==-1);
+        return r;
+    }
+
+    void joint(int i,float x,float y) { joints[i*3]=x; joints[i*3+1]=y; }
+    void blend(int i,int a,int b,float w) {
+        vertices[i+3]=a; vertices[i+4]=b; vertices[i+5]=Math.max(0,Math.min(1,w));
+    }
+
+    // Fit a Y-up T-pose from height, arm span and average outer-arm elevation.
+    void fit() throws IOException {
+        float[] lo={1e8f,1e8f,1e8f}, hi={-1e8f,-1e8f,-1e8f};
+        for (int i=0;i<vertices.length;i+=6) for (int k=0;k<3;k++) {
+            float v=vertices[i+k]; check(Math.abs(v)<1e8f);
+            lo[k]=Math.min(lo[k],v); hi[k]=Math.max(hi[k],v);
+        }
+        // Some exporters place the arm span along Z. Rotate to face +Z.
+        if (hi[2]-lo[2] > (hi[0]-lo[0])*1.4f) {
+            for (int i=0;i<vertices.length;i+=6) {
+                float x=vertices[i]; vertices[i]=vertices[i+2]; vertices[i+2]=-x;
+            }
+            float minX=lo[0],maxX=hi[0];
+            lo[0]=lo[2]; hi[0]=hi[2]; lo[2]=-maxX; hi[2]=-minX;
+        }
+        float h=hi[1]-lo[1], reach=(hi[0]-lo[0])/(2*h), shoulder=0;
+        if (h<1e-6f || reach<.25f || reach>.85f) throw new IOException("Use a Y-up humanoid T-pose");
+        int samples=0;
+        for (int i=0;i<vertices.length;i+=6) {
+            for (int k=0;k<3;k++) vertices[i+k]=(vertices[i+k]-(hi[k]+lo[k])*.5f)/h;
+            if (Math.abs(vertices[i])>reach*.6f) { shoulder+=vertices[i+1]; samples++; }
+        }
+        shoulder=Math.max(.22f,Math.min(.36f,shoulder/Math.max(1,samples)));
+        joint(1,0,shoulder); joint(2,0,.43f);
+        for (int side=0;side<2;side++) {
+            int s=side==0?1:-1, a=3+side*3, leg=a+6;
+            joint(a,s*.105f,shoulder); joint(a+1,s*(reach+.105f)*.5f,shoulder); joint(a+2,s*reach,shoulder);
+            joint(leg,s*.055f,-.015f); joint(leg+1,s*.058f,-.245f); joint(leg+2,s*.06f,-.46f);
+        }
+        for (int i=0;i<vertices.length;i+=6) {
+            if (vertices[i+5]>0) continue;
+            float x=Math.abs(vertices[i]), y=vertices[i+1];
+            int arm=vertices[i]>=0?3:6, leg=arm+6;
+            if (y<.035f) {
+                if (y>-.065f) blend(i,0,leg,(y+.065f)*10);
+                else blend(i,leg,leg+1,(y+.29f)/.09f);
+            } else if (x>.075f && Math.abs(y-shoulder)<.11f) {
+                if (x<.15f) blend(i,arm,0,(x-.075f)/.075f);
+                else blend(i,arm,arm+1,(Math.abs(joints[(arm+1)*3])+.04f-x)/.08f);
+            } else blend(i,0,1,1-y/shoulder);
+        }
+    }
+
+    static int bone(String name) {
+        String n=name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]","").replace("mixamorig","");
+        if (n.endsWith("hips") || n.equals("pelvis")) return 0;
+        if (n.contains("spine") || n.endsWith("chest")) return 1;
+        if (n.endsWith("head") || n.endsWith("neck")) return 2;
+        int a=n.contains("left") || n.endsWith("l")?3:n.contains("right") || n.endsWith("r")?6:-1;
+        if (a<0) return -1;
+        if (n.contains("hand")) return a+2;
+        if (n.contains("forearm") || n.contains("lowerarm")) return a+1;
+        if (n.contains("arm")) return a;
+        if (n.contains("foot")) return a+8;
+        if (n.contains("upleg") || n.contains("upperleg") || n.contains("thigh")) return a+6;
+        return n.contains("leg") || n.contains("shin")?a+7:-1;
+    }
+}

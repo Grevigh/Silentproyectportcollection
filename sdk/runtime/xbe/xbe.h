@@ -47,6 +47,11 @@ struct Image {
     uint32_t base = 0, header_size = 0, image_size = 0;
     uint32_t entry = 0, kernel_thunk = 0, tls_addr = 0;
     uint32_t stack_commit = 0, heap_reserve = 0, heap_commit = 0;
+    uint32_t stack_reserve = 0;
+    // Guest stacks are fixed mappings: there is no Windows guard-page growth.
+    uint32_t DefaultStackSize() const {
+        return is_pe && stack_reserve > stack_commit ? stack_reserve : stack_commit;
+    }
     uint32_t cert = 0, title_id = 0, init_flags = 0;
     bool debug = false;
     bool is_pe = false;
@@ -119,7 +124,12 @@ struct Image {
         entry = base + U32(opt + 16);
         image_size = U32(opt + 56);
         header_size = U32(opt + 60);
+        stack_reserve = U32(opt + 72);
         stack_commit = U32(opt + 76);
+        if (DefaultStackSize() > (16u << 20)) {
+            error = "PE32 stack exceeds guest mapping budget";
+            return false;
+        }
         heap_reserve = U32(opt + 80);
         heap_commit = U32(opt + 84);
         kernel_thunk = 0;

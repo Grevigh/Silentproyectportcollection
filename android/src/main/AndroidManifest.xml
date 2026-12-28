@@ -25,6 +25,9 @@
         android:isGame="true"
         android:theme="@style/Theme.SHCollection">
 
+        <activity android:name=".ModStudioActivity" android:exported="false"
+            android:screenOrientation="sensorLandscape" />
+
         <!-- Main Collection Launcher (0 MB native engine overhead) -->
         <!-- Standard launchMode + alwaysRetainTaskState prevents Recents / Home re-entry from destroying running games -->
         <activity

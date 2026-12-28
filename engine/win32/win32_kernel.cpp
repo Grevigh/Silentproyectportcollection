@@ -577,8 +577,12 @@ WIN32_STDCALL(WaitForMultipleObjects, 4) {
     return WaitForMultipleHandles(a[0], a[1], a[2] != 0, a[3]);
 }
 
+static uint32_t s_defaultGuestStack = 0x40000u;
+
 WIN32_STDCALL(CreateThread, 6) {
     uint32_t stack = std::max<uint32_t>(a[1], 0x40000u);
+    // dwStackSize is a commit size unless STACK_SIZE_PARAM_IS_A_RESERVATION is set.
+    if (!a[1] || !(a[4] & 0x10000u)) stack = std::max(stack, s_defaultGuestStack);
     uint32_t entry = a[2], param = a[3], flags = a[4], tid_out = a[5];
     bool suspended = (flags & 4u) != 0;
     ThreadRef t = kernel::CreateThread(stack, 0, 0, entry, param, suspended);
@@ -1439,7 +1443,7 @@ WIN32_STDCALL(timeSetEvent, 5) {
     if (need_start) {
         static uint32_t s_disp_thunk = 0;
         if (!s_disp_thunk) s_disp_thunk = dispatch::HostThunk(TimerDispatcherThunk);
-        ThreadRef t = kernel::CreateThread(0x40000u, 0, 0, s_disp_thunk, 0u, false);
+        ThreadRef t = kernel::CreateThread(s_defaultGuestStack, 0, 0, s_disp_thunk, 0u, false);
         kernel::StartThread(t);
     }
     g_timer_cv.notify_all();
@@ -1829,6 +1833,7 @@ void RegisterKernelImports() {
 }
 
 void ResolvePeImports(const xbe::Image& img, const std::string& game_dir, const std::string& data_dir) {
+    s_defaultGuestStack = std::max(0x40000u, img.DefaultStackSize());
     g_game_dir = game_dir;
     g_save_dir = data_dir;
     g_pe_base = img.base;

@@ -171,7 +171,8 @@ bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::stri
 
     uint32_t tls = 0;
     if (img.tls_addr) tls = ((img.tls.data_end - img.tls.data_start + img.tls.zero_fill + 15) & ~15u) + 4;
-    ThreadRef t = CreateThread(std::max<uint32_t>(img.stack_commit, 0x10000), tls, 0, img.entry, 0, false);
+    if (img.is_pe) LOGI("boot: PE guest stack reserve=%u commit=%u", img.stack_reserve, img.stack_commit);
+    ThreadRef t = CreateThread(std::max<uint32_t>(img.DefaultStackSize(), 0x10000), tls, 0, img.entry, 0, false);
     StartThread(t);
     return true;
 }

@@ -55,6 +55,8 @@ public final class NativeEngine {
 
     public static native void nativeSetOverlayOpen(boolean open);
 
+    public static native String nativeStudioMesh(int action);
+
     public static native boolean nativeRequestSlotMenu(boolean load);
 
     public static native void nativeAddCameraDelta(float dx, float dy);

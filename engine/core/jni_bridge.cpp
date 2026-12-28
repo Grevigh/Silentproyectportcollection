@@ -17,6 +17,7 @@
 #include "core/storage.h"
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
 #include "core/save_anywhere.h"
+#include "video/studio_mesh.h"
 #endif
 #include "input/pad_hub.h"
 
@@ -73,6 +74,31 @@ static std::string FromJString(JNIEnv* env, jstring js) {
 }
 
 extern "C" {
+
+JNIEXPORT jstring JNICALL Java_com_shcollection_port_NativeEngine_nativeStudioMesh(
+    JNIEnv* env, jclass, jint action) {
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
+    using namespace br::studio;
+    if (!loaded) return env->NewStringUTF("");
+    int n = available.load();
+    if (action == 1) { available = 0; mode = Scan; }
+    else if (action == 4) mode = Off;
+    else if (n > 0 && (action == 2 || action == -2)) {
+        const int next = mode == Hide ? (selected + (action > 0 ? 1 : n - 1)) % n : selected.load();
+        selected = next;
+        mode = Hide;
+    } else if (action == 3 && n > 0 && mode == Hide) mode = Replace;
+    const int state = mode.load();
+    if (state == Scan) return env->NewStringUTF("Resume to scan");
+    if (!n) return env->NewStringUTF("Scan in gameplay");
+    char text[64];
+    std::snprintf(text, sizeof(text), "%s %d/%d", state == Replace ? "Testing" : state == Hide ? "Hidden" : "Ready", selected.load()+1, n);
+    return env->NewStringUTF(text);
+#else
+    return env->NewStringUTF("");
+#endif
+}
+
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     g_vm = vm;

@@ -36,13 +36,15 @@ public class ConsoleOverlayMenu extends FrameLayout {
     }
 
     public static final int TAB_PERFORMANCE = 0;
-    public static final int TAB_CONTROLS = 1;
-    public static final int TAB_AUDIO = 2;
-    public static final int TAB_SYSTEM = 3;
-    public static final int TAB_LOGS = 4;
+    public static final int TAB_CAMERA = 1;
+    public static final int TAB_CONTROLS = 2;
+    public static final int TAB_AUDIO = 3;
+    public static final int TAB_SYSTEM = 4;
+    public static final int TAB_LOGS = 5;
 
-    private static final int TAB_SAVE = 5;
+    private static final int TAB_SAVE = 6;
     private final String[] tabs;
+    private final HorizontalScrollView tabScroll;
 
     private final SettingsStore settings;
     private final Callbacks callbacks;
@@ -89,8 +91,8 @@ public class ConsoleOverlayMenu extends FrameLayout {
         String game = ProjectStorage.getActiveGame();
         boolean slots = inGame && (ProjectStorage.GAME_SH2.equals(game) || ProjectStorage.GAME_SH3.equals(game)
                 || ProjectStorage.GAME_SH4.equals(game));
-        tabs = slots ? new String[]{"PERFORMANCE", "CONTROLS", "AUDIO", "SYSTEM", "LOGS", "SAVE"}
-                     : new String[]{"PERFORMANCE", "CONTROLS", "AUDIO", "SYSTEM", "LOGS"};
+        tabs = slots ? new String[]{"PERFORMANCE", "CAMERA", "CONTROLS", "AUDIO", "SYSTEM", "LOGS", "SAVE"}
+                     : new String[]{"PERFORMANCE", "CAMERA", "CONTROLS", "AUDIO", "SYSTEM", "LOGS"};
         this.embedded = embedded;
         this.callbacks = callbacks;
 
@@ -158,7 +160,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
         }
 
         // Scrollable minimalist pill tabs (fits cleanly on any landscape screen)
-        HorizontalScrollView tabScroll = new HorizontalScrollView(ctx);
+        tabScroll = new HorizontalScrollView(ctx);
         tabScroll.setHorizontalScrollBarEnabled(false);
         tabBar = new LinearLayout(ctx);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -228,6 +230,10 @@ public class ConsoleOverlayMenu extends FrameLayout {
             tabViews.get(i).setBackground(LiquidGlassTheme.makeTabPill(dp(8), sel));
             tabViews.get(i).setTextColor(sel ? Color.WHITE : 0xFF9CA3AF);
         }
+        tabScroll.post(() -> {
+            TextView tab = tabViews.get(currentTab);
+            tabScroll.smoothScrollTo(tab.getLeft() - (tabScroll.getWidth() - tab.getWidth()) / 2, 0);
+        });
         rebuildTabContent();
     }
 
@@ -337,30 +343,12 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 settings.aspectMode = (settings.aspectMode + (dir == 0 ? 1 : dir) + aspects.length) % aspects.length;
             });
 
-            {
-                String cameraGame = ProjectStorage.getActiveGame();
-                final String[] camModes = {"Classic (Fixed)", "Free TPP"};
-                addOptionRow("Camera Mode", () -> camModes[settings.cameraMode % camModes.length], dir -> {
-                    settings.cameraMode = (settings.cameraMode + (dir == 0 ? 1 : dir) + camModes.length) % camModes.length;
-                });
-                if (ProjectStorage.GAME_SH2.equals(cameraGame) || ProjectStorage.GAME_SH3.equals(cameraGame)
-                        || ProjectStorage.GAME_SH4.equals(cameraGame)) {
-                    addToggleRow("Auto Follow (Free TPP)", () -> settings.cameraFollow, v -> settings.cameraFollow = v);
-                }
-            }
-
             if (!"sh4".equals(ProjectStorage.getActiveGame())) {
                 addToggleRow("Film Grain / Noise", () -> settings.filmGrain, v -> {
                     settings.filmGrain = v;
                     settings.perfPreset = SettingsStore.PRESET_CUSTOM;
                 });
             }
-
-            final int[] fovVals = {0, 45, 55, 65, 75, 85, 95};
-            addOptionRow("Field of View (FOV)", () -> settings.cameraFov == 0 ? "Default" : settings.cameraFov + "\u00B0", dir -> {
-                int pos = indexOf(fovVals, settings.cameraFov, 0);
-                settings.cameraFov = fovVals[(pos + (dir == 0 ? 1 : dir) + fovVals.length) % fovVals.length];
-            });
 
             addToggleRow("VSync", () -> settings.vsync, v -> {
                 settings.vsync = v;
@@ -386,6 +374,25 @@ public class ConsoleOverlayMenu extends FrameLayout {
 
             addInfoRow("Backend", "Vulkan");
 
+        } else if (currentTab == TAB_CAMERA) {
+            String cameraGame = ProjectStorage.getActiveGame();
+            final String[] camModes = {"Classic (Fixed)", "Free TPP"};
+            addOptionRow("Camera Mode", () -> camModes[settings.cameraMode % camModes.length], dir -> {
+                settings.cameraMode = (settings.cameraMode + (dir == 0 ? 1 : dir) + camModes.length) % camModes.length;
+            });
+            if (ProjectStorage.GAME_SH2.equals(cameraGame) || ProjectStorage.GAME_SH3.equals(cameraGame)
+                    || ProjectStorage.GAME_SH4.equals(cameraGame)) {
+                addToggleRow("Auto Follow (Free TPP)", () -> settings.cameraFollow, v -> settings.cameraFollow = v);
+            }
+
+            final int[] fovVals = {0, 45, 55, 65, 75, 85, 95};
+            addOptionRow("Field of View (FOV)", () -> settings.cameraFov == 0 ? "Default" : settings.cameraFov + "\u00B0", dir -> {
+                int pos = indexOf(fovVals, settings.cameraFov, 0);
+                settings.cameraFov = fovVals[(pos + (dir == 0 ? 1 : dir) + fovVals.length) % fovVals.length];
+            });
+
+            addInfoRow("TPP Camera Look", "Swipe Right Screen / RS / L2 Center");
+
         } else if (currentTab == TAB_CONTROLS) {
             addToggleRow("Touch Controls", () -> settings.touchControls, v -> settings.touchControls = v);
             addInfoRow("Menu Shortcut", "Back / Guide / L3+R3");
@@ -404,7 +411,6 @@ public class ConsoleOverlayMenu extends FrameLayout {
             });
             addToggleRow("Floating Left Stick", () -> settings.floatingStick, v -> settings.floatingStick = v);
             addToggleRow("Show Right Stick (RS)", () -> settings.showRightStick, v -> settings.showRightStick = v);
-            addInfoRow("TPP Camera Look", "Swipe Right Screen / RS / L2 Center");
             addToggleRow("Show Action Labels", () -> settings.showButtonHints, v -> settings.showButtonHints = v);
             addToggleRow("Show L1 / R1 Shoulders", () -> settings.showBlackWhite, v -> settings.showBlackWhite = v);
 
@@ -437,6 +443,14 @@ public class ConsoleOverlayMenu extends FrameLayout {
             addInfoRow("Load Game", "Unsaved progress may be lost");
 
         } else if (currentTab == TAB_SYSTEM) {
+            if (inGame && !ProjectStorage.GAME_CHAOS.equals(ProjectStorage.getActiveGame())
+                    && !NativeEngine.nativeStudioMesh(0).isEmpty()) {
+                addActionRow("Mod Studio · Session test", "SCAN", () -> studioAction(1));
+                addOptionRow("Hide mesh to identify MC", () -> NativeEngine.nativeStudioMesh(0),
+                        dir -> studioAction(dir < 0 ? -2 : 2));
+                addActionRow("Swap hidden mesh", "TRY", () -> studioAction(3));
+                addActionRow("Restore original mesh", "RESET", () -> studioAction(4));
+            }
             addToggleRow("FPS & Speed HUD", () -> settings.showFpsHud, v -> settings.showFpsHud = v);
             final String[] langs = {"", "English", "Japanese", "German", "French", "Spanish", "Italian"};
             addOptionRow("Console Language", () -> langs[Math.max(1, Math.min(6, settings.consoleLanguage))], dir -> {
@@ -645,6 +659,11 @@ public class ConsoleOverlayMenu extends FrameLayout {
             updateRowFocusVisuals();
         });
         listContainer.addView(row);
+    }
+
+    private void studioAction(int action) {
+        String result = NativeEngine.nativeStudioMesh(action);
+        android.widget.Toast.makeText(getContext(), result, android.widget.Toast.LENGTH_SHORT).show();
     }
 
     private void addActionRow(String label, String btnText, Runnable onRun) {
