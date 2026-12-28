@@ -82,6 +82,12 @@ X86_FUNC(sub_0042DD60) {
     if (X86_MEM8(0x006324D8u) == 0u) {
         X86_MEM8(0x006324F1u) = 1u;
         if (X86_MEM32(0x006776E0u) != 0u) {
+            // All title sprites are written with the same front Z (0xFF9B). Push the backdrop to the far
+            // plane so PStButton / TitShadow / TitLights / text are not rejected by D3DCMP_LESS at equal Z.
+            const float kFarZ = 0.9999f;
+            uint32_t zbits; std::memcpy(&zbits, &kFarZ, 4);
+            X86_MEM32(0x006776E0u + 0x0Cu) = zbits;
+            X86_MEM32(0x006776E0u + 0x30u) = zbits;
             X86_PUSH32(0x006776E0u);  // sprite ptr: TIM\TITLE\TitleBG.tga
             X86_PUSH32(0u);           // dummy return address popped by sub_0042D840
             sub_0042D840(ctx, base);

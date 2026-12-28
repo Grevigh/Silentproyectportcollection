@@ -2127,6 +2127,18 @@ WIN32_STDCALL(Dev_DrawPrimitiveUP, 5) {
     uint32_t dst_va = 0, hdr_va = 0;
     AllocUpVb(bytes, dst_va, hdr_va);
     std::memcpy(kernel::HostPtr(dst_va), kernel::HostPtr(vdata_va), bytes);
+    {
+        // Diagnostic (first 48 textured 2D quads): dump UVs + bound texture header for font/UV bugs.
+        static uint32_t s_uv_logs = 0;
+        if (stride == 32 && prim_cnt == 2 && s_uv_logs < 48 && g_state.textures[0]) {
+            float f[8];
+            std::memcpy(f, kernel::HostPtr(vdata_va), 32);
+            uint32_t th = g_state.textures[0];
+            LOGI("d3d8 uvlog: xy=(%.1f,%.1f) z=%.4f uv0=(%.4f,%.4f) tex fmt=0x%08X size=0x%08X",
+                 f[0], f[1], f[2], f[6], f[7], R32(th + 12), R32(th + 16));
+            ++s_uv_logs;
+        }
+    }
     auto saved_stream = g_state.streams[0];
     g_state.streams[0] = {hdr_va, stride};
     g_backend->Draw(g_state, MapPcPrim(pc_pt), 0, vcnt, nullptr);
