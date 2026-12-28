@@ -73,6 +73,7 @@ final class StudioRig {
             for (int k=0;k<3;k++) vertices[i+k]=(vertices[i+k]-(hi[k]+lo[k])*.5f)/h;
             if (Math.abs(vertices[i])>reach*.6f) { shoulder+=vertices[i+1]; samples++; }
         }
+        faceForward();
         shoulder=Math.max(.22f,Math.min(.36f,shoulder/Math.max(1,samples)));
         joint(1,0,shoulder); joint(2,0,.43f);
         for (int side=0;side<2;side++) {
@@ -93,6 +94,30 @@ final class StudioRig {
             } else blend(i,0,1,1-y/shoulder);
         }
         fitLowerBody();
+    }
+
+    // The gait solver bends knees toward +Z. Compare toe overhang on both
+    // sides against the calves, ignoring trailing accessories and broad hems.
+    private void faceForward() {
+        float[] lo={1,1,1,1}, hi={-1,-1,-1,-1};
+        int[] count=new int[4];
+        for (int i=0;i<vertices.length;i+=6) {
+            float x=vertices[i], y=vertices[i+1], z=vertices[i+2];
+            if (Math.abs(x)>.11f || Math.abs(z)>.112f) continue;
+            int band=y<-.42f?0:Math.abs(y+.34f)<.04f?2:-1;
+            if (band<0) continue;
+            int k=band+(x<0?1:0);
+            lo[k]=Math.min(lo[k],z); hi[k]=Math.max(hi[k],z); count[k]++;
+        }
+        for (int k=0;k<2;k++) {
+            if (count[k]<8 || count[k+2]<8 || hi[k]-lo[k]>.18f) return;
+            float back=lo[k+2]-lo[k], front=hi[k]-hi[k+2];
+            if (back-front<.02f) return;
+        }
+        // Rotate around Y before assigning left/right joints; preserve winding.
+        for (int i=0;i<vertices.length;i+=6) {
+            vertices[i]=-vertices[i]; vertices[i+2]=-vertices[i+2];
+        }
     }
 
     // A continuous hem crossing the midline should not split with the legs.
