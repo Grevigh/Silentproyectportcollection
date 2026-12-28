@@ -12,6 +12,7 @@
 #include "app/app.h"
 #include "core/config.h"
 #include "core/log.h"
+#include "core/save_anywhere.h"
 #include "core/perf_hint.h"
 #include "core/runtime_host.h"
 #include "input/pad_hub.h"
@@ -616,9 +617,7 @@ float Sh3FreeFraction(const X86Context& parent_ctx, uint8_t* base, const float f
     return std::clamp(std::sqrt(hx * hx + hy * hy + hz * hz) / len, 0.0f, 1.0f);
 }
 
-bool Sh3CanRunOts() {
-    if (!g_sh3_ots.player_ticked) return false;
-    if (br::config::Current().camera_mode != 1u) return false;
+bool Sh3InGameplay() {
     uint32_t player = Sh3GetPlayerVa();
     if (!player) return false;
     if (!mem::IsCommitted(kSh3CameraModeAddr) || !mem::IsCommitted(kSh3CameraFlagsAddr) ||
@@ -652,7 +651,7 @@ void Sh3BuildCameraMatrix(float pitch, float yaw, const float eye[3], float m[16
 }
 
 void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
-    bool run = Sh3CanRunOts();
+    bool run = g_sh3_ots.player_ticked && br::config::Current().camera_mode == 1u && Sh3InGameplay();
     g_sh3_ots.player_ticked = false;
 
     if (!run) {
@@ -847,6 +846,30 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
 }
 
 }  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_004B9E70);
+
+// GameMain accepts the next mode from event dispatch. Never replace a pending
+// transition. The pause menu's normal save path at 5E8AF1 supplies location 0
+// (resolve from Heather's position) and file selector 1 before entering mode 19.
+X86_FUNC(sub_004B9E70) {
+    const auto caller = X86_MEM32(ctx.esp);
+    __imp__sub_004B9E70(ctx, base);
+    const auto depth = X86_MEM32(0xBCC658);
+    const bool playable = caller == 0x58F0EC && ctx.eax == 5 && depth < 15 &&
+        X86_MEM32(0xBCC65C + depth * 4) == 5 && X86_MEM32(0xBCC660 + depth * 4) == 0 &&
+        X86_MEM32(0x898308) == 0 && X86_MEM32(0xBC9008) == 0 &&
+        X86_MEM8(0x712C662) == 0 && Sh3InGameplay();
+    if (!br::save::Tick(playable)) return;
+    X86Context call = ctx;
+    call.esp -= 8;
+    X86_MEM32(call.esp) = 0x5E8AF8;
+    X86_MEM32(call.esp + 4) = 0;
+    sub_00594DA0(call, base);
+    X86_MEM8(0xBC31D0) = 1;
+    ctx.eax = 19;
+    LOGI("Save Anywhere: SH3 normal file menu");
+}
 
 // Track when Heather's player update runs (gates OTS camera to active gameplay only)
 X86_FUNC(sub_004A17C0) {

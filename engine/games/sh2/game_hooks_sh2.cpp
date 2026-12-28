@@ -1,8 +1,10 @@
 // Silent Hill 2: Restless Dreams (USA) game descriptor and runtime hooks.
+#include <cmath>
 #include "app/app.h"
 #include "core/config.h"
 #include "core/input.h"
 #include "core/log.h"
+#include "core/save_anywhere.h"
 #include "input/pad_hub.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -30,6 +32,29 @@ X86_FUNC(sub_000ED6C0) {
         return;
     }
     __imp__sub_000ED6C0(ctx, base);
+}
+
+X86_EXTERN_FUNC(__imp__sub_000C8DF0);
+
+// Only the free-play event scan at C9264, after the game has checked pause,
+// inventory, map and scripted controls. Let any newly found event win first.
+X86_FUNC(sub_000C8DF0) {
+    const auto caller = X86_MEM32(ctx.esp);
+    __imp__sub_000C8DF0(ctx, base);
+    const auto player = X86_MEM32(0xE6A9E0);
+    const bool playable = caller == 0xC9269 && X86_MEM32(0x4AFAA4) == 4 &&
+        X86_MEM32(0xE76FF4) == 0 && X86_MEM32(0x623438) == 0xFFFFFFFFu &&
+        X86_MEM32(0xE74F20) == 0 && X86_MEM8(0xE90047) != 0xFF &&
+        X86_MEM32(0xE6AA44) < 17 && player && player <= UINT32_MAX - 0x144 &&
+        mem::IsCommitted(player + 0x13C) && X86_MEMF32(player + 0x13C) > 0 &&
+        std::isfinite(X86_MEMF32(player + 0x13C));
+    if (!br::save::Tick(playable)) return;
+    // Enter the same slot picker as C6404 without starting a save-point
+    // script or marking its story flag. Reset only the nested menu steps.
+    X86_MEM16(0xE8E084) = 0;
+    for (uint32_t step = 0x4AFAA8; step <= 0x4AFAB8; step += 4) X86_MEM32(step) = 0;
+    X86_MEM32(0x4AFAA4) = 9;
+    LOGI("Save Anywhere: SH2 normal file menu");
 }
 
 namespace app {

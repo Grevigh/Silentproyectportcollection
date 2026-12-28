@@ -413,6 +413,17 @@ public class ConsoleOverlayMenu extends FrameLayout {
             });
 
         } else if (currentTab == TAB_SYSTEM) {
+            String game = ProjectStorage.getActiveGame();
+            if (inGame && (ProjectStorage.GAME_SH2.equals(game) || ProjectStorage.GAME_SH3.equals(game)
+                    || ProjectStorage.GAME_SH4.equals(game))) {
+                addActionRow("Save Anywhere", "SAVE", () -> {
+                    if (NativeEngine.nativeTriggerSaveAnywhere()) {
+                        if (callbacks != null) callbacks.onCloseOverlay();
+                    } else {
+                        Toast.makeText(getContext(), "Save unavailable right now", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
             addToggleRow("FPS & Speed HUD", () -> settings.showFpsHud, v -> settings.showFpsHud = v);
             final String[] langs = {"", "English", "Japanese", "German", "French", "Spanish", "Italian"};
             addOptionRow("Console Language", () -> langs[Math.max(1, Math.min(6, settings.consoleLanguage))], dir -> {
