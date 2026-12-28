@@ -387,7 +387,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
                     if (callbacks != null) callbacks.onStartLayoutEditor();
                 });
             }
-            final String[] buttonStyles = {"Classic Icons", "Clean Letters"};
+            final String[] buttonStyles = {"RPG Glass", "Horror Steel", "Minimalist"};
             addOptionRow("Button Style", () -> buttonStyles[settings.buttonStyle % buttonStyles.length], dir -> {
                 settings.buttonStyle = (settings.buttonStyle + (dir == 0 ? 1 : dir) + buttonStyles.length) % buttonStyles.length;
             });

@@ -33,12 +33,13 @@ public final class SettingsStore {
     public int cameraMode = 1;          // 0=Classic (Fixed), 1=Free TPP (Over-the-Shoulder)
     public int cameraFov = 0;           // 0=Default (~53 deg vFOV), or 45..95 degrees
 
-    public static final int STYLE_SH2_ICONS = 0;
-    public static final int STYLE_CLEAN_LETTERS = 1;
+    public static final int STYLE_RPG_GLASS = 0;
+    public static final int STYLE_SH2_ICONS = 1;
+    public static final int STYLE_CLEAN_LETTERS = 2;
 
     // Controls & Minimalist Overlay
     public boolean touchControls = true;        // Show/hide on-screen touch gamepad overlay
-    public int buttonStyle = STYLE_SH2_ICONS;   // 0=SH2 White + Icons, 1=Clean Letters
+    public int buttonStyle = STYLE_RPG_GLASS;   // 0=RPG Glass, 1=Horror Steel, 2=Minimalist
     public int stickMode = 0;           // 0=Stick + D-Pad, 1=Stick Only, 2=D-Pad Only
     public boolean floatingStick = false;
     public int buttonOpacity = 78;      // 30..100%
@@ -134,7 +135,7 @@ public final class SettingsStore {
         s.cameraFov = (savedFov <= 0) ? 0 : Math.max(40, Math.min(100, savedFov));
 
         s.touchControls = p.getBoolean("touchControls", true);
-        s.buttonStyle = Math.max(0, Math.min(1, p.getInt("buttonStyle", STYLE_SH2_ICONS)));
+        s.buttonStyle = Math.max(0, Math.min(2, p.getInt("buttonStyle", STYLE_RPG_GLASS)));
         s.stickMode = p.getInt("stickMode", 0);
         s.floatingStick = p.getBoolean("floatingStick", false);
         s.buttonOpacity = p.getInt("buttonOpacity", 78);

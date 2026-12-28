@@ -205,7 +205,8 @@ jobs:
             **Silent Hill Collection ${{ inputs.release_tag || github.ref_name }}** — Native Android ARM64 Vulkan 1.1+ Multi-Game Engine & Launcher.
 
             ### What's New in ${{ inputs.release_tag || github.ref_name }}
-            - **Bonus Game: Chaos Legion (PC Native Vulkan)**: Full static x86→ARM64 recompilation (`:chaos`, `libchaosrecomp.so`) with official cover art, real D3D8 COM refcounting fix, `Hetima` DirectShow FMV auto-skip + `SoundStream_Buffer::Open` guard (fixes intro `CAPROGO.MPG` black screen & audio divide-by-zero), and right-screen swipe camera control.
+            - **Bonus Game: Chaos Legion (PC Native Vulkan)**: Full static x86→ARM64 recompilation (`:chaos`, `libchaosrecomp.so`) with official cover art, real D3D8 COM refcounting fix, `Hetima` DirectShow FMV auto-skip + Title Screen `TitleBG.tga` / `PRESS START` render & state hook + `SoundStream_Buffer::Open` guard, custom Action-RPG button layout, and right-screen swipe camera control.
+            - **Action-RPG Touch Controls Redesign**: New default **RPG Glass** translucent button style with ornate filigree double-rings & cardinal diamonds, ultra-translucent **RPG analog stick** with dynamic directional glow arc, and sculpted **Cross / Four-Leaf Clover D-Pad** (`Horror Steel` & `Minimalist` styles remain selectable in Controls).
             - **Hardware BC1–BC3 → ETC2/EAC Transcoding**: O(1) block transcoder for ARM Mali, PanVK, PowerVR & non-BC Adreno GPUs — cuts texture VRAM & L2/DRAM bandwidth by **4×–8×** vs BGRA8!
             - **Android Swapchain Pre-Rotation (`preTransform`)**: Eliminates SurfaceFlinger's per-frame GPU rotation pass and fixes widescreen aspect calculation on rotated displays.
             - **3-Tier big.LITTLE CPU Affinity Pinning**: Pins the game & Vulkan render threads onto big performance cores and isolates background PSO compilation onto LITTLE efficiency cores.

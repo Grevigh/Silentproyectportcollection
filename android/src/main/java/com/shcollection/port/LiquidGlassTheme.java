@@ -55,6 +55,10 @@ public final class LiquidGlassTheme {
     public static final int ICON_CANCEL = 12;    // Cancel / Back / Dodge (SH4 B)
     public static final int ICON_STEP_L = 13;    // Strafe Left (L1)
     public static final int ICON_STEP_R = 14;    // Strafe Right (R1)
+    // Action-RPG icons (Chaos Legion)
+    public static final int ICON_SWORD = 15;     // Sword Slash / Attack
+    public static final int ICON_LEGION = 16;    // Summon / Legion Crest
+    public static final int ICON_JUMP = 17;      // Aerial Jump / Dodge
 
     // PS4 geometric face symbols (drawn with crisp vector primitives, zero font variance)
     public static final int PS_NONE = 0;
@@ -230,12 +234,12 @@ public final class LiquidGlassTheme {
             py = Math.max(pillH * 0.5f + margin, Math.min(ch - pillH * 0.5f - margin, py));
         }
         tmp.set(px - pillW * 0.5f, py - pillH * 0.5f, px + pillW * 0.5f, py + pillH * 0.5f);
-        fill.setColor(withAlpha(pressed ? 0x7F1D1D : 0x090C12, Math.round((pressed ? 0xCC : 0x9E) * opacity)));
+        fill.setColor(withAlpha(pressed ? 0x262116 : 0x0A0E16, Math.round((pressed ? 0x9C : 0x62) * opacity)));
         c.drawRoundRect(tmp, pillH * 0.5f, pillH * 0.5f, fill);
-        stroke.setStrokeWidth(Math.max(1f, hs * 0.09f));
-        stroke.setColor(withAlpha(pressed ? 0xFCA5A5 : 0xFFFFFF, Math.round((pressed ? 0xCC : 0x3A) * opacity)));
+        stroke.setStrokeWidth(Math.max(1f, hs * 0.08f));
+        stroke.setColor(withAlpha(pressed ? 0xFEF08A : 0xE2E8F0, Math.round((pressed ? 0xDD : 0x48) * opacity)));
         c.drawRoundRect(tmp, pillH * 0.5f, pillH * 0.5f, stroke);
-        text.setColor(withAlpha(pressed ? 0xFFFFFF : 0xF1F5F9, Math.round((pressed ? 0xFF : 0xDE) * opacity)));
+        text.setColor(withAlpha(pressed ? 0xFFFFFBEB : 0xF1F5F9, Math.round((pressed ? 0xFF : 0xDE) * opacity)));
         c.drawText(subHint, px, py + hs * 0.35f, text);
     }
 
@@ -441,6 +445,214 @@ public final class LiquidGlassTheme {
             path.lineTo(cx - dir * s * 0.20f, cy + s * 0.52f);
             c.drawPath(path, stroke);
             c.drawLine(cx - dir * s * 0.56f, cy, cx + dir * s * 0.26f, cy, stroke);
+        } else if (iconType == ICON_SWORD) {
+            // Action-RPG Diagonal Blade & Crossguard (Attack)
+            stroke.setStrokeWidth(Math.max(1.8f, s * 0.16f));
+            // Blade tip top-right down to hilt bottom-left
+            path.reset();
+            path.moveTo(cx + s * 0.72f, cy - s * 0.72f);
+            path.lineTo(cx + s * 0.36f, cy - s * 0.62f);
+            path.lineTo(cx - s * 0.28f, cy + s * 0.04f);
+            path.lineTo(cx - s * 0.04f, cy + s * 0.28f);
+            path.lineTo(cx + s * 0.62f, cy - s * 0.36f);
+            path.close();
+            c.drawPath(path, stroke);
+            // Crossguard
+            stroke.setStrokeWidth(Math.max(2.0f, s * 0.18f));
+            c.drawLine(cx - s * 0.44f, cy - s * 0.08f, cx + s * 0.08f, cy + s * 0.44f, stroke);
+            // Grip & pommel
+            c.drawLine(cx - s * 0.24f, cy + s * 0.24f, cx - s * 0.62f, cy + s * 0.62f, stroke);
+            c.drawCircle(cx - s * 0.68f, cy + s * 0.68f, s * 0.11f, fill);
+        } else if (iconType == ICON_LEGION) {
+            // Action-RPG Four-Point Radiant Crest (Summon / Legion)
+            stroke.setStrokeWidth(Math.max(1.6f, s * 0.14f));
+            path.reset();
+            path.moveTo(cx, cy - s * 0.86f);
+            path.quadTo(cx + s * 0.12f, cy - s * 0.12f, cx + s * 0.86f, cy);
+            path.quadTo(cx + s * 0.12f, cy + s * 0.12f, cx, cy + s * 0.86f);
+            path.quadTo(cx - s * 0.12f, cy + s * 0.12f, cx - s * 0.86f, cy);
+            path.quadTo(cx - s * 0.12f, cy - s * 0.12f, cx, cy - s * 0.86f);
+            path.close();
+            c.drawPath(path, stroke);
+            c.drawCircle(cx, cy, s * 0.16f, fill);
+        } else if (iconType == ICON_JUMP) {
+            // Action-RPG Rising Double-Chevron Wing (Jump / Evade)
+            stroke.setStrokeWidth(Math.max(1.8f, s * 0.16f));
+            path.reset();
+            path.moveTo(cx - s * 0.64f, cy + s * 0.08f);
+            path.lineTo(cx, cy - s * 0.56f);
+            path.lineTo(cx + s * 0.64f, cy + s * 0.08f);
+            c.drawPath(path, stroke);
+            path.reset();
+            path.moveTo(cx - s * 0.44f, cy + s * 0.56f);
+            path.lineTo(cx, cy + s * 0.12f);
+            path.lineTo(cx + s * 0.44f, cy + s * 0.56f);
+            c.drawPath(path, stroke);
+        }
+    }
+
+    private static void drawDiamond(Canvas c, float cx, float cy, float r, Paint p) {
+        path.reset();
+        path.moveTo(cx, cy - r);
+        path.lineTo(cx + r, cy);
+        path.lineTo(cx, cy + r);
+        path.lineTo(cx - r, cy);
+        path.close();
+        c.drawPath(path, p);
+    }
+
+    /**
+     * Action-RPG Translucent Frosted Glass Skill Button:
+     * Airy see-through dark-obsidian glass disc, delicate double filigree ring, 4 cardinal
+     * diamond ornaments, luminous warm-gold press aura, and crisp centered vector icon.
+     */
+    public static void drawRpgCircle(Canvas c, float cx, float cy, float r,
+                                     String mainText, int iconType,
+                                     String subHint, int hintSide,
+                                     boolean pressed, boolean selectedForEdit, float opacity) {
+        drawRpgCircle(c, cx, cy, r, mainText, iconType, null, subHint, hintSide, pressed, selectedForEdit, opacity);
+    }
+
+    public static void drawRpgCircle(Canvas c, float cx, float cy, float r,
+                                     String mainText, int iconType, RpgIconAtlas atlas,
+                                     String subHint, int hintSide,
+                                     boolean pressed, boolean selectedForEdit, float opacity) {
+        // Warm celestial-gold luminous press halo
+        if (pressed) {
+            fill.setColor(withAlpha(0xFDE68A, Math.round(0x28 * opacity)));
+            c.drawCircle(cx, cy, r * 1.18f, fill);
+            fill.setColor(withAlpha(0xFFFFFF, Math.round(0x1E * opacity)));
+            c.drawCircle(cx, cy, r * 1.07f, fill);
+        }
+
+        // Translucent dark frosted glass disc (clean, never blocks the 3D scene)
+        fill.setColor(withAlpha(pressed ? 0x2A2214 : 0x0A0E16, Math.round((pressed ? 0x98 : 0x5E) * opacity)));
+        c.drawCircle(cx, cy, r, fill);
+
+        // Soft inner skill-orb radiance behind the VFX icon so it pops unmistakably
+        fill.setColor(withAlpha(pressed ? 0xFDE68A : 0xE2E8F0, Math.round((pressed ? 0x2E : 0x14) * opacity)));
+        c.drawCircle(cx, cy, r * 0.70f, fill);
+
+        // Subtle top glass crescent reflection
+        tmp.set(cx - r * 0.86f, cy - r * 0.86f, cx + r * 0.86f, cy + r * 0.86f);
+        stroke.setStrokeWidth(Math.max(1.1f, r * 0.036f));
+        stroke.setColor(withAlpha(0xFFFFFF, Math.round((pressed ? 0x7A : 0x3C) * opacity)));
+        c.drawArc(tmp, -148f, 116f, false, stroke);
+
+        // Hairline inner RPG filigree ring
+        stroke.setStrokeWidth(Math.max(0.9f, r * 0.022f));
+        stroke.setColor(withAlpha(pressed ? 0xFDE68A : 0xE2E8F0, Math.round((pressed ? 0xA8 : 0x36) * opacity)));
+        c.drawCircle(cx, cy, r * 0.83f, stroke);
+
+        // Crisp outer frosted pearl border (warm gold on press, bright yellow in edit mode)
+        stroke.setStrokeWidth(Math.max(1.5f, r * (selectedForEdit ? 0.075f : (pressed ? 0.052f : 0.034f))));
+        stroke.setColor(selectedForEdit ? 0xFFFFD43B
+                : withAlpha(pressed ? 0xFEF08A : 0xF1F5F9, Math.round((pressed ? 0xFF : 0xAA) * opacity)));
+        c.drawCircle(cx, cy, r, stroke);
+
+        // 4 delicate cardinal RPG diamond pips along the outer ring
+        float pipR = Math.max(1.8f, r * 0.068f);
+        fill.setColor(selectedForEdit ? 0xFFFFD43B
+                : withAlpha(pressed ? 0xFEF08A : 0xF8FAFC, Math.round((pressed ? 0xFF : 0xB8) * opacity)));
+        drawDiamond(c, cx, cy - r, pipR, fill);
+        drawDiamond(c, cx, cy + r, pipR, fill);
+        drawDiamond(c, cx - r, cy, pipR, fill);
+        drawDiamond(c, cx + r, cy, pipR, fill);
+
+        int fg = withAlpha(pressed ? 0xFFFFFBEB : 0xFFF8FAFC, Math.round((pressed ? 0xFF : 0xEC) * opacity));
+        if (iconType != ICON_NONE) {
+            float iconCy = (mainText != null && !mainText.isEmpty()) ? (cy - r * 0.04f) : cy;
+            boolean drawnBmp = atlas != null && atlas.drawIcon(c, cx, iconCy, r * 0.66f, iconType, pressed, opacity);
+            if (!drawnBmp) {
+                drawActionIcon(c, cx, iconCy, r * 0.52f, iconType, fg);
+            }
+
+            if (mainText != null && !mainText.isEmpty()) {
+                text.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                text.setTextAlign(Paint.Align.CENTER);
+                float lts = r * 0.21f;
+                text.setTextSize(lts);
+                text.setColor(withAlpha(pressed ? 0xFEF08A : 0xCBD5E1, Math.round((pressed ? 0xFF : 0x9E) * opacity)));
+                c.drawText(mainText, cx, cy + r * 0.76f, text);
+            }
+        } else if (mainText != null && !mainText.isEmpty()) {
+            text.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            text.setTextAlign(Paint.Align.CENTER);
+            float ts = r * (mainText.length() > 2 ? 0.46f : 0.64f);
+            text.setTextSize(ts);
+            text.setColor(fg);
+            c.drawText(mainText, cx, cy + ts * 0.35f, text);
+        }
+
+        if (subHint != null && !subHint.isEmpty()) {
+            drawHintPill(c, cx, cy, r, subHint, hintSide, pressed, opacity);
+        }
+    }
+
+    /**
+     * Action-RPG Translucent Frosted Glass Shoulder Capsule (L1/L2/R1/R2).
+     */
+    public static void drawRpgShoulderPill(Canvas c, RectF bounds, String badge, String label, int iconType,
+                                           boolean isRightSide, boolean pressed, boolean selectedForEdit, float opacity) {
+        drawRpgShoulderPill(c, bounds, badge, label, iconType, null, isRightSide, pressed, selectedForEdit, opacity);
+    }
+
+    public static void drawRpgShoulderPill(Canvas c, RectF bounds, String badge, String label, int iconType,
+                                           RpgIconAtlas atlas,
+                                           boolean isRightSide, boolean pressed, boolean selectedForEdit, float opacity) {
+        float h = bounds.height();
+        float corner = h * 0.5f;
+
+        if (pressed) {
+            tmp.set(bounds.left - h * 0.08f, bounds.top - h * 0.08f, bounds.right + h * 0.08f, bounds.bottom + h * 0.08f);
+            fill.setColor(withAlpha(0xFDE68A, Math.round(0x2E * opacity)));
+            c.drawRoundRect(tmp, corner * 1.15f, corner * 1.15f, fill);
+        }
+
+        fill.setColor(withAlpha(pressed ? 0x262116 : 0x0A0E16, Math.round((pressed ? 0x8C : 0x52) * opacity)));
+        c.drawRoundRect(bounds, corner, corner, fill);
+
+        // Top glass highlight line
+        stroke.setStrokeWidth(Math.max(1.0f, h * 0.028f));
+        stroke.setColor(withAlpha(0xFFFFFF, Math.round((pressed ? 0x72 : 0x34) * opacity)));
+        c.drawLine(bounds.left + corner * 0.72f, bounds.top + h * 0.10f,
+                   bounds.right - corner * 0.72f, bounds.top + h * 0.10f, stroke);
+
+        // Crisp translucent pearl rim
+        stroke.setStrokeWidth(Math.max(1.4f, h * (selectedForEdit ? 0.075f : (pressed ? 0.052f : 0.036f))));
+        stroke.setColor(selectedForEdit ? 0xFFFFD43B
+                : withAlpha(pressed ? 0xFEF08A : 0xF1F5F9, Math.round((pressed ? 0xFF : 0xA6) * opacity)));
+        c.drawRoundRect(bounds, corner, corner, stroke);
+
+        // Subtle RPG diamond pip on outer capsule apex
+        float pipX = isRightSide ? bounds.right : bounds.left;
+        fill.setColor(selectedForEdit ? 0xFFFFD43B
+                : withAlpha(pressed ? 0xFEF08A : 0xF8FAFC, Math.round((pressed ? 0xFF : 0xB0) * opacity)));
+        drawDiamond(c, pipX, bounds.centerY(), Math.max(2.0f, h * 0.10f), fill);
+
+        int fg = withAlpha(pressed ? 0xFFFFFBEB : 0xFFF8FAFC, Math.round((pressed ? 0xFF : 0xEC) * opacity));
+        String display = (label != null && !label.isEmpty()) ? label : badge;
+        if (iconType != ICON_NONE) {
+            float iconR = h * 0.30f;
+            float iconX = bounds.left + h * 0.56f;
+            boolean drawnBmp = atlas != null && atlas.drawIcon(c, iconX, bounds.centerY(), h * 0.42f, iconType, pressed, opacity);
+            if (!drawnBmp) {
+                drawActionIcon(c, iconX, bounds.centerY(), iconR, iconType, fg);
+            }
+            text.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            text.setTextAlign(Paint.Align.LEFT);
+            float lts = h * 0.34f;
+            text.setTextSize(lts);
+            text.setColor(fg);
+            c.drawText(display, iconX + h * 0.48f, bounds.centerY() + lts * 0.35f, text);
+            text.setTextAlign(Paint.Align.CENTER);
+        } else {
+            text.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            text.setTextAlign(Paint.Align.CENTER);
+            float lts = h * 0.40f;
+            text.setTextSize(lts);
+            text.setColor(fg);
+            c.drawText(display, bounds.centerX(), bounds.centerY() + lts * 0.35f, text);
         }
     }
 
@@ -615,116 +827,179 @@ public final class LiquidGlassTheme {
     }
 
     /**
-     * Minimalist PS4 Split-Petal D-Pad matching reference screenshot:
-     * 4 clean translucent outlined rounded directional petals around an open center gap.
+     * Sculpted RPG Cross / Four-Leaf Clover ("Daun Semanggi") D-Pad:
+     * 4 organic translucent clover-cross petals meeting at pinched inner corners around a
+     * recessed center diamond jewel, with per-leaf warm-gold active glow & crisp chevrons.
      */
     public static void drawMinimalDpad(Canvas c, float cx, float cy, float r, int dirMask,
                                        boolean selectedForEdit, float opacity) {
         if (selectedForEdit) {
-            stroke.setStrokeWidth(Math.max(1.6f, r * 0.045f));
+            stroke.setStrokeWidth(Math.max(1.6f, r * 0.042f));
             stroke.setColor(0xFFFFD43B);
-            c.drawCircle(cx, cy, r * 1.05f, stroke);
+            c.drawCircle(cx, cy, r * 1.06f, stroke);
         }
-        float sw = Math.max(1.5f, r * 0.036f);
-        drawDpadPetal(c, cx, cy, r, 0, (dirMask & 1) != 0, sw, opacity); // UP
-        drawDpadPetal(c, cx, cy, r, 1, (dirMask & 2) != 0, sw, opacity); // DOWN
-        drawDpadPetal(c, cx, cy, r, 2, (dirMask & 4) != 0, sw, opacity); // LEFT
-        drawDpadPetal(c, cx, cy, r, 3, (dirMask & 8) != 0, sw, opacity); // RIGHT
+
+        // Faint circular compass halo behind the clover cross
+        fill.setColor(withAlpha(0x0A0E16, Math.round(0x1C * opacity)));
+        c.drawCircle(cx, cy, r * 0.96f, fill);
+
+        float sw = Math.max(1.4f, r * 0.032f);
+        drawCloverLeaf(c, cx, cy, r,   0f, (dirMask & 1) != 0, sw, opacity); // UP
+        drawCloverLeaf(c, cx, cy, r, 180f, (dirMask & 2) != 0, sw, opacity); // DOWN
+        drawCloverLeaf(c, cx, cy, r, 270f, (dirMask & 4) != 0, sw, opacity); // LEFT
+        drawCloverLeaf(c, cx, cy, r,  90f, (dirMask & 8) != 0, sw, opacity); // RIGHT
+
+        // Center recessed clover jewel / pivot diamond
+        boolean anyActive = dirMask != 0;
+        float coreR = r * 0.16f;
+        fill.setColor(withAlpha(anyActive ? 0x332B1A : 0x0A0E16, Math.round((anyActive ? 0x86 : 0x58) * opacity)));
+        drawDiamond(c, cx, cy, coreR, fill);
+        stroke.setStrokeWidth(Math.max(1.1f, r * 0.024f));
+        stroke.setColor(withAlpha(anyActive ? 0xFEF08A : 0xE2E8F0, Math.round((anyActive ? 0xEE : 0x7A) * opacity)));
+        drawDiamond(c, cx, cy, coreR, stroke);
+        fill.setColor(withAlpha(anyActive ? 0xFEF08A : 0xFFFFFF, Math.round((anyActive ? 0xF0 : 0x6A) * opacity)));
+        c.drawCircle(cx, cy, r * 0.042f, fill);
     }
 
-    private static void drawDpadPetal(Canvas c, float cx, float cy, float r, int dir,
-                                      boolean active, float sw, float opacity) {
-        // Classic PS4/Dolphin rounded-tapered directional petal pointing toward center
-        float gap = r * 0.22f;     // inner open gap from center
-        float tip = r * 0.34f;     // inner tapered shoulder
-        float outer = r * 0.98f;   // outer edge
-        float halfW = r * 0.26f;   // petal half-width
-        float cr = r * 0.14f;      // outer corner roundness
+    private static void drawCloverLeaf(Canvas c, float cx, float cy, float r, float rotDeg,
+                                       boolean active, float sw, float opacity) {
+        c.save();
+        c.rotate(rotDeg, cx, cy);
+
+        // Sculpted four-leaf clover / ornamental RPG cross petal pointing UP (-Y)
+        float waist = r * 0.19f;     // pinched cross waist meeting adjacent leaves
+        float lobeW = r * 0.305f;    // lush clover leaf width
+        float midY  = r * 0.64f;     // widest bulge height
+        float crown = r * 0.99f;     // outer clover lobe apex
+        float cleft = r * 0.895f;    // gentle daun semanggi heart-cleft dip at outer tip
 
         path.reset();
-        if (dir == 0) { // UP
-            path.moveTo(cx, cy - gap);
-            path.lineTo(cx + halfW, cy - tip);
-            path.lineTo(cx + halfW, cy - outer + cr);
-            path.quadTo(cx + halfW, cy - outer, cx + halfW - cr, cy - outer);
-            path.lineTo(cx - halfW + cr, cy - outer);
-            path.quadTo(cx - halfW, cy - outer, cx - halfW, cy - outer + cr);
-            path.lineTo(cx - halfW, cy - tip);
-        } else if (dir == 1) { // DOWN
-            path.moveTo(cx, cy + gap);
-            path.lineTo(cx + halfW, cy + tip);
-            path.lineTo(cx + halfW, cy + outer - cr);
-            path.quadTo(cx + halfW, cy + outer, cx + halfW - cr, cy + outer);
-            path.lineTo(cx - halfW + cr, cy + outer);
-            path.quadTo(cx - halfW, cy + outer, cx - halfW, cy + outer - cr);
-            path.lineTo(cx - halfW, cy + tip);
-        } else if (dir == 2) { // LEFT
-            path.moveTo(cx - gap, cy);
-            path.lineTo(cx - tip, cy - halfW);
-            path.lineTo(cx - outer + cr, cy - halfW);
-            path.quadTo(cx - outer, cy - halfW, cx - outer, cy - halfW + cr);
-            path.lineTo(cx - outer, cy + halfW - cr);
-            path.quadTo(cx - outer, cy + halfW, cx - outer + cr, cy + halfW);
-            path.lineTo(cx - tip, cy + halfW);
-        } else { // RIGHT
-            path.moveTo(cx + gap, cy);
-            path.lineTo(cx + tip, cy - halfW);
-            path.lineTo(cx + outer - cr, cy - halfW);
-            path.quadTo(cx + outer, cy - halfW, cx + outer, cy - halfW + cr);
-            path.lineTo(cx + outer, cy + halfW - cr);
-            path.quadTo(cx + outer, cy + halfW, cx + outer - cr, cy + halfW);
-            path.lineTo(cx + tip, cy + halfW);
-        }
+        path.moveTo(cx, cy - r * 0.17f);
+        path.lineTo(cx - waist, cy - waist);
+        // Smooth outward flare along left edge of leaf
+        path.quadTo(cx - lobeW * 0.96f, cy - r * 0.42f, cx - lobeW, cy - midY);
+        // Left rounded clover lobe curving into gentle top cleft
+        path.quadTo(cx - lobeW * 1.02f, cy - crown, cx - lobeW * 0.34f, cy - crown * 0.985f);
+        path.quadTo(cx - lobeW * 0.10f, cy - crown * 0.97f, cx, cy - cleft);
+        // Right rounded clover lobe curving down to right shoulder
+        path.quadTo(cx + lobeW * 0.10f, cy - crown * 0.97f, cx + lobeW * 0.34f, cy - crown * 0.985f);
+        path.quadTo(cx + lobeW * 1.02f, cy - crown, cx + lobeW, cy - midY);
+        // Smooth inward taper back to right cross waist
+        path.quadTo(cx + lobeW * 0.96f, cy - r * 0.42f, cx + waist, cy - waist);
         path.close();
 
-        fill.setColor(withAlpha(active ? 0xFFFFFF : 0x090C12, Math.round((active ? 0x42 : 0x22) * opacity)));
+        // Soft warm-gold outer glow when leaf is active
+        if (active) {
+            stroke.setStrokeWidth(sw * 2.8f);
+            stroke.setColor(withAlpha(0xFDE68A, Math.round(0x36 * opacity)));
+            c.drawPath(path, stroke);
+        }
+
+        // Translucent frosted clover fill
+        fill.setColor(withAlpha(active ? 0xFDE68A : 0x0A0E16, Math.round((active ? 0x4A : 0x44) * opacity)));
         c.drawPath(path, fill);
 
-        stroke.setStrokeWidth(sw);
-        stroke.setColor(withAlpha(0xFFFFFF, Math.round((active ? 0xFF : 0xA6) * opacity)));
+        // Crisp frosted rim
+        stroke.setStrokeWidth(active ? sw * 1.28f : sw);
+        stroke.setColor(withAlpha(active ? 0xFEF08A : 0xF1F5F9, Math.round((active ? 0xFF : 0x9C) * opacity)));
         c.drawPath(path, stroke);
+
+        // Subtle inner RPG directional chevron centered inside the clover leaf
+        float chevY = cy - r * 0.62f;
+        float chevW = r * 0.115f;
+        float chevH = r * 0.085f;
+        path.reset();
+        path.moveTo(cx - chevW, chevY + chevH * 0.5f);
+        path.lineTo(cx, chevY - chevH * 0.65f);
+        path.lineTo(cx + chevW, chevY + chevH * 0.5f);
+        stroke.setStrokeWidth(Math.max(1.3f, r * 0.032f));
+        stroke.setColor(withAlpha(active ? 0xFFFFFF : 0xE2E8F0, Math.round((active ? 0xFF : 0x98) * opacity)));
+        c.drawPath(path, stroke);
+
+        c.restore();
     }
 
     /**
-     * Minimalist hollow translucent analog stick matching reference screenshot:
-     * Clean thin outer boundary ring + simple soft translucent white thumb circle.
+     * Ultra-Translucent Action-RPG Analog Stick:
+     * Airy see-through outer veil, delicate pearl ring, 4 cardinal RPG diamond ticks,
+     * dynamic directional glow arc tracking thumb angle, and frosted translucent glass thumb orb.
      */
     public static void drawMinimalStick(Canvas c, float cx, float cy, float wellR,
                                         float tiltX, float tiltY, String badge, String hint,
                                         boolean active, boolean selectedForEdit, float opacity) {
-        // AAA Mobile floating analog stick with crimson active rim + directional indicator
-        fill.setColor(withAlpha(0x090C12, Math.round((active ? 0x4C : 0x26) * opacity)));
+        // Ultra-translucent open veil so the 3D game world shines right through
+        fill.setColor(withAlpha(0x0A0E16, Math.round((active ? 0x2C : 0x16) * opacity)));
         c.drawCircle(cx, cy, wellR, fill);
 
-        // Subtle inner cross guide ticks
-        stroke.setStrokeWidth(Math.max(1.0f, wellR * 0.018f));
-        stroke.setColor(withAlpha(0xFFFFFF, Math.round((active ? 0x42 : 0x22) * opacity)));
-        c.drawCircle(cx, cy, wellR * 0.56f, stroke);
+        // Faint inner concentric reference ring
+        stroke.setStrokeWidth(Math.max(0.9f, wellR * 0.014f));
+        stroke.setColor(withAlpha(0xFFFFFF, Math.round((active ? 0x2E : 0x18) * opacity)));
+        c.drawCircle(cx, cy, wellR * 0.58f, stroke);
 
-        // Outer ring (crimson glow when active)
-        stroke.setStrokeWidth(Math.max(1.6f, wellR * (selectedForEdit ? 0.055f : (active ? 0.038f : 0.028f))));
+        // Delicate thin outer pearl ring
+        stroke.setStrokeWidth(Math.max(1.3f, wellR * (selectedForEdit ? 0.052f : (active ? 0.028f : 0.022f))));
         stroke.setColor(selectedForEdit ? 0xFFFFD43B
-                : withAlpha(active ? 0xEF4444 : 0xFFFFFF, Math.round((active ? 0xEE : 0x8A) * opacity)));
+                : withAlpha(active ? 0xF8FAFC : 0xE2E8F0, Math.round((active ? 0xB8 : 0x6A) * opacity)));
         c.drawCircle(cx, cy, wellR, stroke);
 
-        // Tactile mobile thumbstick cap with specular highlight ring
-        float capR = wellR * 0.32f;
+        // 4 tiny RPG cardinal compass diamonds along inner edge
+        float tickDist = wellR * 0.84f;
+        float tickR = Math.max(2.0f, wellR * 0.044f);
+        boolean hiN = active && tiltY < -0.25f;
+        boolean hiS = active && tiltY >  0.25f;
+        boolean hiW = active && tiltX < -0.25f;
+        boolean hiE = active && tiltX >  0.25f;
+        fill.setColor(withAlpha(hiN ? 0xFEF08A : 0xFFFFFF, Math.round((hiN ? 0xEE : 0x52) * opacity)));
+        drawDiamond(c, cx, cy - tickDist, hiN ? tickR * 1.25f : tickR, fill);
+        fill.setColor(withAlpha(hiS ? 0xFEF08A : 0xFFFFFF, Math.round((hiS ? 0xEE : 0x52) * opacity)));
+        drawDiamond(c, cx, cy + tickDist, hiS ? tickR * 1.25f : tickR, fill);
+        fill.setColor(withAlpha(hiW ? 0xFEF08A : 0xFFFFFF, Math.round((hiW ? 0xEE : 0x52) * opacity)));
+        drawDiamond(c, cx - tickDist, cy, hiW ? tickR * 1.25f : tickR, fill);
+        fill.setColor(withAlpha(hiE ? 0xFEF08A : 0xFFFFFF, Math.round((hiE ? 0xEE : 0x52) * opacity)));
+        drawDiamond(c, cx + tickDist, cy, hiE ? tickR * 1.25f : tickR, fill);
+
+        // Dynamic directional glow arc tracking exact thumb angle
+        float mag = (float) Math.hypot(tiltX, tiltY);
+        if (active && mag > 0.14f) {
+            float deg = (float) Math.toDegrees(Math.atan2(tiltY, tiltX));
+            tmp.set(cx - wellR, cy - wellR, cx + wellR, cy + wellR);
+            stroke.setStrokeWidth(Math.max(3.6f, wellR * 0.072f));
+            stroke.setColor(withAlpha(0xFDE68A, Math.round(0x44 * Math.min(1f, mag) * opacity)));
+            c.drawArc(tmp, deg - 36f, 72f, false, stroke);
+
+            stroke.setStrokeWidth(Math.max(1.8f, wellR * 0.036f));
+            stroke.setColor(withAlpha(0xFFFBEB, Math.round(0xEE * Math.min(1f, mag) * opacity)));
+            c.drawArc(tmp, deg - 28f, 56f, false, stroke);
+        }
+
+        // Translucent frosted-glass floating thumb orb (airy, never opaque)
+        float capR = wellR * 0.34f;
         float capX = cx + tiltX * wellR * 0.62f;
         float capY = cy + tiltY * wellR * 0.62f;
 
         if (active) {
-            fill.setColor(withAlpha(0xEF4444, Math.round(0x36 * opacity)));
-            c.drawCircle(capX, capY, capR * 1.24f, fill);
+            fill.setColor(withAlpha(0xFDE68A, Math.round(0x22 * opacity)));
+            c.drawCircle(capX, capY, capR * 1.26f, fill);
         }
-        fill.setColor(withAlpha(active ? 0xFEE2E2 : 0xE2E8F0, Math.round((active ? 0xCC : 0x80) * opacity)));
+
+        // Translucent frosted glass core
+        fill.setColor(withAlpha(active ? 0xFFFBEB : 0xFFFFFF, Math.round((active ? 0x48 : 0x2A) * opacity)));
         c.drawCircle(capX, capY, capR, fill);
 
-        stroke.setStrokeWidth(Math.max(1.4f, capR * 0.10f));
-        stroke.setColor(withAlpha(active ? 0xEF4444 : 0xFFFFFF, Math.round((active ? 0xFF : 0xB8) * opacity)));
+        // Crisp translucent outer rim on thumb orb
+        stroke.setStrokeWidth(Math.max(1.4f, capR * 0.085f));
+        stroke.setColor(withAlpha(active ? 0xFEF08A : 0xFFFFFF, Math.round((active ? 0xF2 : 0xA8) * opacity)));
         c.drawCircle(capX, capY, capR, stroke);
-        stroke.setStrokeWidth(Math.max(1.0f, capR * 0.06f));
-        stroke.setColor(withAlpha(0xFFFFFF, Math.round((active ? 0xB0 : 0x60) * opacity)));
-        c.drawCircle(capX, capY, capR * 0.52f, stroke);
+
+        // Delicate top-left glass specular crescent + soft inner ring
+        tmp.set(capX - capR * 0.72f, capY - capR * 0.72f, capX + capR * 0.72f, capY + capR * 0.72f);
+        stroke.setStrokeWidth(Math.max(1.0f, capR * 0.055f));
+        stroke.setColor(withAlpha(0xFFFFFF, Math.round((active ? 0xB8 : 0x72) * opacity)));
+        c.drawArc(tmp, -148f, 82f, false, stroke);
+
+        stroke.setStrokeWidth(Math.max(0.9f, capR * 0.042f));
+        stroke.setColor(withAlpha(0xFFFFFF, Math.round((active ? 0x62 : 0x38) * opacity)));
+        c.drawCircle(capX, capY, capR * 0.44f, stroke);
     }
 
     // ---- Minimalist Black & Red Android View Drawables (Settings, HUD, Layout Editor)

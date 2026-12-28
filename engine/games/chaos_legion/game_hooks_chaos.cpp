@@ -12,6 +12,7 @@
 #include "x86_recomp_shared.h"
 
 X86_EXTERN_FUNC(__imp__sub_0055C3F0);
+X86_EXTERN_FUNC(__imp__sub_0042DD60);
 
 // D3DX8's bundled libjpeg/libpng image format probers use MSVC _setjmp3/longjmp (0x0057E6E8/0x0057E66C)
 // whenever probing non-JPEG/non-PNG files (all 2,445 Chaos Legion textures are TGA). Returning E_FAIL
@@ -67,6 +68,27 @@ X86_FUNC(sub_0056FC70) {
     LOGI("chaos: Hetima_Init disabled (DirectShow unavailable on Android; skipping FMVs cleanly)");
     ctx.eax = 0u;
     ctx.esp += 4u;  // cdecl ret
+}
+
+// Title Screen render hook (0x0042DD60):
+// On Windows PC, Chaos Legion plays TITLE.m1v via DirectShow behind the title menu and gates BOTH
+// drawing "PRESS START BUTTON" (0x0042DEA9) AND transitioning from Title State 2 -> interactive
+// State 3 (0x00419675) on g_MoviePlayingFlag (0x006324F1 == 1). With Hetima disabled on Android:
+//  1) Draw the preloaded full-screen TIM\TITLE\TitleBG.tga sprite (0x006776E0) as the crisp backdrop.
+//  2) Keep 0x006324F1 = 1 while on the title screen so "PRESS START BUTTON" renders and State 2
+//     immediately advances to interactive State 3 (all movie-engine functions still no-op because
+//     they check g_MovieSystemEnabled at 0x006324D8 == 0 first).
+X86_FUNC(sub_0042DD60) {
+    if (X86_MEM8(0x006324D8u) == 0u) {
+        X86_MEM8(0x006324F1u) = 1u;
+        if (X86_MEM32(0x006776E0u) != 0u) {
+            X86_PUSH32(0x006776E0u);  // sprite ptr: TIM\TITLE\TitleBG.tga
+            X86_PUSH32(0u);           // dummy return address popped by sub_0042D840
+            sub_0042D840(ctx, base);
+            ctx.esp += 4u;            // clean cdecl argument
+        }
+    }
+    __imp__sub_0042DD60(ctx, base);
 }
 
 namespace app {

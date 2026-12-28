@@ -99,6 +99,7 @@ public class LiquidGlassPadView extends View {
     private SettingsStore settings;
     private final HostCallbacks callbacks;
     private final Sh2ButtonAtlas sh2Atlas = new Sh2ButtonAtlas();
+    private final RpgIconAtlas rpgAtlas = new RpgIconAtlas();
 
     // Left Analog Stick (LS) — ergonomic lower-left position matching PS4/Dolphin minimalist reference
     private float stickDefX = 0.215f, stickDefY = 0.740f, stickDefR = 0.132f;
@@ -165,6 +166,8 @@ public class LiquidGlassPadView extends View {
         loadLayout();
         if (settings != null && settings.buttonStyle == SettingsStore.STYLE_SH2_ICONS) {
             sh2Atlas.ensureLoaded(ctx);
+        } else if (settings == null || settings.buttonStyle == SettingsStore.STYLE_RPG_GLASS) {
+            rpgAtlas.ensureLoaded(ctx);
         }
     }
 
@@ -172,42 +175,57 @@ public class LiquidGlassPadView extends View {
         controls.clear();
         String game = ProjectStorage.getActiveGame();
         boolean isSh4 = ProjectStorage.GAME_SH4.equals(game);
+        boolean isChaos = ProjectStorage.GAME_CHAOS.equals(game);
 
         // Game-specific tactical shoulder controls with custom mobile icons & action roles:
-        //   SH2 / SH3: L2 Search (Eye), L1 Step L, R1 Step R, R2 Ready/Aim (Crosshair)
-        //   SH4:       L2 View/Look (Eye), L1 Step L, R1 Step R, R2 Ready/Charge (Crosshair)
+        //   SH2 / SH3:    L2 Search (Eye), L1 Step L, R1 Step R, R2 Ready/Aim (Crosshair)
+        //   SH4:          L2 Look (Eye), L1 Step L, R1 Step R, R2 Charge (Crosshair)
+        //   Chaos Legion: L2 Order (Eye), L1 Lock (Shield), R1 Force (Beast), R2 Dash (Sprint)
         controls.add(new Control("LT", "L2", LiquidGlassTheme.ICON_EYE, LiquidGlassTheme.PS_NONE,
-                isSh4 ? "Look" : "Search", 0, 0, AN_LT,
+                isChaos ? "Order" : (isSh4 ? "Look" : "Search"), 0, 0, AN_LT,
                 0.088f, 0.125f, 0.044f, true, true, false, false, false));
-        controls.add(new Control("LB", "L1", LiquidGlassTheme.ICON_STEP_L, LiquidGlassTheme.PS_NONE,
-                "Step L", 0, 0, AN_WHITE,
+        controls.add(new Control("LB", "L1",
+                isChaos ? LiquidGlassTheme.ICON_SHIELD : LiquidGlassTheme.ICON_STEP_L,
+                LiquidGlassTheme.PS_NONE,
+                isChaos ? "Lock" : "Step L", 0, 0, AN_WHITE,
                 0.205f, 0.125f, 0.040f, true, false, false, true, false));
 
-        controls.add(new Control("RT", "R2", LiquidGlassTheme.ICON_CROSSHAIR, LiquidGlassTheme.PS_NONE,
-                isSh4 ? "Charge" : "Ready", 0, 0, AN_RT,
+        controls.add(new Control("RT", "R2",
+                isChaos ? LiquidGlassTheme.ICON_SPRINT : LiquidGlassTheme.ICON_CROSSHAIR,
+                LiquidGlassTheme.PS_NONE,
+                isChaos ? "Dash" : (isSh4 ? "Charge" : "Ready"), 0, 0, AN_RT,
                 0.912f, 0.125f, 0.044f, true, true, true, false, false));
-        controls.add(new Control("RB", "R1", LiquidGlassTheme.ICON_STEP_R, LiquidGlassTheme.PS_NONE,
-                "Step R", 0, 0, AN_BLACK,
+        controls.add(new Control("RB", "R1",
+                isChaos ? LiquidGlassTheme.ICON_BEAST : LiquidGlassTheme.ICON_STEP_R,
+                LiquidGlassTheme.PS_NONE,
+                isChaos ? "Force" : "Step R", 0, 0, AN_BLACK,
                 0.795f, 0.125f, 0.040f, true, false, true, true, false));
 
         // Game-specific Face Diamond:
-        //   SH2 / SH3: Y = Map, X = Run, B = Flashlight, A = Action
-        //   SH4:       Y = Equip (no Map button), X = Run, B = Cancel/Evade (no Flashlight), A = Action/Attack
+        //   SH2 / SH3:    Y = Map, X = Run, B = Light, A = Action
+        //   SH4:          Y = Equip, X = Run, B = Cancel, A = Attack
+        //   Chaos Legion: Y = Assist, X = Summon, B = Jump, A = Attack
         controls.add(new Control("Y", "Y",
-                isSh4 ? LiquidGlassTheme.ICON_BAG : LiquidGlassTheme.ICON_MAP,
-                LiquidGlassTheme.PS_NONE, isSh4 ? "Equip" : "Map", 0, 0, AN_Y,
+                isChaos ? LiquidGlassTheme.ICON_CROSSHAIR
+                        : (isSh4 ? LiquidGlassTheme.ICON_BAG : LiquidGlassTheme.ICON_MAP),
+                LiquidGlassTheme.PS_NONE,
+                isChaos ? "Assist" : (isSh4 ? "Equip" : "Map"), 0, 0, AN_Y,
                 0.845f, 0.485f, 0.072f, false, false, true, false, false));
         controls.add(new Control("X", "X",
-                LiquidGlassTheme.ICON_SPRINT,
-                LiquidGlassTheme.PS_NONE, "Run", -1, 0, AN_X,
+                isChaos ? LiquidGlassTheme.ICON_LEGION : LiquidGlassTheme.ICON_SPRINT,
+                LiquidGlassTheme.PS_NONE,
+                isChaos ? "Summon" : "Run", -1, 0, AN_X,
                 0.772f, 0.635f, 0.072f, false, false, true, false, false));
         controls.add(new Control("B", "B",
-                isSh4 ? LiquidGlassTheme.ICON_CANCEL : LiquidGlassTheme.ICON_FLASHLIGHT,
-                LiquidGlassTheme.PS_NONE, isSh4 ? "Cancel" : "Light", 2, 0, AN_B,
+                isChaos ? LiquidGlassTheme.ICON_JUMP
+                        : (isSh4 ? LiquidGlassTheme.ICON_CANCEL : LiquidGlassTheme.ICON_FLASHLIGHT),
+                LiquidGlassTheme.PS_NONE,
+                isChaos ? "Jump" : (isSh4 ? "Cancel" : "Light"), 2, 0, AN_B,
                 0.918f, 0.635f, 0.072f, false, false, true, false, false));
         controls.add(new Control("A", "A",
-                LiquidGlassTheme.ICON_HAND,
-                LiquidGlassTheme.PS_NONE, isSh4 ? "Attack" : "Action", 2, 0, AN_A,
+                isChaos ? LiquidGlassTheme.ICON_SWORD : LiquidGlassTheme.ICON_HAND,
+                LiquidGlassTheme.PS_NONE,
+                (isChaos || isSh4) ? "Attack" : "Action", 2, 0, AN_A,
                 0.845f, 0.785f, 0.072f, false, false, true, false, false));
     }
 
@@ -215,6 +233,8 @@ public class LiquidGlassPadView extends View {
         this.settings = s;
         if (s != null && s.buttonStyle == SettingsStore.STYLE_SH2_ICONS) {
             sh2Atlas.ensureLoaded(getContext());
+        } else if (s != null && s.buttonStyle == SettingsStore.STYLE_RPG_GLASS) {
+            rpgAtlas.ensureLoaded(getContext());
         }
         if (!editMode && s != null && !s.touchControls) {
             releaseAllInputs();
@@ -698,7 +718,9 @@ public class LiquidGlassPadView extends View {
         if (!editMode && settings != null && !settings.touchControls) return;
         float opacity = clamp(settings.buttonOpacity / 100f, 0.10f, 1.0f);
         float w = getWidth(), h = getHeight();
+        boolean useRpgGlass = settings.buttonStyle == SettingsStore.STYLE_RPG_GLASS;
         boolean useSh2Icons = settings.buttonStyle == SettingsStore.STYLE_SH2_ICONS;
+        if (useRpgGlass) rpgAtlas.ensureLoaded(getContext());
         if (useSh2Icons) sh2Atlas.ensureLoaded(getContext());
 
         // 1. Left Analog Stick (LS Move)
@@ -740,22 +762,33 @@ public class LiquidGlassPadView extends View {
             getControlBounds(k, rect);
             if (k.shoulderPill) {
                 String hint = (settings.showButtonHints && !k.hint.isEmpty()) ? k.hint : "";
-                boolean drawnPill = useSh2Icons && sh2Atlas.drawShoulderPill(
-                        c, rect, k.badge, hint, k.iconType, k.isRightSide, pressed, sel, opacity);
-                if (!drawnPill) {
-                    LiquidGlassTheme.drawMinimalShoulderPill(c, rect, k.badge, hint, k.iconType,
-                            k.isTrigger, k.isRightSide, pressed, sel, opacity);
+                if (useRpgGlass) {
+                    LiquidGlassTheme.drawRpgShoulderPill(c, rect, k.badge, hint, k.iconType, rpgAtlas,
+                            k.isRightSide, pressed, sel, opacity);
+                } else {
+                    boolean drawnPill = useSh2Icons && sh2Atlas.drawShoulderPill(
+                            c, rect, k.badge, hint, k.iconType, k.isRightSide, pressed, sel, opacity);
+                    if (!drawnPill) {
+                        LiquidGlassTheme.drawMinimalShoulderPill(c, rect, k.badge, hint, k.iconType,
+                                k.isTrigger, k.isRightSide, pressed, sel, opacity);
+                    }
                 }
             } else {
                 String hint = settings.showButtonHints ? k.hint : null;
-                boolean drawn = useSh2Icons && sh2Atlas.drawFaceButton(
-                        c, rect.centerX(), rect.centerY(), rect.width() * 0.5f,
-                        k.id, hint, k.hintSide, isSh4, pressed, sel, opacity);
-                if (!drawn) {
+                if (useRpgGlass) {
                     float r = rect.width() * 0.5f * (pressed ? 0.92f : 1.0f);
-                    LiquidGlassTheme.drawMinimalCircle(c, rect.centerX(), rect.centerY(), r,
-                            k.badge, k.iconType, LiquidGlassTheme.PS_NONE, hint, k.hintSide,
-                            pressed, sel, opacity);
+                    LiquidGlassTheme.drawRpgCircle(c, rect.centerX(), rect.centerY(), r,
+                            k.badge, k.iconType, rpgAtlas, hint, k.hintSide, pressed, sel, opacity);
+                } else {
+                    boolean drawn = useSh2Icons && sh2Atlas.drawFaceButton(
+                            c, rect.centerX(), rect.centerY(), rect.width() * 0.5f,
+                            k.id, hint, k.hintSide, isSh4, pressed, sel, opacity);
+                    if (!drawn) {
+                        float r = rect.width() * 0.5f * (pressed ? 0.92f : 1.0f);
+                        LiquidGlassTheme.drawMinimalCircle(c, rect.centerX(), rect.centerY(), r,
+                                k.badge, k.iconType, LiquidGlassTheme.PS_NONE, hint, k.hintSide,
+                                pressed, sel, opacity);
+                    }
                 }
             }
         }
