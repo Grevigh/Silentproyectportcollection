@@ -316,7 +316,9 @@ uint32_t g_bound_zs_com = 0;
 uint32_t g_backbuf_com = 0;
 uint32_t g_depth_com = 0;
 uint32_t g_d3d8_com = 0;
+uint32_t g_d3d8_ref = 0;
 uint32_t g_device_com = 0;
+uint32_t g_device_ref = 0;
 uint32_t g_bb_width = 640, g_bb_height = 480;
 uint32_t g_bb_format = D3DFMT_X8R8G8B8;
 std::array<uint8_t, 768> g_last_gamma{};
@@ -825,11 +827,35 @@ WIN32_STDCALL(D3dStubOk4, 4) { (void)a; return D3D_OK; }
 WIN32_STDCALL(D3dStubOk5, 5) { (void)a; return D3D_OK; }
 WIN32_STDCALL(D3dStubOk6, 6) { (void)a; return D3D_OK; }
 WIN32_STDCALL(D3dStubQI, 3) {
-    if (a[2]) W32(a[2], a[0]);
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    if (a[2]) {
+        if (a[0] && a[0] == g_device_com) ++g_device_ref;
+        else if (a[0] && a[0] == g_d3d8_com) ++g_d3d8_ref;
+        W32(a[2], a[0]);
+    }
     return D3D_OK;
 }
 WIN32_STDCALL(D3dStubAddRef, 1) { return 2; }
 WIN32_STDCALL(D3dStubRelease, 1) { return 1; }
+WIN32_STDCALL(D3D_AddRef, 1) {
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    return ++g_d3d8_ref;
+}
+WIN32_STDCALL(D3D_Release, 1) {
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    if (g_d3d8_ref > 0) --g_d3d8_ref;
+    return g_d3d8_ref;
+}
+WIN32_STDCALL(Dev_AddRef, 1) {
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    return ++g_device_ref;
+}
+WIN32_STDCALL(Dev_Release, 1) {
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    if (g_device_ref > 0) --g_device_ref;
+    if (g_device_ref == 0) LOGI("win32/d3d8: Device::Release() -> 0");
+    return g_device_ref;
+}
 
 // ============================================================================
 // IDirect3DSurface8 (12 methods)
@@ -858,7 +884,11 @@ WIN32_STDCALL(Surf_Release, 1) {
     return 0;
 }
 WIN32_STDCALL(Surf_GetDevice, 2) {
-    if (a[1]) W32(a[1], g_device_com);
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    if (a[1]) {
+        if (g_device_com) ++g_device_ref;
+        W32(a[1], g_device_com);
+    }
     return D3D_OK;
 }
 WIN32_STDCALL(Surf_GetContainer, 3) {
@@ -1213,7 +1243,11 @@ WIN32_STDCALL(Buf_GetDesc, 2) {
 WIN32_STDCALL(Dev_TestCooperativeLevel, 1) { (void)a; return D3D_OK; }
 WIN32_STDCALL(Dev_GetAvailableTextureMem, 1) { (void)a; return 256u * 1024u * 1024u; }
 WIN32_STDCALL(Dev_GetDirect3D, 2) {
-    if (a[1]) W32(a[1], g_d3d8_com);
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
+    if (a[1]) {
+        if (g_d3d8_com) ++g_d3d8_ref;
+        W32(a[1], g_d3d8_com);
+    }
     return D3D_OK;
 }
 WIN32_STDCALL(Dev_GetDeviceCaps, 2) {
@@ -1241,6 +1275,21 @@ WIN32_STDCALL(Dev_GetCreationParameters, 2) {
 WIN32_STDCALL(Dev_ShowCursor, 2) { (void)a; return 0; }
 
 void InitBackBuffers(uint32_t w, uint32_t h, uint32_t bb_fmt) {
+    auto release_old = [](uint32_t& com_va) {
+        if (!com_va) return;
+        if (auto* s = FindSurface(com_va)) {
+            uint32_t sid = s->id;
+            if (s->owns_data && s->data_va) QueueContigFree(s->data_va);
+            if (s->hdr_va) QueueSysFree(s->hdr_va);
+            if (s->com_va) QueueSysFree(s->com_va);
+            g_surfaces[sid].reset();
+            g_free_surf_ids.push_back(sid);
+        }
+        com_va = 0;
+    };
+    release_old(g_backbuf_com);
+    release_old(g_depth_com);
+
     g_bb_width = std::max(64u, w);
     g_bb_height = std::max(64u, h);
     g_bb_format = bb_fmt ? bb_fmt : D3DFMT_X8R8G8B8;
@@ -2421,6 +2470,8 @@ WIN32_STDCALL(D3D_CreateDevice, 7) {
     ResetDefaultState();
     if (!g_backend) {
         g_backend = gpu::CreateThreadedBackend(gpu::CreateBackend());
+    } else {
+        g_backend->Flush();
     }
     InitBackBuffers(w, h, fmt);
     if (!g_backend->Init(g_bb_width, g_bb_height)) {
@@ -2428,7 +2479,9 @@ WIN32_STDCALL(D3D_CreateDevice, 7) {
         return D3DERR_NOTAVAILABLE;
     }
 
+    if (g_device_com) QueueSysFree(g_device_com);
     g_device_com = AllocComObject(g_vt_dev8, 1);
+    g_device_ref = 1;
     W32(out_dev, g_device_com);
     LOGI("win32/d3d8: CreateDevice(%ux%u fmt=%u) -> 0x%08X (Vulkan active)", g_bb_width, g_bb_height, fmt, g_device_com);
     return D3D_OK;
@@ -2437,6 +2490,7 @@ WIN32_STDCALL(D3D_CreateDevice, 7) {
 WIN32_STDCALL(Direct3DCreate8, 1) {
     std::lock_guard<std::recursive_mutex> lk(g_d3d_lock);
     if (!g_d3d8_com) g_d3d8_com = AllocComObject(g_vt_d3d8, 1);
+    g_d3d8_ref = (g_d3d8_ref == 0) ? 1u : (g_d3d8_ref + 1u);
     LOGI("win32/d3d8: Direct3DCreate8(sdk=%u) -> 0x%08X", a[0], g_d3d8_com);
     return g_d3d8_com;
 }
@@ -2445,7 +2499,7 @@ WIN32_STDCALL(Direct3DCreate8, 1) {
 
 void RegisterD3D8Imports() {
     static X86Func* const kD3d8Vt[] = {
-        thunk_D3dStubQI, thunk_D3dStubAddRef, thunk_D3dStubRelease,
+        thunk_D3dStubQI, thunk_D3D_AddRef, thunk_D3D_Release,
         thunk_D3dStubOk2,                     // 3 RegisterSoftwareDevice
         thunk_D3D_GetAdapterCount,            // 4
         thunk_D3D_GetAdapterIdentifier,       // 5
@@ -2556,7 +2610,7 @@ void RegisterD3D8Imports() {
     g_vt_ib8 = g_vt_vb8;
 
     static X86Func* const kDev8Vt[] = {
-        thunk_D3dStubQI, thunk_D3dStubAddRef, thunk_D3dStubRelease,
+        thunk_D3dStubQI, thunk_Dev_AddRef, thunk_Dev_Release,
         thunk_Dev_TestCooperativeLevel,      // 3
         thunk_Dev_GetAvailableTextureMem,    // 4
         thunk_D3dStubOk2,                    // 5 ResourceManagerDiscardBytes

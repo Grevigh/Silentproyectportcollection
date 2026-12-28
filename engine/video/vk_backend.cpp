@@ -1586,8 +1586,12 @@ private:
     // without dynamic rendering: render passes that load/clear and store, and framebuffers per pair of views
     VkRenderPass Pass(VkFormat color, VkFormat depth, uint32_t clear_mask = 0);
     float CurrentDisplayAspect() const {
-        float sw = swap_extent_.width ? float(swap_extent_.width) : 1280.0f;
-        float sh = swap_extent_.height ? float(swap_extent_.height) : 720.0f;
+        const bool rot90 = (swap_transform_ == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+                            swap_transform_ == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+        float pw = swap_extent_.width ? float(swap_extent_.width) : 1280.0f;
+        float ph = swap_extent_.height ? float(swap_extent_.height) : 720.0f;
+        float sw = rot90 ? ph : pw;
+        float sh = rot90 ? pw : ph;
         return br::host::DisplayAspect(sw / std::max(sh, 1.0f));
     }
     VkFramebuffer Framebuffer(VkFormat color_fmt, VkFormat depth_fmt, VkImageView color, VkImageView depth,
