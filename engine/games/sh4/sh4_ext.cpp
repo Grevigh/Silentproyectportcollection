@@ -146,6 +146,7 @@ struct Sh4OtsState {
     float pitch = 0.14f;
     float smooth_dist = 1120.0f;
     float hold_timer = 0.0f;
+    float look_hold = 0.0f;
     float last_px = 0.0f, last_py = 0.0f, last_pz = 0.0f;
     uint32_t last_stage = 0;
     std::chrono::steady_clock::time_point last_tp{};
@@ -456,12 +457,10 @@ X86_FUNC(sub_000F2600) {
         WriteF32(kCamFovAddr, fov_deg * kDegToRad);
     }
 
-    // 2. Free Over-The-Shoulder TPP Camera temporarily disabled on SH4 (native SH4 camera avoids
-    //    Otherworld movement-angle desync and room frustum culling glitches). Keep Room 302 FPV
-    //    touch-swipe steering the Xbox Right Stick smoothly!
-    const bool allow_ots = false;
-    (void)paused;
-
+    // Keep both Room 302 timelines in native first person.
+    const bool allow_ots = cfg.camera_mode == 1 && stage >= 2 && stage <= 9 && !paused &&
+        !R32(0xF9BFE0) && !R32(0xF9BFE4) && !R32(0xF9BFEC) && !R32(0xC91BB4) &&
+        R32(0xC91BAC) && !notebookFromOverlay;
     if (!allow_ots) {
         g_ots.active = false;
         // Enable touch-swipe -> Right Stick in BOTH Room 302 FPV AND all Otherworld Third-Person stages
@@ -470,20 +469,21 @@ X86_FUNC(sub_000F2600) {
         __imp__sub_000F2600(ctx, base);
         return;
     }
-    br::pad::SetSwipeToRightStick(false);
 
     float px = ReadF32(kHenryPosAddr + 0);
     float py = ReadF32(kHenryPosAddr + 4);
     float pz = ReadF32(kHenryPosAddr + 8);
     float hyaw = ReadF32(kHenryYawAddr);
 
-    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) ||
+    if (!std::isfinite(hyaw) || std::fabs(hyaw) > 1000.0f || !std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) ||
         (std::fabs(px) < 1e-3f && std::fabs(py) < 1e-3f && std::fabs(pz) < 1e-3f)) {
         g_ots.active = false;
+        br::pad::SetSwipeToRightStick(true);
         __imp__sub_000F2600(ctx, base);
         return;
     }
 
+    br::pad::SetSwipeToRightStick(false);
     auto now = std::chrono::steady_clock::now();
     float dt = g_ots.active ? std::chrono::duration<float>(now - g_ots.last_tp).count() : 0.016f;
     g_ots.last_tp = now;
@@ -493,10 +493,13 @@ X86_FUNC(sub_000F2600) {
     float jump = std::sqrt((px - g_ots.last_px) * (px - g_ots.last_px) +
                            (py - g_ots.last_py) * (py - g_ots.last_py) +
                            (pz - g_ots.last_pz) * (pz - g_ots.last_pz));
-    if (!g_ots.active || g_ots.last_stage != stage || jump > 2500.0f) {
+    const bool reset = !g_ots.active || g_ots.last_stage != stage || jump > 2500.0f;
+    const float travel = std::hypot(px - g_ots.last_px, pz - g_ots.last_pz);
+    if (reset) {
+        g_ots.look_hold = 0.0f;
         g_ots.active = true;
         g_ots.last_stage = stage;
-        g_ots.yaw = std::isfinite(hyaw) ? hyaw : 0.0f;
+        g_ots.yaw = WrapAngle(hyaw);
         g_ots.pitch = 0.14f;
         g_ots.smooth_dist = 1120.0f;
         g_ots.hold_timer = 0.0f;
@@ -515,10 +518,16 @@ X86_FUNC(sub_000F2600) {
     g_ots.yaw   = WrapAngle(g_ots.yaw - tdx * kTouchYawSens - rx * kStickYawSpeed * dt);
     g_ots.pitch = std::clamp(g_ots.pitch + tdy * kTouchPitchSens + ry * kStickPitchSpeed * dt, -0.45f, 0.72f);
 
-    if (l2_center && std::isfinite(hyaw)) {
+    const bool manual = std::hypot(tdx, tdy) > 0.5f || std::hypot(rx, ry) > 0.10f;
+    g_ots.look_hold = manual ? 1.2f : std::max(0.0f, g_ots.look_hold - dt);
+    if (l2_center && !manual) {
         float diff = WrapAngle(hyaw - g_ots.yaw);
         g_ots.yaw = WrapAngle(g_ots.yaw + diff * std::min(1.0f, dt * 11.0f));
         g_ots.pitch += (0.14f - g_ots.pitch) * std::min(1.0f, dt * 10.0f);
+    } else if (cfg.camera_follow && !reset && g_ots.look_hold == 0.0f && travel > 120.0f * dt) {
+        float turn = WrapAngle(hyaw - g_ots.yaw) * (1.0f - std::exp(-4.0f * dt));
+        g_ots.yaw = WrapAngle(g_ots.yaw + std::clamp(turn, -2.8f * dt, 2.8f * dt));
+        g_ots.pitch += (0.14f - g_ots.pitch) * (1.0f - std::exp(-1.8f * dt));
     }
 
     // SH4 coordinate system: -Y is UP, units in millimeters (~1700 mm Henry height)

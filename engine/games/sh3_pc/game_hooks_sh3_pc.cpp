@@ -769,7 +769,8 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
     }
 
     // Follow only while travelling; leave a stationary inspection angle alone.
-    if (!reset_orbit && !aiming && !l2_held && g_sh3_ots.recentre_time == 0.0f &&
+    if (br::config::Current().camera_follow && !reset_orbit && !aiming && !l2_held &&
+        g_sh3_ots.recentre_time == 0.0f &&
         g_sh3_ots.look_hold == 0.0f && jump > 0.12f * kSh3Metre * dt) {
         const float delta = Sh3WrapAngle(player_yaw - g_sh3_ots.yaw);
         const float turn = delta * (1.0f - std::exp(-4.0f * dt));

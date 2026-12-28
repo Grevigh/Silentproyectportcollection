@@ -47,6 +47,7 @@ void ParseLine(const std::string& line) {
     else if (k == "shadow_quality") g_cfg.shadow_quality = 0u;
     else if (k == "postfx_quality") g_cfg.postfx_quality = 0u;
     else if (k == "film_grain") g_cfg.film_grain = as_bool(true);
+    else if (k == "camera_follow") g_cfg.camera_follow = as_bool(true);
     else if (k == "camera_mode") g_cfg.camera_mode = std::min(as_u32(1), 1u);
     else if (k == "camera_fov") {
         uint32_t f = as_u32(0);
@@ -105,6 +106,7 @@ void Save() {
     out << "shadow_quality = " << g_cfg.shadow_quality << "\n";
     out << "postfx_quality = " << g_cfg.postfx_quality << "\n";
     out << "film_grain = " << (g_cfg.film_grain ? "true" : "false") << "\n";
+    out << "camera_follow = " << (g_cfg.camera_follow ? "true" : "false") << "\n";
     out << "camera_mode = " << g_cfg.camera_mode << "\n";
     out << "camera_fov = " << g_cfg.camera_fov << "\n\n";
     out << "[audio]\n";

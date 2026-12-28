@@ -141,7 +141,7 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeApplyConfig
     JNIEnv*, jclass,
     jint renderScale, jint aspectMode, jint fpsLimit, jboolean vsync, jboolean frameSkip,
     jint anisotropy, jint postFilter, jboolean fxaa, jint shadowQuality, jint postFxQuality,
-    jboolean filmGrain, jint cameraMode, jint cameraFov,
+    jboolean filmGrain, jint cameraMode, jboolean cameraFollow, jint cameraFov,
     jint masterVolume, jboolean muted, jint audioLatency,
     jboolean hapticTouch, jboolean gamepadRumble, jint consoleLang,
     jboolean showFpsHud, jboolean verboseLog,
@@ -161,6 +161,7 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeApplyConfig
     (void)postFxQuality;
     c.film_grain = (filmGrain == JNI_TRUE);
     c.camera_mode = uint32_t(cameraMode);
+    c.camera_follow = cameraFollow == JNI_TRUE;
     c.camera_fov = (cameraFov <= 0) ? 0u : uint32_t(std::clamp(int(cameraFov), 40, 100));
     c.master_volume = uint32_t(masterVolume);
     c.muted = (muted == JNI_TRUE);

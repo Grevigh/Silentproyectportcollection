@@ -31,6 +31,7 @@ struct RuntimeConfig {
     uint32_t shadow_quality = 0;   // 0=High (Native), 1=Low (Half-Res RT), 2=Off (SH3 skip / Minimal RT)
     uint32_t postfx_quality = 0;   // 0=High (Native), 1=Low (Half-Res DOF/Blur), 2=Fast (Quarter-Res; Fog untouched)
     bool film_grain = true;        // SH2/SH3 native Film Grain / Noise Filter (Off skips CPU noise gen + blend pass)
+    bool camera_follow = true;
     uint32_t camera_mode = 1;      // 0=Classic (Fixed), 1=Free TPP (Over-the-Shoulder)
     uint32_t camera_fov = 0;       // 0=Default (~53 deg vFOV), or 45..95 custom vFOV degrees
 

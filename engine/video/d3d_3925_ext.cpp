@@ -580,6 +580,7 @@ struct TppCamState {
     float wall_hold = 0.0f;  // hysteresis hold timer (eliminates hallway jedag-jedug pumping!)
     float side_hold = 0.0f;
     float swipe_hold = 0.0f;
+    float look_hold = 0.0f;
     uint32_t prev_cam_ptr = 0;
     uint8_t prev_stage = 0xFFu;
     std::chrono::steady_clock::time_point last_t{};
@@ -697,6 +698,7 @@ HLE_CDECL(SH2_CamCommit) {
                 g_tpp.spy = py;
                 g_tpp.spz = pz;
                 g_tpp.swipe_hold = 0.0f;
+                g_tpp.look_hold = 0.0f;
                 g_tpp.blend_t = 1.0f;
             } else if (resume_same_room) {
                 // Smoothly ease from SH2's door/examine/cutscene camera back behind James's shoulder
@@ -707,6 +709,7 @@ HLE_CDECL(SH2_CamCommit) {
                 g_tpp.spy = py;
                 g_tpp.spz = pz;
                 g_tpp.swipe_hold = 0.0f;
+                g_tpp.look_hold = 0.0f;
                 if (g_tpp.has_game_cam) {
                     float gd = std::hypot(g_tpp.game_ex - px, g_tpp.game_ez - pz);
                     if (std::isfinite(gd) && gd < 3500.0f) {
@@ -729,6 +732,8 @@ HLE_CDECL(SH2_CamCommit) {
                 float yaw_input = drag_dx * kTouchSens + rx * kStickSens * dt;
                 float pitch_input = -drag_dy * kTouchSens + ry * (kStickSens * 0.65f) * dt;
 
+                const bool manual = std::hypot(drag_dx, drag_dy) > 0.5f || std::hypot(rx, ry) > 0.10f;
+                g_tpp.look_hold = manual ? 1.2f : std::max(0.0f, g_tpp.look_hold - dt);
                 if (std::fabs(yaw_input) > 1e-4f) {
                     g_tpp.target_yaw = WrapAngle(g_tpp.target_yaw + yaw_input);
                     g_tpp.swipe_hold = 0.22f;  // Hold smooth body steering across touch-packet gaps
@@ -749,14 +754,17 @@ HLE_CDECL(SH2_CamCommit) {
                         WriteGuestF32(0x00FF7F44u, g_tpp.smooth_yaw);
                     }
                 } else {
-                    float follow_rate = l2 ? 12.0f : 7.5f;
-                    float a_follow = 1.0f - std::exp(-follow_rate * dt);
-                    g_tpp.target_yaw = WrapAngle(g_tpp.target_yaw + WrapAngle(p_yaw - g_tpp.target_yaw) * a_follow);
+                    const bool follow = br::config::Current().camera_follow && g_tpp.look_hold == 0.0f &&
+                                        move_jump > 120.0f * dt;
+                    if ((l2 && !manual) || follow) {
+                        float a_follow = 1.0f - std::exp(-(l2 ? 12.0f : 7.5f) * dt);
+                        g_tpp.target_yaw = WrapAngle(g_tpp.target_yaw + WrapAngle(p_yaw - g_tpp.target_yaw) * a_follow);
+                    }
                     float a_rot = 1.0f - std::exp(-18.0f * dt);
                     g_tpp.smooth_yaw = WrapAngle(g_tpp.smooth_yaw + WrapAngle(g_tpp.target_yaw - g_tpp.smooth_yaw) * a_rot);
                 }
 
-                if (l2) {
+                if (l2 && !manual) {
                     g_tpp.target_pitch += (-0.04f - g_tpp.target_pitch) * (1.0f - std::exp(-10.0f * dt));
                 }
                 g_tpp.smooth_pitch += (g_tpp.target_pitch - g_tpp.smooth_pitch) * (1.0f - std::exp(-20.0f * dt));

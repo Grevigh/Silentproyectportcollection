@@ -30,6 +30,7 @@ public final class SettingsStore {
     public int shadowQuality = 0;       // 0=High (Native), 1=Low (Half-Res), 2=Off
     public int postFxQuality = 0;       // 0=High (Native), 1=Low (Half-Res DOF/Blur), 2=Fast (Fog untouched)
     public boolean filmGrain = true;    // SH2/SH3 native Film Grain / Noise Filter (Off saves CPU upload + GPU pass)
+    public boolean cameraFollow = true;
     public int cameraMode = 1;          // 0=Classic (Fixed), 1=Free TPP (Over-the-Shoulder)
     public int cameraFov = 0;           // 0=Default (~53 deg vFOV), or 45..95 degrees
 
@@ -130,6 +131,7 @@ public final class SettingsStore {
         s.shadowQuality = 0;
         s.postFxQuality = 0;
         s.filmGrain = p.getBoolean("filmGrain", true);
+        s.cameraFollow = p.getBoolean("cameraFollow", true);
         s.cameraMode = Math.max(0, Math.min(1, p.getInt("cameraMode", 1)));
         int savedFov = p.getInt("cameraFov", 0);
         s.cameraFov = (savedFov <= 0) ? 0 : Math.max(40, Math.min(100, savedFov));
@@ -180,6 +182,7 @@ public final class SettingsStore {
                 .putInt("shadowQuality", shadowQuality)
                 .putInt("postFxQuality", postFxQuality)
                 .putBoolean("filmGrain", filmGrain)
+                .putBoolean("cameraFollow", cameraFollow)
                 .putInt("cameraMode", cameraMode)
                 .putInt("cameraFov", cameraFov)
                 .putBoolean("touchControls", touchControls)
@@ -213,7 +216,7 @@ public final class SettingsStore {
             NativeEngine.nativeApplyConfig(
                     renderScale, aspectMode, fpsLimit, vsync, frameSkip,
                     anisotropy, postFilter, fxaa, shadowQuality, postFxQuality,
-                    filmGrain, cameraMode, cameraFov,
+                    filmGrain, cameraMode, cameraFollow, cameraFov,
                     masterVolume, muted, audioLatency,
                     hapticTouch, gamepadRumble, consoleLanguage,
                     showFpsHud, verboseLog, unlimitedHealth, unlimitedMana);
