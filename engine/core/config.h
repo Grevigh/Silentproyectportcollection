@@ -26,7 +26,7 @@ struct RuntimeConfig {
     bool vsync = false;            // Off by default to avoid FIFO 60->30fps cliff on low-end GPUs
     bool frame_skip = false;       // Off by default so native 30fps SH2 gameplay is never halved to 15fps
     uint32_t anisotropy = 2;       // 0, 2, 4, 8, 16
-    uint32_t post_filter = 0;      // 0=None, 1=Sharpen, 2=Vivid, 3=CRT
+    uint32_t post_filter = 0;      // 0=None, 1=Sharpen, 2=Vivid, 3=CRT, 4=FSR 1.0
     bool fxaa = false;
     uint32_t shadow_quality = 0;   // 0=High (Native), 1=Low (Half-Res RT), 2=Off (SH3 skip / Minimal RT)
     uint32_t postfx_quality = 0;   // 0=High (Native), 1=Low (Half-Res DOF/Blur), 2=Fast (Quarter-Res; Fog untouched)

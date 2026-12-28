@@ -1,9 +1,9 @@
-// Adaptive Android Dynamic Performance Framework (ADPF) hint session.
-// Inspired by Chakeyy/p5r-android's runtime/src/perf_hint.cpp: dynamically resolves
-// APerformanceHintManager from libandroid.so via dlsym (Android 13-16 compatible,
-// zero compile-time API bump) and reports per-frame work duration for both the
-// game thread and Vulkan render thread so Mali/Adreno SoCs hold steady clocks.
+// Adaptive Android Dynamic Performance Framework (ADPF) hint session + 3-tier big.LITTLE affinity.
+// Dynamically resolves APerformanceHintManager from libandroid.so via dlsym (Android 13-16 compatible,
+// zero compile-time API bump), reports per-frame work duration for both the game thread and Vulkan
+// render thread, and pins hot threads to big cores / background PSO compiler threads to LITTLE cores.
 #include "core/perf_hint.h"
+#include "core/cpu_topology.h"
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <vector>
 #endif
@@ -63,6 +64,16 @@ const AdpfApi& GetApi() {
     return api;
 }
 
+void LogTopologyOnce() {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) return;
+    const auto& t = br::topo::Detect();
+    __android_log_print(ANDROID_LOG_INFO, "SHC-TOPO",
+                        "CPU topology (%s): ncpu=%d split=%d big=%d(0x%X) little=%d(0x%X) little_pct=%d%%",
+                        t.method, t.ncpu, int(t.has_split), t.nbig, t.big_mask,
+                        t.nlittle, t.little_mask, t.little_cap_pct);
+}
+
 std::mutex g_lock;
 std::vector<int32_t> g_tids;
 void* g_session = nullptr;
@@ -72,16 +83,25 @@ int64_t g_target_ns = 16'666'667LL;
 }  // namespace
 
 void JoinThread() {
-    if (!GetApi().ok) return;
     thread_local bool joined = false;
     if (joined) return;
     joined = true;
+
+    LogTopologyOnce();
+    br::topo::PinBigCores();
+
+    if (!GetApi().ok) return;
     int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
     std::lock_guard lk(g_lock);
     if (g_tids.size() < 8 && std::find(g_tids.begin(), g_tids.end(), tid) == g_tids.end()) {
         g_tids.push_back(tid);
         g_dirty = true;
     }
+}
+
+void PinBackgroundThread() {
+    LogTopologyOnce();
+    br::topo::PinLittleCores();
 }
 
 void ReportFrame(int64_t work_ns, int target_fps) {
@@ -110,6 +130,7 @@ void ReportFrame(int64_t work_ns, int target_fps) {
 }
 #else
 void JoinThread() {}
+void PinBackgroundThread() {}
 void ReportFrame(int64_t, int) {}
 #endif
 

@@ -367,7 +367,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 settings.perfPreset = SettingsStore.PRESET_CUSTOM;
             });
 
-            final String[] filters = {"None", "Sharpen", "Vivid", "CRT"};
+            final String[] filters = {"None", "Sharpen", "Vivid", "CRT", "FSR 1.0"};
             addOptionRow("Filter", () -> filters[settings.postFilter % filters.length], dir -> {
                 settings.postFilter = (settings.postFilter + (dir == 0 ? 1 : dir) + filters.length) % filters.length;
             });

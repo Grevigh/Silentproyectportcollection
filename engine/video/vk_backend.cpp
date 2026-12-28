@@ -10,14 +10,18 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <pthread.h>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <dxgiformat.h>
@@ -34,6 +38,8 @@
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
+#include "video/etc2_transcode.h"
+#include "video/gpu_profile.h"
 #include "video/shader_compiler.h"
 
 namespace gpu {
@@ -193,6 +199,107 @@ float3 Hdr(float3 c) {
     c = lerp(c, mapped, 0.8);
     return c * (1.0 - shadow * 0.5);
 }
+// AMD FidelityFX FSR 1.0 EASU (Edge-Adaptive Spatial Upsampling) + single-pass RCAS micro-sharpen:
+// 12-tap directional Lanczos2 with gradient anisotropy & 2x2 anti-ringing in min16float FP16 ALU
+// while keeping UV math and denominators FP32 for Mali/Adreno accuracy.
+void FsrEasuSet(inout min16float2 dir, inout min16float len, min16float2 pp,
+                bool biS, bool biT, bool biU, bool biV,
+                min16float lA, min16float lB, min16float lC, min16float lD, min16float lE) {
+    min16float w = min16float(0.0);
+    min16float one = min16float(1.0);
+    if (biS) w = (one - pp.x) * (one - pp.y);
+    if (biT) w =        pp.x  * (one - pp.y);
+    if (biU) w = (one - pp.x) *        pp.y;
+    if (biV) w =        pp.x  *        pp.y;
+    float dc = (float)lD - (float)lC, cb = (float)lC - (float)lB;
+    float lenX = max(abs(dc), abs(cb));
+    lenX = (lenX > 1e-4) ? (1.0 / lenX) : 0.0;
+    float dirX = (float)lD - (float)lB;
+    dir.x += (min16float)(dirX * (float)w);
+    lenX = saturate(abs(dirX) * lenX);
+    len += (min16float)(lenX * lenX * (float)w);
+    float ec = (float)lE - (float)lC, ca = (float)lC - (float)lA;
+    float lenY = max(abs(ec), abs(ca));
+    lenY = (lenY > 1e-4) ? (1.0 / lenY) : 0.0;
+    float dirY = (float)lE - (float)lA;
+    dir.y += (min16float)(dirY * (float)w);
+    lenY = saturate(abs(dirY) * lenY);
+    len += (min16float)(lenY * lenY * (float)w);
+}
+void FsrEasuTap(inout float3 aC, inout float aW, min16float2 off, min16float2 dir,
+                min16float2 len, min16float lob, min16float clp, min16float3 c) {
+    min16float2 v = min16float2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len;
+    min16float d2 = min(dot(v, v), clp);
+    min16float wB = min16float(0.4) * d2 - min16float(1.0);
+    min16float wA = lob * d2 - min16float(1.0);
+    wB *= wB; wA *= wA;
+    wB = min16float(1.5625) * wB - min16float(0.5625);
+    float w = (float)(wB * wA);
+    aC += (float3)c * w;
+    aW += w;
+}
+float3 Fsr1(float2 uv) {
+    float2 srcSize = src.zw;
+    float2 invSrc = src.xy;
+    float2 ppH = uv * srcSize - float2(0.5, 0.5);
+    float2 fp = floor(ppH);
+    min16float2 pp = (min16float2)(ppH - fp);
+    float2 base = (fp + float2(0.5, 0.5)) * invSrc;
+    min16float3 b = (min16float3)Tap(base + float2( 0.0, -1.0) * invSrc);
+    min16float3 c = (min16float3)Tap(base + float2( 1.0, -1.0) * invSrc);
+    min16float3 e = (min16float3)Tap(base + float2(-1.0,  0.0) * invSrc);
+    min16float3 f = (min16float3)Tap(base + float2( 0.0,  0.0) * invSrc);
+    min16float3 g = (min16float3)Tap(base + float2( 1.0,  0.0) * invSrc);
+    min16float3 h = (min16float3)Tap(base + float2( 2.0,  0.0) * invSrc);
+    min16float3 i = (min16float3)Tap(base + float2(-1.0,  1.0) * invSrc);
+    min16float3 j = (min16float3)Tap(base + float2( 0.0,  1.0) * invSrc);
+    min16float3 k = (min16float3)Tap(base + float2( 1.0,  1.0) * invSrc);
+    min16float3 l = (min16float3)Tap(base + float2( 2.0,  1.0) * invSrc);
+    min16float3 n = (min16float3)Tap(base + float2( 0.0,  2.0) * invSrc);
+    min16float3 o = (min16float3)Tap(base + float2( 1.0,  2.0) * invSrc);
+    min16float bL = (min16float)Luma((float3)b), cL = (min16float)Luma((float3)c), eL = (min16float)Luma((float3)e), fL = (min16float)Luma((float3)f);
+    min16float gL = (min16float)Luma((float3)g), hL = (min16float)Luma((float3)h), iL = (min16float)Luma((float3)i), jL = (min16float)Luma((float3)j);
+    min16float kL = (min16float)Luma((float3)k), lL = (min16float)Luma((float3)l), nL = (min16float)Luma((float3)n), oL = (min16float)Luma((float3)o);
+    min16float2 dir = min16float2(0.0, 0.0);
+    min16float len = min16float(0.0);
+    FsrEasuSet(dir, len, pp, true,  false, false, false, bL, eL, fL, gL, jL);
+    FsrEasuSet(dir, len, pp, false, true,  false, false, cL, fL, gL, hL, kL);
+    FsrEasuSet(dir, len, pp, false, false, true,  false, fL, iL, jL, kL, nL);
+    FsrEasuSet(dir, len, pp, false, false, false, true,  gL, jL, kL, lL, oL);
+    float2 dirH = (float2)dir;
+    float dirR = dot(dirH, dirH);
+    bool zro = dirR < (1.0 / 32768.0);
+    dir = zro ? min16float2(1.0, 0.0) : (min16float2)(dirH * rsqrt(dirR));
+    len *= min16float(0.5); len *= len;
+    min16float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    min16float2 len2 = min16float2(min16float(1.0) + (stretch - min16float(1.0)) * len,
+                                   min16float(1.0) - min16float(0.5) * len);
+    min16float lob = min16float(0.5) + (min16float(0.21) - min16float(0.5)) * len;
+    min16float clp = (min16float)(1.0 / max((float)lob, 1e-4));
+    float3 min4 = (float3)min(min(f, g), min(j, k));
+    float3 max4 = (float3)max(max(f, g), max(j, k));
+    float3 aC = float3(0.0, 0.0, 0.0); float aW = 0.0;
+    FsrEasuTap(aC, aW, min16float2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);
+    FsrEasuTap(aC, aW, min16float2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);
+    FsrEasuTap(aC, aW, min16float2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);
+    FsrEasuTap(aC, aW, min16float2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);
+    FsrEasuTap(aC, aW, min16float2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);
+    FsrEasuTap(aC, aW, min16float2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);
+    FsrEasuTap(aC, aW, min16float2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);
+    FsrEasuTap(aC, aW, min16float2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);
+    FsrEasuTap(aC, aW, min16float2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);
+    FsrEasuTap(aC, aW, min16float2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);
+    FsrEasuTap(aC, aW, min16float2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);
+    FsrEasuTap(aC, aW, min16float2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);
+    float3 pix = clamp(aC / max(aW, 1e-4), min4, max4);
+    // Single-pass RCAS anti-ringing crispness using already-fetched 2x2 neighborhood (zero extra taps)
+    float3 hitMin = min(min4, pix) / max(4.0 * max4, float3(1e-4, 1e-4, 1e-4));
+    float3 hitMax = (float3(1.0, 1.0, 1.0) - max(max4, pix)) / min(4.0 * min4 - float3(4.0, 4.0, 4.0), float3(-1e-4, -1e-4, -1e-4));
+    float3 lobeRGB = max(-hitMin, hitMax);
+    float rcasLobe = max(-0.14, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * 0.75;
+    float3 sum4 = (float3)f + (float3)g + (float3)j + (float3)k;
+    return saturate((sum4 * rcasLobe + pix) / (4.0 * rcasLobe + 1.0));
+}
 // dark between the frame's lines, as a TV's beam leaves them
 float Scan(float y, float depth) {
     float s = sin(frac(y * src.z) * 3.14159265);
@@ -202,29 +309,15 @@ float4 psmain(O i) : SV_Target {
     float2 q = (i.uv - uvrect.xy) / uvrect.zw;
     float2 px = fwidth(i.uv);
     int mode = (int)post.x;
-    if (mode == 4) {
-        // the tube's bulge, black past its edge
-        float2 cq = q * 2.0 - 1.0;
-        cq *= 1.0 + cq.yx * cq.yx * float2(0.045, 0.06);
-        q = cq * 0.5 + 0.5;
-        if (any(q < 0.0) || any(q > 1.0)) return float4(0, 0, 0, 1);
-    }
     float2 uv = uvrect.xy + q * uvrect.zw;
-    float3 c = Source(uv, px);
+    float3 c = (mode == 4) ? Fsr1(uv) : Source(uv, px);
     if (mode == 1) c = Sharpen(uv, c);
     else if (mode == 2) c = Vivid(c);
-    else if (mode == 3) c *= Scan(q.y, 0.3) * 1.12;
-    else if (mode == 4) {
-        // glow from the texels around, the lines, the shadow mask's stripes by screen pixel, the corners darker
-        float2 r = src.xy * 2.5;
-        float3 glow = (Tap(uv + float2(r.x, 0)) + Tap(uv - float2(r.x, 0)) + Tap(uv + float2(0, r.y)) +
-                       Tap(uv - float2(0, r.y))) * 0.25;
-        c = lerp(c, max(c, glow), 0.35);
-        c *= Scan(q.y, 0.45);
-        float k = fmod(floor(i.p.x), 3.0);
-        c *= k < 1.0 ? float3(1.0, 0.82, 0.82) : (k < 2.0 ? float3(0.82, 1.0, 0.82) : float3(0.82, 0.82, 1.0));
-        float v = pow(saturate(16.0 * q.x * q.y * (1.0 - q.x) * (1.0 - q.y)), 0.18);
-        c *= v * 1.38;
+    else if (mode == 3) {
+        // CRT scanlines + soft vignette
+        c *= Scan(q.y, 0.32) * 1.12;
+        float v = pow(saturate(16.0 * q.x * q.y * (1.0 - q.x) * (1.0 - q.y)), 0.14);
+        c *= lerp(0.85, 1.05, v);
     }
     c = saturate(c) * opts.w;
     if (opts.x > 0) c = float3(lut.Sample(ps, float2(c.r, 0.5)).r, lut.Sample(ps, float2(c.g, 0.5)).g, lut.Sample(ps, float2(c.b, 0.5)).b);
@@ -660,8 +753,9 @@ struct Tex {
     Image img;
     TextureDesc d;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
-    bool decode = false;      // DXT decoded on the CPU
-    bool decode_565 = false;  // all-opaque DXT1 decoded directly to 16-bit R5G6B5 (halves Mali texture bandwidth)
+    bool decode = false;          // DXT decoded on the CPU to BGRA8/R5G6B5
+    bool decode_565 = false;      // all-opaque DXT1 decoded directly to 16-bit R5G6B5
+    bool transcode_etc2 = false;  // DXT1/2/3/4/5 transcoded O(1) to mobile hardware ETC2/EAC
     uint32_t levels = 1;
     uint64_t sig = 0;
     uint64_t frame = 0;
@@ -1471,7 +1565,7 @@ bool HasStencil(VkFormat f) {
 
 class VulkanBackend final : public Backend {
 public:
-    ~VulkanBackend() override = default;
+    ~VulkanBackend() override { StopAsyncPsoWorker(); }
     bool Init(uint32_t width, uint32_t height) override;
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override;
@@ -1605,7 +1699,13 @@ private:
     // shaders and pipelines
     VkShaderModule Module(const std::string& src, const char* entry, br::shader::Stage stage, uint64_t& hash);
     VkPipeline FullScreenPipeline(const char* hlsl, const char* ps_entry, VkFormat color, VkFormat depth, bool over);
-    VkPipeline EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps);
+    VkPipeline CompilePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, VkRenderPass rp,
+                               VkPipelineCache cache);
+    VkPipeline EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, bool allow_async = false);
+    void StartAsyncPsoWorker();
+    void StopAsyncPsoWorker();
+    void RunAsyncPsoWorker();
+    void DrainAsyncPipelines();
     VkSampler Sampler(const VkSamplerCreateInfo& ci);
     VkSampler StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp);
 
@@ -1659,7 +1759,9 @@ private:
     VkQueue queue_ = VK_NULL_HANDLE;
     std::vector<const char*> dev_exts_;
     bool bc_ = false;
+    bool etc2_ok_ = false;
     bool r5g6b5_ok_ = false;
+    br::gpu_profile::Profile profile_{};
     VkFormat depth_fmt_ = VK_FORMAT_D24_UNORM_S8_UINT;
     bool depth_linear_ = false;
     bool r32f_linear_ = false;
@@ -1712,8 +1814,25 @@ private:
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipelineCache cache_ = VK_NULL_HANDLE;
+    VkPipelineCache async_cache_ = VK_NULL_HANDLE;
     size_t cache_saved_ = 0;
     size_t cache_pipes_saved_ = 0;
+    struct AsyncPsoJob {
+        uint64_t h = 0;
+        PsoKey k{};
+        VkShaderModule vs = VK_NULL_HANDLE;
+        VkShaderModule ps = VK_NULL_HANDLE;
+        VkRenderPass rp = VK_NULL_HANDLE;
+    };
+    std::mutex async_pso_mtx_;
+    std::mutex async_cache_mtx_;
+    std::condition_variable async_pso_cv_;
+    std::deque<AsyncPsoJob> async_pso_q_;
+    std::vector<std::pair<uint64_t, VkPipeline>> async_pso_done_;
+    std::unordered_set<uint64_t> async_pso_inflight_;
+    std::thread async_pso_thread_;
+    bool async_pso_stop_ = false;
+    std::atomic<bool> async_cache_dirty_{false};
     VkSemaphore timeline_ = VK_NULL_HANDLE;
     std::atomic<uint64_t> value_{0};
     Frame frames_[kFrames];
@@ -2081,7 +2200,18 @@ bool VulkanBackend::CreateDevice() {
     feats_.samplerAnisotropy = f2.features.samplerAnisotropy;
     feats_.fillModeNonSolid = f2.features.fillModeNonSolid;
     feats_.textureCompressionBC = f2.features.textureCompressionBC;
-    bc_ = feats_.textureCompressionBC;
+    feats_.textureCompressionETC2 = f2.features.textureCompressionETC2;
+    uint32_t driver_id = 0;
+    if (api_ >= VK_API_VERSION_1_2) {
+        VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
+        vkGetPhysicalDeviceProperties2(pd_, &p2);
+        driver_id = uint32_t(dp.driverID);
+    }
+    profile_ = br::gpu_profile::Classify(props_.vendorID, driver_id, props_.deviceName,
+                                         feats_.textureCompressionBC == VK_TRUE);
+    bc_ = feats_.textureCompressionBC && !profile_.prefer_etc2;
+    if (!profile_.allow_store_none) store_op_none_ = false;
     VkPhysicalDeviceFeatures2 on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain()};
     on.features = feats_;
     dr.dynamicRendering = VK_TRUE;
@@ -2139,15 +2269,25 @@ bool VulkanBackend::CreateDevice() {
     vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R32_SFLOAT, &fp);
     r32f_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R5G6B5_UNORM_PACK16, &fp);
-    constexpr VkFormatFeatureFlags kNeed565 =
+    constexpr VkFormatFeatureFlags kNeedTex =
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-    r5g6b5_ok_ = (fp.optimalTilingFeatures & kNeed565) == kNeed565;
-    LOGI("vulkan: depth %s, BC textures %s%s, dyn13=%d, store_none=%d",
-         depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
-         bc_ ? "on the GPU" : "decoded on the CPU",
-         (!bc_ && r5g6b5_ok_) ? " (opaque DXT1->R5G6B5)" : "",
-         int(dyn_state13_), int(store_op_none_));
+    r5g6b5_ok_ = (fp.optimalTilingFeatures & kNeedTex) == kNeedTex;
+    bool etc2_a1_ok = false, etc2_a8_ok = false;
+    if (feats_.textureCompressionETC2) {
+        vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, &fp);
+        etc2_a1_ok = (fp.optimalTilingFeatures & kNeedTex) == kNeedTex;
+        vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, &fp);
+        etc2_a8_ok = (fp.optimalTilingFeatures & kNeedTex) == kNeedTex;
+    }
+    etc2_ok_ = profile_.prefer_etc2 && etc2_a1_ok && etc2_a8_ok;
+    const char* bc_mode = bc_ ? "native BC on GPU"
+                              : etc2_ok_ ? "HW ETC2/EAC transcoded"
+                              : r5g6b5_ok_ ? "CPU decoded (opaque DXT1->R5G6B5)"
+                              : "CPU decoded (BGRA8)";
+    LOGI("vulkan: profile=%s, depth=%s, BC=%s, dyn13=%d, store_none=%d, async_pso=%d",
+         profile_.name, depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
+         bc_mode, int(dyn_state13_), int(store_op_none_), int(profile_.async_pso));
     return true;
 }
 
@@ -2327,6 +2467,9 @@ bool VulkanBackend::CreateLayouts() {
         VK_CHECK(vkCreatePipelineCache(dev_, &ci, nullptr, &cache_));
     }
     cache_saved_ = blob.size();
+    VkPipelineCacheCreateInfo aci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    vkCreatePipelineCache(dev_, &aci, nullptr, &async_cache_);
+    StartAsyncPsoWorker();
     return true;
 }
 
@@ -3173,14 +3316,72 @@ VkPipeline VulkanBackend::FullScreenPipeline(const char* hlsl, const char* ps_en
     return pipe;
 }
 
-VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps) {
-    uint64_t h = FastKeyHash(&k, sizeof(k));
-    auto& fast = pso_fast_[h & 63u];
-    if (fast.p != VK_NULL_HANDLE && fast.h == h) return fast.p;
-    if (auto it = pipelines_.find(h); it != pipelines_.end()) {
-        fast = {h, it->second};
-        return it->second;
+void VulkanBackend::StartAsyncPsoWorker() {
+    if (!profile_.async_pso || async_pso_thread_.joinable() || !dev_ || !async_cache_) return;
+    async_pso_stop_ = false;
+    async_pso_thread_ = std::thread([this] { RunAsyncPsoWorker(); });
+}
+
+void VulkanBackend::StopAsyncPsoWorker() {
+    if (async_pso_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(async_pso_mtx_);
+            async_pso_stop_ = true;
+        }
+        async_pso_cv_.notify_all();
+        async_pso_thread_.join();
     }
+}
+
+void VulkanBackend::RunAsyncPsoWorker() {
+#ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "pso-bg");
+#endif
+    br::perf::PinBackgroundThread();
+    for (;;) {
+        AsyncPsoJob job;
+        {
+            std::unique_lock<std::mutex> lk(async_pso_mtx_);
+            async_pso_cv_.wait(lk, [&] { return async_pso_stop_ || !async_pso_q_.empty(); });
+            if (async_pso_stop_) break;
+            job = async_pso_q_.front();
+            async_pso_q_.pop_front();
+        }
+        VkPipeline pipe = VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::mutex> clk(async_cache_mtx_);
+            pipe = CompilePipeline(job.k, job.vs, job.ps, job.rp, async_cache_);
+        }
+        if (pipe != VK_NULL_HANDLE) async_cache_dirty_.store(true, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(async_pso_mtx_);
+            async_pso_done_.emplace_back(job.h, pipe);
+        }
+    }
+}
+
+void VulkanBackend::DrainAsyncPipelines() {
+    std::vector<std::pair<uint64_t, VkPipeline>> ready;
+    {
+        std::lock_guard<std::mutex> lk(async_pso_mtx_);
+        if (async_pso_done_.empty()) return;
+        ready.swap(async_pso_done_);
+    }
+    for (auto& [h, pipe] : ready) {
+        async_pso_inflight_.erase(h);
+        auto it = pipelines_.find(h);
+        if (it == pipelines_.end()) {
+            pipelines_[h] = pipe;
+            pso_fast_[h & 63u] = {h, pipe};
+            if (pipe != VK_NULL_HANDLE) gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
+        } else if (pipe != VK_NULL_HANDLE) {
+            vkDestroyPipeline(dev_, pipe, nullptr);
+        }
+    }
+}
+
+VkPipeline VulkanBackend::CompilePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps,
+                                          VkRenderPass rp, VkPipelineCache cache) {
     VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                              {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -3270,7 +3471,7 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     rinfo.depthAttachmentFormat = k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED;
     rinfo.stencilAttachmentFormat = k.has_ds && HasStencil(depth_fmt_) ? depth_fmt_ : VK_FORMAT_UNDEFINED;
     VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, dynamic_ ? &rinfo : nullptr};
-    if (!dynamic_) pi.renderPass = Pass(k.has_rt ? color : VK_FORMAT_UNDEFINED, k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED);
+    if (!dynamic_) pi.renderPass = rp;
     pi.stageCount = 2;
     pi.pStages = st;
     pi.pVertexInputState = &vi;
@@ -3283,12 +3484,51 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     pi.pDynamicState = &dy;
     pi.layout = layout_;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(dev_, cache_, 1, &pi, nullptr, &pipe) != VK_SUCCESS) {
+    if (vkCreateGraphicsPipelines(dev_, cache, 1, &pi, nullptr, &pipe) != VK_SUCCESS) {
         LOGE("vulkan: pipeline creation failed");
         pipe = VK_NULL_HANDLE;
-    } else {
-        gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
     }
+    return pipe;
+}
+
+VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, bool allow_async) {
+    uint64_t h = FastKeyHash(&k, sizeof(k));
+    auto& fast = pso_fast_[h & 63u];
+    if (fast.p != VK_NULL_HANDLE && fast.h == h) return fast.p;
+    if (auto it = pipelines_.find(h); it != pipelines_.end()) {
+        fast = {h, it->second};
+        return it->second;
+    }
+    // Check if an async LITTLE-core compilation already completed or is in flight
+    if (allow_async && profile_.async_pso && async_pso_thread_.joinable()) {
+        DrainAsyncPipelines();
+        if (auto it = pipelines_.find(h); it != pipelines_.end()) {
+            fast = {h, it->second};
+            return it->second;
+        }
+        if (async_pso_inflight_.count(h)) return VK_NULL_HANDLE;
+        VkRenderPass rp = dynamic_ ? VK_NULL_HANDLE
+                                   : Pass(k.has_rt ? VkFormat(k.rtfmt) : VK_FORMAT_UNDEFINED,
+                                          k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED);
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lk(async_pso_mtx_);
+            if (async_pso_q_.size() < 48u) {
+                async_pso_q_.push_back({h, k, vs, ps, rp});
+                queued = true;
+            }
+        }
+        if (queued) {
+            async_pso_inflight_.insert(h);
+            async_pso_cv_.notify_one();
+            return VK_NULL_HANDLE;
+        }
+    }
+    VkRenderPass rp = dynamic_ ? VK_NULL_HANDLE
+                               : Pass(k.has_rt ? VkFormat(k.rtfmt) : VK_FORMAT_UNDEFINED,
+                                      k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED);
+    VkPipeline pipe = CompilePipeline(k, vs, ps, rp, cache_);
+    if (pipe != VK_NULL_HANDLE) gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
     pipelines_[h] = pipe;
     fast = {h, pipe};
     return pipe;
@@ -3706,12 +3946,15 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
     tx = Tex{};
     tx.d = d;
     bool bc = fi.compressed;
-    tx.decode = bc && !bc_;
+    bool use_etc2 = bc && etc2_ok_ && d.depth == 1 &&
+                    (fi.host == Host::BC1 || fi.host == Host::BC2 || fi.host == Host::BC3);
+    tx.transcode_etc2 = use_etc2;
+    tx.decode = bc && !bc_ && !use_etc2;
     tx.decode_565 = tx.decode && fi.host == Host::BC1 && use_r5g6b5 && r5g6b5_ok_;
     switch (fi.host) {
-        case Host::BC1: tx.fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
-        case Host::BC2: tx.fmt = VK_FORMAT_BC2_UNORM_BLOCK; break;
-        case Host::BC3: tx.fmt = VK_FORMAT_BC3_UNORM_BLOCK; break;
+        case Host::BC1: tx.fmt = use_etc2 ? VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
+        case Host::BC2: tx.fmt = use_etc2 ? VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK : VK_FORMAT_BC2_UNORM_BLOCK; break;
+        case Host::BC3: tx.fmt = use_etc2 ? VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK; break;
         case Host::R32F: tx.fmt = VK_FORMAT_R32_SFLOAT; break;
         default: tx.fmt = kBgra; break;
     }
@@ -3782,7 +4025,12 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
             DecodeLevel(d, l, f, p, colours, px, pitch);
             uint32_t mw = std::max(tx.img.w >> l, 1u), mh = std::max(tx.img.h >> l, 1u), md = std::max(tx.img.d >> l, 1u);
             const std::vector<uint8_t>* src = &px;
-            if (tx.decode) {
+            if (tx.transcode_etc2) {
+                int mode = (fi.host == Host::BC1) ? 1 : (fi.host == Host::BC2 ? 2 : 3);
+                br::etc2::TranscodeDxtToEtc2(mode, px, pitch, mw, mh, md, decoded);
+                pitch = std::max(1u, (mw + 3u) / 4u) * block;
+                src = &decoded;
+            } else if (tx.decode) {
                 if (tx.decode_565) {
                     DecodeDxt1To565(px, pitch, mw, mh, md, decoded);
                     pitch = mw * 2;
@@ -3843,7 +4091,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     bool same = SameTexture(tx, d);
     const uint8_t* raw_p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
     if (!same) {
-        bool opaque_bc1 = (!bc_ && r5g6b5_ok_ && fi.host == Host::BC1) && IsDxt1AllOpaque(d, raw_p);
+        bool opaque_bc1 = (!bc_ && !etc2_ok_ && r5g6b5_ok_ && fi.host == Host::BC1) && IsDxt1AllOpaque(d, raw_p);
         if (!CreateTexture(tx, d, fi, key, opaque_bc1)) return VK_NULL_HANDLE;
     }
     Tex& t = tx;
@@ -4098,7 +4346,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         pso_k.zslope = 0.0f;
         std::memset(pso_k.strides, 0, sizeof(pso_k.strides));
     }
-    VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps);
+    // Compile cold 3D PSOs asynchronously on LITTLE cores after boot warmup; keep 2D/UI synchronous
+    // so menus, text, and screen fades never drop a frame.
+    const bool allow_async_pso = (presents_ > 30) && !a.pretransformed;
+    VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps, allow_async_pso);
     if (!pipe) return;
 
     // Only flush the upload ring if the two UBOs themselves would overflow f->upload.buf;
@@ -4744,7 +4995,8 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     if (post) {
         c[8] = 1.0f / float(std::max(t->w, 1u));
         c[9] = 1.0f / float(std::max(t->h, 1u));
-        c[10] = float(t->gh ? t->gh : guest_h_);
+        c[10] = (filter == 4) ? float(std::max(t->w, 1u)) : float(t->gh ? t->gh : guest_h_);
+        c[11] = float(std::max(t->h, 1u));
         c[12] = float(filter);
         c[13] = fxaa ? 1.0f : 0.0f;
     }
@@ -4888,6 +5140,10 @@ void VulkanBackend::ApplySettings() {
 void VulkanBackend::SavePipelineCache() {
     static std::atomic<bool> s_saving{false};
     if (s_saving.exchange(true)) return;
+    if (async_cache_ != VK_NULL_HANDLE && async_cache_dirty_.exchange(false, std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> clk(async_cache_mtx_);
+        vkMergePipelineCaches(dev_, cache_, 1, &async_cache_);
+    }
     size_t size = 0;
     if (vkGetPipelineCacheData(dev_, cache_, &size, nullptr) != VK_SUCCESS || size == cache_saved_) {
         s_saving.store(false);
@@ -4915,6 +5171,7 @@ void VulkanBackend::SavePipelineCache() {
 }
 
 void VulkanBackend::Present(const Surface& front) {
+    DrainAsyncPipelines();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();

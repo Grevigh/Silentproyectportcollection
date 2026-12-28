@@ -25,7 +25,7 @@ public final class SettingsStore {
     public boolean vsync = false;       // Off by default to prevent FIFO 60->30fps cliff
     public boolean frameSkip = false;    // Off by default so native 30fps SH2 gameplay is never halved to 15fps
     public int anisotropy = 2;          // 0, 2, 4, 8, 16
-    public int postFilter = 0;          // 0=Off, 1=Sharpen, 2=Vivid, 3=CRT
+    public int postFilter = 0;          // 0=Off, 1=Sharpen, 2=Vivid, 3=CRT, 4=FSR 1.0
     public boolean fxaa = false;
     public int shadowQuality = 0;       // 0=High (Native), 1=Low (Half-Res), 2=Off
     public int postFxQuality = 0;       // 0=High (Native), 1=Low (Half-Res DOF/Blur), 2=Fast (Fog untouched)
