@@ -1731,7 +1731,7 @@ WIN32_STDCALL(Dev_CopyRects, 6) {
         (smf.compressed ? (smf.block_bytes == dmf.block_bytes) : (smf.bpp == dmf.bpp))) {
         // Perform CPU-surface CopyRects synchronously on the calling thread BEFORE returning so:
         //  1) Stack-allocated RECT/POINT arrays and immediately-cleared SYSTEMMEM buffers (e.g. SH3's
-        //     512x512 dynamic font atlas at 0x0072C09C -> 0x0072C080) never race with async GpuQueue!
+        //     movie staging surfaces at 0x0072C09C -> 0x0072C080) never race with async GpuQueue!
         //  2) gpu::MarkDirty bumps DirtyEpoch immediately so VulkanBackend re-uploads updated glyphs!
         const uint8_t* sp = static_cast<const uint8_t*>(kernel::HostPtr(src->data_va));
         uint8_t* dp = static_cast<uint8_t*>(kernel::HostPtr(dst->data_va));
@@ -2202,6 +2202,42 @@ WIN32_STDCALL(Dev_DrawPrimitiveUP, 5) {
     std::memcpy(kernel::HostPtr(dst_va), kernel::HostPtr(vdata_va), bytes);
     auto saved_stream = g_state.streams[0];
     g_state.streams[0] = {hdr_va, stride};
+#if defined(SH_GAME_SH3_PC)
+    // SH3's glyph strip (005FBAD0, call at 005FBD06) is XYZRHW + diffuse + UV.
+    // Only this draw may use the font override. Other 2D draws include movies,
+    // shadows and inventory models which must keep their own pipeline state.
+    if (pc_pt == 5 && prim_cnt == 2 && stride == 28 && R32(ctx.esp) == 0x005FBD0C) {
+        const auto* atlas = FindTexture(R32(0x070CA844));
+        if (atlas) {
+            auto text = g_state;
+            text.vs_handle = 0x144;
+            text.vs.reset();
+            text.ps.reset();
+            text.textures[0] = atlas->hdr_va;
+            text.rs[gpu::kRsZEnable] = 0;
+            text.rs[gpu::kRsStencilEnable] = 0;
+            text.rs[gpu::kRsFogEnable] = 0;
+            text.rs[gpu::kRsLighting] = 0;
+            text.simple[gpu::kMZWriteEnable >> 2] = 0;
+            text.simple[gpu::kMAlphaTestEnable >> 2] = 0;
+            text.simple[gpu::kMColorWriteEnable >> 2] = 0xFFFFFFFFu;
+            text.simple[gpu::kMBlendOp >> 2] = 0x8006;  // ADD
+            ApplyPcRenderState(text, 22, 1);  // CULL_NONE
+            auto& stage = text.tss[0];
+            stage[gpu::kTssTexCoordIndex] = 0;
+            stage[gpu::kTssTextureTransformFlags] = 0;
+            stage[gpu::kTssColorOp] = stage[gpu::kTssAlphaOp] = 4;  // MODULATE
+            stage[gpu::kTssColorArg1] = stage[gpu::kTssAlphaArg1] = 2;  // TEXTURE
+            stage[gpu::kTssColorArg2] = stage[gpu::kTssAlphaArg2] = 0;  // DIFFUSE
+            text.tss[1][gpu::kTssColorOp] = text.tss[1][gpu::kTssAlphaOp] = 1;
+            LOG_FIRST(1, "SH3 glyph pass: atlas=%08X size=%ux%u", atlas->data_va, atlas->width, atlas->height);
+            g_backend->Draw(text, MapPcPrim(pc_pt), 0, vcnt, nullptr);
+            g_state.streams[0] = saved_stream;
+            g_bound_vb_com[0] = 0;
+            return D3D_OK;
+        }
+    }
+#endif
     g_backend->Draw(g_state, MapPcPrim(pc_pt), 0, vcnt, nullptr);
     g_state.streams[0] = saved_stream;
     g_bound_vb_com[0] = 0;

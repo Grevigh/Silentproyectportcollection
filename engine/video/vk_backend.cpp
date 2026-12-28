@@ -4088,7 +4088,15 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         if (!CreateTexture(tx, d, fi, key, opaque_bc1)) return VK_NULL_HANDLE;
     }
     Tex& t = tx;
-    if (t.frame != presents_ + 1 || !same || t.palette != palette.hash) {
+    bool check_upload = t.frame != presents_ + 1 || !same || t.palette != palette.hash;
+#if defined(SH_GAME_SH3_PC)
+    // SH3 fills individual 20x30 cells via LockRect even after the first bind.
+    // A later draw in this frame must see new glyphs; UploadTexture handles
+    // ordering against earlier samples on the main command buffer.
+    if (!check_upload && d.width == 512 && d.height == 512 && d.linear && !fi.compressed)
+        check_upload = t.dirty_epoch != DirtyEpoch(d.data);
+#endif
+    if (check_upload) {
         t.frame = presents_ + 1;
         uint64_t de = DirtyEpoch(d.data);
         bool pal_changed = (t.palette != palette.hash);
