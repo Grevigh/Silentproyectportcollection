@@ -325,6 +325,13 @@ std::string ResolveWinPath(const std::string& win_path, bool for_write) {
             fs::create_directories(out.parent_path(), ec);
             return out.string();
         }
+        // A search mask never exists as a literal file. Resolve its directory
+        // against the same save root as CreateFileA writes.
+        if (low.rfind("savedata/", 0) == 0 && p.find_first_of("*?") != std::string::npos) {
+            fs::path mask(p);
+            return (fs::path(ResolveCaseInsensitive(g_save_dir, mask.parent_path().string())) /
+                    mask.filename()).string();
+        }
         std::string in_save = ResolveCaseInsensitive(g_save_dir, p);
         std::error_code ec;
         if (fs::exists(in_save, ec)) return in_save;
@@ -706,6 +713,8 @@ WIN32_STDCALL(ReadFile, 5) {
         std::fseek(h->fp, long(off), SEEK_SET);
     }
     size_t got = std::fread(HostPtr(buf), 1, n, h->fp);
+    if (n && h->path.find("/savedata/data.") != std::string::npos)
+        LOG_FIRST(32, "win32: save read %s %zu/%u", h->path.c_str(), got, n);
     if (out_read && mem::IsCommitted(out_read)) W32(out_read, uint32_t(got));
     if (ov && mem::IsCommitted(ov + 20u)) {
         W32(ov + 0u, 0u);               // Internal = STATUS_SUCCESS
@@ -802,6 +811,26 @@ WIN32_STDCALL(DeleteFileA, 1) {
     std::error_code ec;
     return fs::remove(host, ec) ? 1u : 0u;
 }
+// Inputs are case-folded by FindFirstFileA. SH3 uses data.0?? and data.???.
+static bool MatchFileMask(const std::string& mask, const std::string& name) {
+    if (mask == "*.*") return true;
+    size_t i = 0, j = 0, star = std::string::npos, retry = 0;
+    while (j < name.size()) {
+        if (i < mask.size() && mask[i] == '*') {
+            star = i++;
+            retry = j;
+        } else if (i < mask.size() && (mask[i] == '?' || mask[i] == name[j])) {
+            ++i;
+            ++j;
+        } else if (star != std::string::npos) {
+            i = star + 1;
+            j = ++retry;
+        } else return false;
+    }
+    while (i < mask.size() && mask[i] == '*') ++i;
+    return i == mask.size();
+}
+
 WIN32_STDCALL(FindFirstFileA, 2) {
     std::string pat = ReadCString(a[0]);
     uint32_t fd_va = a[1];
@@ -815,13 +844,13 @@ WIN32_STDCALL(FindFirstFileA, 2) {
         std::string mask = Lower(p.filename().string());
         for (auto& ent : fs::directory_iterator(dir, ec)) {
             std::string fn = Lower(ent.path().filename().string());
-            if (mask == "*" || mask == "*.*" || fn == mask ||
-                (mask.size() > 1 && mask[0] == '*' && fn.size() >= mask.size() - 1 &&
-                 fn.compare(fn.size() - (mask.size() - 1), mask.size() - 1, mask.substr(1)) == 0)) {
+            if (MatchFileMask(mask, fn)) {
                 h->find_list.push_back(ent);
             }
         }
     }
+    if (Lower(dir.filename().string()) == "savedata")
+        LOG_FIRST(24, "win32: save search %s -> %zu entries", host.c_str(), h->find_list.size());
     if (h->find_list.empty()) { tl_last_err = 2u; return 0xFFFFFFFFu; }
     auto& e0 = h->find_list[0];
     std::memset(HostPtr(fd_va), 0, 320);

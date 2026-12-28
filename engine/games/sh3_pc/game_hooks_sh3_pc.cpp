@@ -153,6 +153,22 @@ X86_FUNC(sub_0060DA50) {
 // Crash guards: Display Options viewport getters (0x004168E0 / 0x004168F0)
 // Prevent divide-by-zero at 0x00600A25 / 0x00600A39 if [0x72C780]/[0x72C784] == 0.
 // ============================================================================
+// Options can submit 120x480 when applying an unrelated effect. Reject it
+// before the setter updates both viewport copies and schedules a D3D reset.
+X86_EXTERN_FUNC(__imp__sub_00416AE0);
+X86_FUNC(sub_00416AE0) {
+    const uint32_t w = X86_MEM32(ctx.esp + 4u), h = X86_MEM32(ctx.esp + 8u);
+    if (w < 320 || h < 240) {
+        const uint32_t old_w = X86_MEM32(0x72C780u), old_h = X86_MEM32(0x72C784u);
+        const bool valid = old_w >= 320 && old_h >= 240;
+        LOGW("SH3 Options: invalid mode %ux%u, using %ux%u", w, h,
+             valid ? old_w : 640u, valid ? old_h : 480u);
+        X86_MEM32(ctx.esp + 4u) = valid ? old_w : 640u;
+        X86_MEM32(ctx.esp + 8u) = valid ? old_h : 480u;
+    }
+    __imp__sub_00416AE0(ctx, base);
+}
+
 X86_FUNC(sub_004168E0) {
     uint32_t w = X86_MEM32(0x72C780u);
     ctx.eax = w ? w : 640u;
@@ -516,6 +532,7 @@ struct Sh3OtsCameraState {
     float current_zoom     = 1.0f;
     float collision_dist   = 0.0f;
     float recentre_time    = 0.0f;
+    float look_hold        = 0.0f;
     float forward_x        = 0.0f;
     float forward_z        = 1.0f;
     float game_projection  = 448.0f;
@@ -688,7 +705,9 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
 
     // Coming back from cutscene, pause, or doorway teleport: smoothly reset behind Heather
     float jump = std::hypot(px - g_sh3_ots.last_px, pz - g_sh3_ots.last_pz);
-    if (!g_sh3_ots.have_orbit || g_sh3_ots.inactive_frames > 30 || jump > 1500.0f) {
+    const bool reset_orbit = !g_sh3_ots.have_orbit || g_sh3_ots.inactive_frames > 30 || jump > 1500.0f;
+    if (reset_orbit) {
+        g_sh3_ots.look_hold = 0.0f;
         g_sh3_ots.yaw = Sh3WrapAngle(player_yaw);
         g_sh3_ots.pitch = kSh3RestPitch;
         g_sh3_ots.have_orbit = true;
@@ -716,7 +735,8 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
     g_sh3_ots.pitch = std::clamp(g_sh3_ots.pitch - drag_dy * kTouchPitchSens + sy * kStickPitchSpeed * dt, -0.85f, 0.95f);
 
     // L2 press smoothly recenters camera behind Heather (unless user is actively swiping)
-    const bool manual_look = (std::fabs(drag_dx) > 0.5f || std::fabs(rx) > 0.10f);
+    const bool manual_look = std::hypot(drag_dx, drag_dy) > 0.5f || std::hypot(rx, ry) > 0.10f;
+    g_sh3_ots.look_hold = manual_look ? 1.2f : std::max(0.0f, g_sh3_ots.look_hold - dt);
     if (l2_held && !g_sh3_ots.prev_l2) {
         g_sh3_ots.recentre_time = 0.25f;
     }
@@ -746,6 +766,15 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
                 }
             }
         }
+    }
+
+    // Follow only while travelling; leave a stationary inspection angle alone.
+    if (!reset_orbit && !aiming && !l2_held && g_sh3_ots.recentre_time == 0.0f &&
+        g_sh3_ots.look_hold == 0.0f && jump > 0.12f * kSh3Metre * dt) {
+        const float delta = Sh3WrapAngle(player_yaw - g_sh3_ots.yaw);
+        const float turn = delta * (1.0f - std::exp(-4.0f * dt));
+        g_sh3_ots.yaw = Sh3WrapAngle(g_sh3_ots.yaw + std::clamp(turn, -2.8f * dt, 2.8f * dt));
+        g_sh3_ots.pitch += (kSh3RestPitch - g_sh3_ots.pitch) * (1.0f - std::exp(-1.8f * dt));
     }
 
     // Over-the-shoulder framing (spacious for exploration/action, comfortable zoom when aiming with R2)
