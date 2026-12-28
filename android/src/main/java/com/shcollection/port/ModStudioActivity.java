@@ -16,7 +16,8 @@ public final class ModStudioActivity extends Activity {
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private GLSurfaceView surface;
     private TextView status, picker;
-    private File cache;
+    private File cache, source;
+    private TextView apply, export, reset;
     private float lastX;
     private boolean active;
     private final Runnable tick=new Runnable() {
@@ -51,6 +52,8 @@ public final class ModStudioActivity extends Activity {
         String game=getIntent().getStringExtra("game");
         if (!"sh2".equals(game) && !"sh3".equals(game) && !"sh4".equals(game)) { finish(); return; }
         cache=new File(getFilesDir(),game+"-studio.rig");
+        source=new File(getFilesDir(),game+"-studio.glb");
+        String target="sh2".equals(game)?"James":"sh3".equals(game)?"Heather":"Henry";
         LinearLayout root=new LinearLayout(this); root.setBackgroundColor(0xff0d111b);
         surface=new GLSurfaceView(this); surface.setEGLContextClientVersion(3);
         surface.setRenderer(preview); surface.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
@@ -73,9 +76,9 @@ public final class ModStudioActivity extends Activity {
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(10),dp(8),dp(10),dp(8)); box.setBackground(LiquidGlassTheme.makeGlassPanel(dp(18),true));
         scroll.addView(box); root.addView(scroll,new LinearLayout.LayoutParams(dp(248),-1));
-        label(box,"MOD STUDIO   /   "+game.toUpperCase(java.util.Locale.ROOT),null).setTextSize(17);
+        label(box,"MODS · "+game.toUpperCase(java.util.Locale.ROOT)+" / "+target,null).setTextSize(17);
         status=label(box,"Preview only · Y-up T-pose\nSwipe to rotate · Pinch to zoom",null);
-        picker=label(box,"Import GLB · Auto Rig",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+        picker=label(box,"Import GLB / ZIP",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1));
         String[] names={"T-Pose","Idle","Walk","Run"};
         TextView[] modes=new TextView[4];
@@ -94,60 +97,108 @@ public final class ModStudioActivity extends Activity {
             preview.skeleton=!preview.skeleton;
             ((TextView)v).setText(preview.skeleton?"Skeleton · On":"Skeleton · Off"); surface.requestRender();
         });
+        apply=label(box,"Enable in-game mesh test",v->saveRig());
+        reset=label(box,"Disable mesh test",v->{
+            status.setText(!cache.exists() || cache.delete()?"Mesh test off · next launch":"Cannot disable test");
+            controls(true);
+        });
+        export=label(box,"Export original GLB",v->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("model/gltf-binary")
+                .putExtra(Intent.EXTRA_TITLE,game+"-mod.glb"),2));
+        controls(true);
         label(box,"Back",v->finish()); setContentView(root);
-        if (cache.isFile()) load(null);
+        if (source.isFile() || cache.isFile()) load(null);
+    }
+
+    private void controls(boolean ready) {
+        picker.setEnabled(ready);
+        apply.setEnabled(ready && preview.model!=null);
+        reset.setEnabled(ready && cache.exists());
+        export.setEnabled(ready && source.isFile());
+        for (TextView v:new TextView[]{picker,apply,reset,export}) v.setAlpha(v.isEnabled()?1f:.45f);
+    }
+
+    private StudioRig parse(File glb) throws Exception {
+        try (FileInputStream file=new FileInputStream(glb)) {
+            return new StudioGlb(file.getChannel().map(FileChannel.MapMode.READ_ONLY,0,glb.length())).build();
+        }
     }
 
     private StudioRig readModel(Uri uri) throws Exception {
         if (uri==null) {
+            if (source.isFile()) return parse(source);
             try (DataInputStream in=new DataInputStream(new BufferedInputStream(new FileInputStream(cache)))) {
                 return StudioRig.load(in);
             }
         }
-        File temp=File.createTempFile("import-",".glb",getCacheDir());
+        File temp=File.createTempFile("import-",".glb",getFilesDir());
         try {
             try (InputStream in=getContentResolver().openInputStream(uri); FileOutputStream out=new FileOutputStream(temp)) {
-                byte[] buf=new byte[32768]; int total=0;
-                for (int n;(n=in.read(buf))!=-1;) {
-                    if ((total+=n)>48*1024*1024) throw new IOException("GLB limit: 48 MiB");
-                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-                    out.write(buf,0,n);
-                }
+                if (in==null) throw new IOException();
+                StudioPackage.unpack(in,out);
             }
-            try (FileInputStream file=new FileInputStream(temp)) {
-                return new StudioGlb(file.getChannel().map(FileChannel.MapMode.READ_ONLY,0,temp.length())).build();
-            }
+            StudioRig rig=parse(temp);
+            if (Thread.currentThread().isInterrupted() || !temp.renameTo(source)) throw new IOException();
+            return rig;
         } finally { temp.delete(); }
     }
 
+    private void done(String message) {
+        runOnUiThread(()->{
+            if (isDestroyed() || isFinishing()) return;
+            controls(true); status.setText(message);
+        });
+    }
+
+    private void saveRig() {
+        StudioRig rig=preview.model;
+        if (rig==null) return;
+        controls(false);
+        worker.execute(()->{
+            try {
+                File tmp=File.createTempFile("rig-",".tmp",getFilesDir());
+                try {
+                    try (DataOutputStream out=new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))) { rig.save(out); }
+                    if (Thread.currentThread().isInterrupted() || !tmp.renameTo(cache)) throw new IOException();
+                } finally { tmp.delete(); }
+                done("Next launch: System → Mod Studio\nManual mesh test · no textures");
+            } catch (IOException e) { done("Cannot enable mesh test"); }
+        });
+    }
+
     private void load(Uri uri) {
-        picker.setEnabled(false); status.setText(uri==null?"Loading preview…":"Fitting skeleton…");
+        controls(false); status.setText(uri==null?"Loading preview…":"Fitting skeleton…");
         worker.execute(()->{
             try {
                 StudioRig r=readModel(uri);
-                if (uri!=null) {
-                    File tmp=File.createTempFile("rig-",".tmp",getFilesDir());
-                    try {
-                        try (DataOutputStream out=new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))) { r.save(out); }
-                        if (Thread.currentThread().isInterrupted()) return;
-                        if (!tmp.renameTo(cache)) throw new IOException("Cannot save preview");
-                    } finally { tmp.delete(); }
-                }
                 runOnUiThread(()->{
                     if (isDestroyed() || isFinishing()) return;
-                    preview.model=r; preview.zoom=1; preview.yaw=0; picker.setEnabled(true);
-                    status.setText("Preview · "+r.indices.length/3+" triangles\n"+r.mapped+" mapped · "+(r.vertices.length/6-r.mapped)+" auto");
+                    preview.model=r; preview.zoom=1; preview.yaw=0;
+                    done(r.indices.length/3+" tris · "+r.images.size()+" maps\n"+(r.mapped-r.inferred)+" named · "+r.inferred+" inferred · "+(r.vertices.length/6-r.mapped)+" auto"+
+                            (uri!=null && cache.exists()?"\nEnable to replace previous test":""));
                     refresh();
                 });
-            } catch (Exception | StackOverflowError e) {
-                runOnUiThread(()->{ picker.setEnabled(true); status.setText("Cannot load preview. Use an uncompressed GLB under 48 MiB."); });
-            }
+            } catch (Exception | StackOverflowError e) { done("Use one GLB or a ZIP with one GLB · 48 MiB unpacked max"); }
         });
     }
 
     @Override protected void onActivityResult(int code,int result,Intent data) {
         super.onActivityResult(code,result,data);
-        if (code==1 && result==RESULT_OK && data!=null && data.getData()!=null) load(data.getData());
+        if (result!=RESULT_OK || data==null || data.getData()==null) return;
+        Uri uri=data.getData();
+        if (code==1) load(uri);
+        else if (code==2) {
+            controls(false);
+            worker.execute(()->{
+                try {
+                    try (InputStream in=new FileInputStream(source); OutputStream out=getContentResolver().openOutputStream(uri,"wt")) {
+                        if (out==null) throw new IOException();
+                        StudioPackage.copy(in,out,48*1024*1024);
+                    }
+                    done("Original GLB exported");
+                } catch (Exception e) { done("Cannot export GLB"); }
+            });
+        }
     }
     @Override protected void onResume() { super.onResume(); active=true; if (surface!=null) { surface.onResume(); refresh(); } }
     @Override protected void onPause() { active=false; if (surface!=null) { surface.removeCallbacks(tick); surface.onPause(); } super.onPause(); }

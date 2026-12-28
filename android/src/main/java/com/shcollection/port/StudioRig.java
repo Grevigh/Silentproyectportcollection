@@ -9,7 +9,12 @@ final class StudioRig {
     final float[] joints=new float[45];
     final float[] vertices;
     final int[] indices;
-    int mapped;
+    int mapped, inferred;
+    // Preview-only data. Keep the existing native rig layout stable.
+    float[] uv;
+    final java.util.ArrayList<byte[]> images=new java.util.ArrayList<>();
+    final java.util.ArrayList<int[]> batches=new java.util.ArrayList<>();
+    boolean longSkirt;
 
     static void check(boolean ok) throws IOException {
         if (!ok) throw new IOException("Invalid or unsupported GLB / preview limit exceeded");
@@ -37,6 +42,7 @@ final class StudioRig {
             int v=in.readInt(); check(v>=0 && v<r.vertices.length/6); r.indices[i]=v;
         }
         check(in.read()==-1);
+        r.fitLowerBody();
         return r;
     }
 
@@ -85,6 +91,34 @@ final class StudioRig {
                 if (x<.15f) blend(i,arm,0,(x-.075f)/.075f);
                 else blend(i,arm,arm+1,(Math.abs(joints[(arm+1)*3])+.04f-x)/.08f);
             } else blend(i,0,1,1-y/shoulder);
+        }
+        fitLowerBody();
+    }
+
+    // A continuous hem crossing the midline should not split with the legs.
+    // Also migrate old auto-weighted previews in memory without rewriting the cache.
+    private void fitLowerBody() {
+        int across=0, lower=0, wide=0;
+        for (int i=0;i<vertices.length;i+=6) {
+            float y=vertices[i+1];
+            if (y<-.25f && y>-.42f) {
+                lower++;
+                if (Math.abs(vertices[i])<.018f) across++;
+                if (Math.abs(vertices[i])>.12f) wide++;
+            }
+        }
+        longSkirt=lower>40 && across*16>lower && wide*12>lower;
+        for (int i=0;i<vertices.length;i+=6) {
+            float y=vertices[i+1];
+            if (y>-.065f) continue;
+            int leg=vertices[i]>=0?9:12;
+            if (vertices[i+3]!=leg || vertices[i+4]!=leg+1) continue;
+            if (longSkirt) {
+                float influence=Math.min(1,Math.abs(vertices[i])/.07f);
+                blend(i,0,leg,1-.42f*influence);
+            } else if (y<-.405f) {
+                blend(i,leg+1,leg+2,(y+.46f)/.055f);
+            }
         }
     }
 

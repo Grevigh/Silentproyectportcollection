@@ -12,7 +12,10 @@ final class StudioGlb {
     private final Set<Integer> visited=new HashSet<>();
     private interface Part { void write(StudioRig rig) throws Exception; }
     private final List<Part> parts=new ArrayList<>();
-    private int n,count,rawCount,rawVertices;
+    private int n,count,rawCount,rawVertices,imageBytes;
+    private final Map<Integer,Integer> images=new HashMap<>();
+    private final Map<Integer,int[]> skins=new HashMap<>();
+    private final List<Part> infer=new ArrayList<>(), apply=new ArrayList<>();
 
     StudioGlb(ByteBuffer data) throws Exception {
         data.order(ByteOrder.LITTLE_ENDIAN);
@@ -36,6 +39,10 @@ final class StudioGlb {
         StudioRig rig=new StudioRig(n,count);
         for (Part part:parts) part.write(rig);
         rig.fit();
+        // Learn numeric bone IDs from all primitives sharing this skin before
+        // assigning any of them. A cape alone is a poor guide to the torso.
+        for (Part part:infer) part.write(rig);
+        for (Part part:apply) part.write(rig);
         return rig;
     }
 
@@ -73,8 +80,13 @@ final class StudioGlb {
             if (node.has("skin")) {
                 JSONArray bones=root.getJSONArray("skins").getJSONObject(node.getInt("skin")).getJSONArray("joints");
                 check(bones.length()<=512);
-                map=new int[bones.length()];
-                for (int i=0;i<map.length;i++) map[i]=StudioRig.bone(nodes.getJSONObject(bones.getInt(i)).optString("name"));
+                int skin=node.getInt("skin");
+                map=skins.get(skin);
+                if (map==null) {
+                    map=new int[bones.length()];
+                    for (int i=0;i<map.length;i++) map[i]=StudioRig.bone(nodes.getJSONObject(bones.getInt(i)).optString("name"));
+                    skins.put(skin,map);
+                }
             }
             for (int i=0;i<list.length();i++) add(list.getJSONObject(i),world,map);
         }
@@ -111,6 +123,31 @@ final class StudioGlb {
         throw new java.io.IOException("Mesh exceeds preview budget");
     }
 
+    // Only embedded base colour maps; cap encoded bytes as well as GPU slots.
+    private int texture(JSONObject p,StudioRig rig) throws Exception {
+        if (!p.has("material")) return -1;
+        JSONObject mat=root.getJSONArray("materials").getJSONObject(p.getInt("material"));
+        JSONObject pbr=mat.optJSONObject("pbrMetallicRoughness");
+        JSONObject tex=pbr==null?null:pbr.optJSONObject("baseColorTexture");
+        if (tex==null || tex.optInt("texCoord",0)!=0) return -1;
+        int id=root.getJSONArray("textures").getJSONObject(tex.getInt("index")).optInt("source",-1);
+        if (id<0) return -1;
+        Integer cached=images.get(id);
+        if (cached!=null) return cached;
+        JSONObject img=root.getJSONArray("images").getJSONObject(id);
+        if (!img.has("bufferView") || images.size()>=8) return -1;
+        JSONObject v=root.getJSONArray("bufferViews").getJSONObject(img.getInt("bufferView"));
+        int at=v.optInt("byteOffset",0), len=v.getInt("byteLength");
+        check(v.getInt("buffer")==0 && at>=0 && len>0 && (long)at+len<=bin.limit());
+        if (len>6*1024*1024-imageBytes) return -1;
+        byte[] bytes=new byte[len];
+        ByteBuffer src=bin.duplicate(); src.position(at); src.get(bytes);
+        int slot=rig.images.size(); rig.images.add(bytes); images.put(id,slot); imageBytes+=len;
+        return slot;
+    }
+
+    private final Map<int[],float[]> votes=new IdentityHashMap<>();
+
     private void add(JSONObject p,float[] m,int[] map) throws Exception {
         check(parts.size()<512 && p.optInt("mode",4)==4);
         JSONObject attrs=p.getJSONObject("attributes");
@@ -145,25 +182,73 @@ final class StudioGlb {
         Attr j=skinned?new Attr(attrs.getInt("JOINTS_0"),4):null;
         Attr w=skinned?new Attr(attrs.getInt("WEIGHTS_0"),4):null;
         if (skinned) check(j.length==pos.length && w.length==pos.length && j.width<=2 && w.type!=5125);
+        Attr uv=attrs.has("TEXCOORD_0")?new Attr(attrs.getInt("TEXCOORD_0"),2):null;
+        if (uv!=null) check(uv.length==pos.length && uv.type!=5125);
         parts.add(rig -> {
+            int slot=uv==null?-1:texture(p,rig);
+            if (slot>=0 && rig.uv==null) rig.uv=new float[2*n];
+            rig.batches.add(new int[]{first,kept,slot});
             System.arraycopy(order,0,rig.indices,first,kept);
             for (int local=0;local<used;local++) {
                 int i=source[local];
                 int dst=(base+local)*6;
                 float x=pos.value(i,0),y=pos.value(i,1),z=pos.value(i,2);
                 for (int k=0;k<3;k++) rig.vertices[dst+k]=m[k]*x+m[k+4]*y+m[k+8]*z+m[k+12];
-                if (!skinned) continue;
-                float best=0,second=0;
-                int a=0,b=0;
+                if (slot>=0) for (int k=0;k<2;k++) {
+                    float coord=uv.value(i,k); check(Float.isFinite(coord));
+                    rig.uv[(base+local)*2+k]=coord;
+                }
+            }
+        });
+        if (!skinned) return;
+        float[] scores=votes.computeIfAbsent(map,key->new float[key.length*15]);
+        infer.add(rig->{
+            for (int local=0;local<used;local++) {
+                int i=source[local], dst=(base+local)*6;
+                float blend=rig.vertices[dst+5];
                 for (int k=0;k<4;k++) {
                     int joint=j.index(i,k);
                     float weight=w.value(i,k);
                     check(weight>=0 && weight<=1 && joint<map.length);
-                    if (map[joint]<0) continue;
-                    if (weight>best) { second=best; b=a; best=weight; a=map[joint]; }
-                    else if (weight>second) { second=weight; b=map[joint]; }
+                    if (map[joint]>=0 || weight==0) continue;
+                    scores[joint*15+(int)rig.vertices[dst+3]]+=weight*blend;
+                    scores[joint*15+(int)rig.vertices[dst+4]]+=weight*(1-blend);
                 }
-                if (best>0) { rig.blend(dst,a,b,best/(best+second)); rig.mapped++; }
+            }
+        });
+        apply.add(rig->{
+            int[] resolved=map.clone();
+            for (int joint=0;joint<map.length;joint++) if (map[joint]<0) {
+                float total=0,best=0; int winner=-1;
+                for (int k=0;k<15;k++) {
+                    float score=scores[joint*15+k]; total+=score;
+                    if (score>best) { best=score; winner=k; }
+                }
+                if (total>=2 && best>=total*.6f) resolved[joint]=winner;
+            }
+            float[] weights=new float[15];
+            for (int local=0;local<used;local++) {
+                int i=source[local],dst=(base+local)*6;
+                Arrays.fill(weights,0);
+                boolean guessed=false;
+                for (int k=0;k<4;k++) {
+                    int joint=j.index(i,k), bone=resolved[joint];
+                    float weight=w.value(i,k);
+                    if (bone<0 || weight==0) continue;
+                    guessed|=map[joint]<0;
+                    weights[bone]+=weight;
+                }
+                int a=0,b=1;
+                if (weights[b]>weights[a]) { a=1; b=0; }
+                for (int k=2;k<15;k++) {
+                    if (weights[k]>weights[a]) { b=a; a=k; }
+                    else if (weights[k]>weights[b]) b=k;
+                }
+                float sum=weights[a]+weights[b];
+                if (sum<=0 || (guessed && sum<.65f)) continue;
+                rig.blend(dst,a,b,weights[a]/sum);
+                rig.mapped++;
+                if (guessed) rig.inferred++;
             }
         });
     }
