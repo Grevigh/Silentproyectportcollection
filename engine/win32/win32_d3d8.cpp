@@ -2222,7 +2222,9 @@ WIN32_STDCALL(Dev_DrawPrimitiveUP, 5) {
             text.simple[gpu::kMAlphaTestEnable >> 2] = 0;
             text.simple[gpu::kMColorWriteEnable >> 2] = 0xFFFFFFFFu;
             text.simple[gpu::kMBlendOp >> 2] = 0x8006;  // ADD
-            ApplyPcRenderState(text, 22, 1);  // CULL_NONE
+            // The glyph override must not update the device's GetRenderState
+            // mirror: a later CULL_NONE request would otherwise be skipped.
+            text.rs[gpu::kRsCullMode] = MapPcCull(1);
             auto& stage = text.tss[0];
             stage[gpu::kTssTexCoordIndex] = 0;
             stage[gpu::kTssTextureTransformFlags] = 0;

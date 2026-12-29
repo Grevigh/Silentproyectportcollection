@@ -2349,7 +2349,7 @@ bool VulkanBackend::CreateDevice() {
                               : etc2_ok_ ? "HW ETC2/EAC transcoded"
                               : r5g6b5_ok_ ? "CPU decoded (opaque DXT1->R5G6B5)"
                               : "CPU decoded (BGRA8)";
-    LOGI("vulkan: profile=%s, depth=%s, BC=%s, dyn13=%d, store_none=%d, async_pso=%d",
+    LOGI("vulkan: profile=%s, depth=%s, BC=%s, dyn13=%d, store_none=%d, async_pso_capable=%d",
          profile_.name, depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
          bc_mode, int(dyn_state13_), int(store_op_none_), int(profile_.async_pso));
     return true;
@@ -2531,9 +2531,6 @@ bool VulkanBackend::CreateLayouts() {
         VK_CHECK(vkCreatePipelineCache(dev_, &ci, nullptr, &cache_));
     }
     cache_saved_ = blob.size();
-    VkPipelineCacheCreateInfo aci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    vkCreatePipelineCache(dev_, &aci, nullptr, &async_cache_);
-    StartAsyncPsoWorker();
     return true;
 }
 
@@ -3410,7 +3407,16 @@ VkPipeline VulkanBackend::FullScreenPipeline(const char* hlsl, const char* ps_en
 }
 
 void VulkanBackend::StartAsyncPsoWorker() {
-    if (!profile_.async_pso || async_pso_thread_.joinable() || !dev_ || !async_cache_) return;
+    if (!profile_.async_pso || async_pso_thread_.joinable() || !dev_) return;
+    // Normal guest draws require a synchronous result. Only pay for the
+    // second driver cache and worker if a caller opts into background work.
+    if (!async_cache_) {
+        VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        if (vkCreatePipelineCache(dev_, &ci, nullptr, &async_cache_) != VK_SUCCESS) {
+            async_cache_ = VK_NULL_HANDLE;
+            return;
+        }
+    }
     async_pso_stop_ = false;
     async_pso_thread_ = std::thread([this] { RunAsyncPsoWorker(); });
 }
@@ -3462,12 +3468,13 @@ void VulkanBackend::DrainAsyncPipelines() {
     }
     for (auto& [h, pipe] : ready) {
         async_pso_inflight_.erase(h);
+        if (!pipe) continue;  // Allow a later synchronous retry.
         auto it = pipelines_.find(h);
         if (it == pipelines_.end()) {
             pipelines_[h] = pipe;
             pso_fast_[h & 63u] = {h, pipe};
-            if (pipe != VK_NULL_HANDLE) gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
-        } else if (pipe != VK_NULL_HANDLE) {
+            gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
+        } else {
             vkDestroyPipeline(dev_, pipe, nullptr);
         }
     }
@@ -3650,6 +3657,7 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
         return it->second;
     }
     // Check if an async LITTLE-core compilation already completed or is in flight
+    if (allow_async && profile_.async_pso && !async_pso_thread_.joinable()) StartAsyncPsoWorker();
     if (allow_async && profile_.async_pso && async_pso_thread_.joinable()) {
         DrainAsyncPipelines();
         if (auto it = pipelines_.find(h); it != pipelines_.end()) {
@@ -5413,7 +5421,7 @@ void VulkanBackend::SavePipelineCache() {
 }
 
 void VulkanBackend::Present(const Surface& front) {
-    DrainAsyncPipelines();
+    if (async_pso_thread_.joinable()) DrainAsyncPipelines();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
