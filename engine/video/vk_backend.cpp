@@ -790,6 +790,9 @@ struct Tex {
     bool decode = false;          // DXT decoded on the CPU to BGRA8/R5G6B5
     bool decode_565 = false;      // all-opaque DXT1 decoded directly to 16-bit R5G6B5
     bool transcode_etc2 = false;  // DXT1/2/3/4/5 transcoded O(1) to mobile hardware ETC2/EAC
+#if defined(SH_GAME_SH2)
+    bool cutout_atlas = false;
+#endif
     uint32_t levels = 1;
     uint64_t sig = 0;
     uint64_t frame = 0;
@@ -841,7 +844,7 @@ struct DrawTextures {
     bool small = false;  // a stage reads a target smaller than the frame
     bool has_fmv = false;
 #if defined(SH_GAME_SH2)
-    bool dxt3_base = false;
+    bool cutout_atlas = false;
 #endif
     uint32_t active_mask = 0;
 };
@@ -1317,20 +1320,44 @@ constexpr uint32_t kTexfAnisotropic = 3;
 uint32_t SimpleState(const State& s, uint32_t method) { return s.simple[method >> 2]; }
 
 #if defined(SH_GAME_SH2)
-// SH2's fogged map combiners interpolate RGB with fog but pass t0.a
-// through unchanged. Empty DXT3 texels must not occlude later geometry.
+// SH2 outdoor DXT3 atlases combine opaque surfaces with foliage cards. Look
+// for empty blocks AND lots of hard edges, not a soft smoke/light mask.
+// Sample the source once per upload, before lossy EAC conversion.
+bool Sh2CutoutAtlas(const uint8_t* data, uint32_t width, uint32_t height) {
+    if (height != 512 || (width != 512 && width != 1024)) return false;
+    constexpr unsigned samples = 1024;
+    const unsigned stride = (width / 4) * (height / 4) / samples;
+    unsigned empty = 0, edges = 0, soft = 0;
+    for (unsigned i = 0; i < samples; ++i) {
+        uint64_t a;
+        std::memcpy(&a, data + (i * stride + (i * 17) % stride) * 16, sizeof(a));
+        if (!a) { ++empty; continue; }
+        if (a == UINT64_MAX) continue;
+        // A DXT3 block stores sixteen four-bit alpha values, low nibble first.
+        auto has_zero = [](uint64_t x) {
+            x |= x >> 2;
+            return (~(x | (x >> 1)) & 0x1111111111111111ull) != 0;
+        };
+        if (has_zero(a) && has_zero(~a)) ++edges;
+        else ++soft;
+    }
+    return empty >= samples / 32 && edges >= samples / 16 && edges > soft;
+}
+
 bool Sh2MapCutout(const State& s, const PixelKey& pk) {
-    if (!s.rs[kRsZEnable] || !SimpleState(s, kMZWriteEnable) || s.rs[kRsStencilEnable] ||
-        !(SimpleState(s, kMColorWriteEnable) & 0x00010101u)) return false;
-    if ((pk.tex_modes & 31u) != 1u || pk.final_efg != 0x00001880u) return false;
-    if (pk.final_abcd != 0x130C0300u && pk.final_abcd != 0x130E0300u && pk.final_abcd != 0x150C0300u)
-        return false;
-    // Respect explicit alpha comparisons, including passes selecting alpha == 0.
-    if (pk.alpha_test && !(SimpleState(s, kMAlphaFunc) == 0x206u && !(SimpleState(s, kMAlphaRef) & 255u)))
-        return false;
-    return !SimpleState(s, kMBlendEnable) ||
-           (SimpleState(s, kMSrcBlend) == 0x302u && SimpleState(s, kMDestBlend) == 0x303u &&
-            SimpleState(s, kMBlendOp) == 0x8006u);
+    if (!s.rs[kRsZEnable] || pk.tex[0].kind != kTex2D || pk.tex[0].shadow) return false;
+    if (pk.programmable ? (pk.tex_modes & 31u) != 1u : pk.ff[0][0] <= 1u) return false;
+    // The depth-only pass needs the same silhouette as the fogged color pass.
+    // Leave inverse masks (including alpha == 0), stencil-only and additive effects alone.
+    if (pk.alpha_test) {
+        const auto func = SimpleState(s, kMAlphaFunc);
+        if (func != 0x204 && func != 0x206 && !(func == 0x205 && !(SimpleState(s, kMAlphaRef) & 255u))) return false;
+    }
+    const bool write_z = SimpleState(s, kMZWriteEnable) != 0;
+    if (!(SimpleState(s, kMColorWriteEnable) & 0x00010101u)) return write_z;
+    if (!SimpleState(s, kMBlendEnable)) return true;
+    const auto src = SimpleState(s, kMSrcBlend), dst = SimpleState(s, kMDestBlend);
+    return (src == 1 && dst == 0) || (src == 0x302 && dst == 0x303) || (write_z && !src && dst == 1);
 }
 #endif
 
@@ -4164,6 +4191,13 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
         for (uint32_t l = 0; l < tx.levels; l++) {
             uint32_t pitch;
             DecodeLevel(d, l, f, p, colours, px, pitch);
+#if defined(SH_GAME_SH2)
+            if (!l && !f && fi.host == Host::BC2 && !d.cube && d.depth == 1) {
+                tx.cutout_atlas = Sh2CutoutAtlas(px.data(), d.width, d.height);
+                if (tx.cutout_atlas && br::logger::IsVerbose())
+                    LOGD("sh2: cutout atlas %08X %ux%u", d.data, d.width, d.height);
+            }
+#endif
             uint32_t mw = std::max(tx.img.w >> l, 1u), mh = std::max(tx.img.h >> l, 1u), md = std::max(tx.img.d >> l, 1u);
             const std::vector<uint8_t>* src = &px;
             if (tx.transcode_etc2) {
@@ -4324,6 +4358,9 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     }
     Transition(t.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     t.sampled_frame = presents_ + 1;
+#if defined(SH_GAME_SH2)
+    if (stage == 0) stages.cutout_atlas = t.cutout_atlas;
+#endif
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     stages.fmt[stage] = t.fmt;
     stages.levels[stage] = t.levels;
@@ -4346,9 +4383,6 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     stages.tex_h[stage] = d.height;
     stages.has_fmv |= d.format == 0x24 || d.format == 0x25;
     const FormatInfo& fi = Format(d.format);
-#if defined(SH_GAME_SH2)
-    if (stage == 0) stages.dxt3_base = fi.host == Host::BC2 && !d.cube && d.depth == 1;
-#endif
     info.kind = TextureKind(d);
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
     // Windows PC Direct3D8 ALWAYS uses normalized [0..1] UV coordinates, even for linear surfaces!
@@ -4515,7 +4549,14 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (!BindStageTextures(s, stages) || !draw_rt_ && !draw_ds_) return;
     PixelKey pk = MakePixelKey(s, stages.info);
 #if defined(SH_GAME_SH2)
-    if (stages.dxt3_base && draw_ds_ && !a.pretransformed && Sh2MapCutout(s, pk)) pk.alphakill |= 1u;
+    if (stages.cutout_atlas && draw_ds_ && !a.pretransformed && Sh2MapCutout(s, pk)) {
+        pk.tex[0].flags |= kTexCutout;
+        if (br::logger::IsVerbose()) {
+            LOG_FIRST(8, "sh2: cutout draw ps=%08X/%08X zwrite=%u color=%08X alpha=%X/%u",
+                      pk.final_abcd, pk.final_efg, SimpleState(s, kMZWriteEnable), SimpleState(s, kMColorWriteEnable),
+                      SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef) & 255u);
+        }
+    }
 #endif
     sh.pkey = FastKeyHash(&pk, sizeof(pk));
     EnsurePixelShader(s, pk, sh);

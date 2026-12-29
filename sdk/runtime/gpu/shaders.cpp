@@ -1383,7 +1383,8 @@ std::string PixelHlsl(const PixelKey& k) {
         for (int i = 0; i < 4; i++) {
             uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
             bool fetch = m && m != 4 && m != 5 && m != 0xA && m != 0x11;
-            if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
+            if (fetch && (k.tex[i].flags & kTexCutout)) body += F("if (t%d.a < 0.25) discard;\n", i);
+            else if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
         }
         uint32_t mode0 = k.tex_modes & 0x1F;
         body += F("min16float4 r0 = min16float4(0, 0, 0, %s), r1 = (min16float4)0;\n", mode0 ? "(min16float)t0.a" : "(min16float)1");
@@ -1445,7 +1446,8 @@ std::string PixelHlsl(const PixelKey& k) {
             else if (t.kind) body += F("min16float4 t%d = (min16float4)tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
             else body += F("min16float4 t%d = min16float4(1,1,1,1);\n", i);
             body += Hooks().Fetched(t, i);
-            if ((k.alphakill >> i) & 1) body += F("if (t%d.a == (min16float)0) discard;\n", i);
+            if (t.flags & kTexCutout) body += F("if (t%d.a < 0.25) discard;\n", i);
+            else if ((k.alphakill >> i) & 1) body += F("if (t%d.a == (min16float)0) discard;\n", i);
             const char* dst = f[8] == 5 ? "tmp" : "cur";
             std::string rgb = FfOp(f[0], FfArg(f[1], i, false), FfArg(f[2], i, false), FfArg(f[3], i, false), i, false);
             std::string a = f[4] <= 1 ? std::string("cur.a") : FfOp(f[4], FfArg(f[5], i, true), FfArg(f[6], i, true), FfArg(f[7], i, true), i, true);

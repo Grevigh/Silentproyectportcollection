@@ -14,9 +14,10 @@ struct TexInfo {
     uint8_t kind = kTexNone;
     uint8_t rect = 0;    // linear texture, coordinates in texels
     uint8_t shadow = 0;  // depth texture: 1 D24, 2 D16
-    uint8_t flags = 0;   // kTexWide, kTexTarget; bits 0 and 1 are a backend extension's
+    uint8_t flags = 0;   // texture sampling flags, included in the shader cache key
 };
 enum : uint8_t {
+    kTexCutout = 1,       // discard low coverage before depth and fog on SH2 foliage
     kTexWide = 4,          // an upscaled target shrunk by the pass: each tap averaged over console texels
     kTexTarget = 8,        // a render target, read where the console's pixel offset puts it (DrawConstants::rtshift)
     kTexBorderU = 16,      // D3DTADDRESS_BORDER on U (shader-emulated so Adreno 5xx/Vulkan 1.1 never wraps/tiles)
