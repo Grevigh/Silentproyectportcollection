@@ -23,6 +23,15 @@ SH3 sudah dikompilasi statis ke ARM64. Panggilan Win32/D3D8 melewati [bridge](..
 - Tes worker dengan Vulkan tiruan mencakup profil nonaktif, gagal membuat cache, start berulang, stop, hasil null, dan hasil duplikat. Log `async_pso_capable` menyatakan kemampuan profil, bukan aktivitas worker.
 - Log perangkat sebelum patch (`silenthill3_051.log`, Mali-G57) mencatat warmup 44/44 dalam 88,9 ms dan glyph pass pada 13,56 detik. Tidak ada hasil FPS pascapatch dari perangkat.
 
+## Profil CPU SH3 (`icall:`)
+
+Aktifkan verbose log, masuk game, muat save, diam 10 detik lalu jalan/lari di rute yang sama selama 30–60 detik. Catat waktu mulai tiap fase. Ambil `sh3/logs/silenthill3_NNN.log` terbaru dan pasangkan `icall:` dengan `perf:` tepat di atasnya. Pisahkan interval loading, transisi, dan gameplay berdasarkan waktu tadi. Ulangi dengan verbose mati untuk mengukur performa tanpa sampling.
+
+- Mulai present pertama, hanya thread `Pace()` yang dihitung. `calls` menghitung CALL dinamis yang masuk selama interval, termasuk yang belum kembali. JMP, CALL langsung, callback runtime dan aktivitas sebelum present pertama tidak dihitung. Build ulang lewat `build.sh` dengan `assets/sh3_pc/sh3.exe` agar generator baru dipakai.
+- `samples` adalah sampel yang kembali dalam interval yang sama (jarak acak 1–1024 panggilan). Unwind dan sampel lintas interval dilewati. `pairs` maksimal 512; `dropped` menandakan tabrakan tabel penuh pada jalur pencarian atau kegagalan jam. Hindari menyimpulkan dominasi dari interval yang kehilangan data.
+- `freq` = pasangan paling sering tersampel; `cpu` = pasangan dengan akumulasi waktu CPU sampel terbesar; `freq+cpu` bila sama. `ret` alamat kembali x86, `target` alamat tujuan guest atau thunk host/kernel. Cocokkan thunk host dalam sesi yang sama karena urutan registrasi bisa berubah. `hits` = sampel pasangan / seluruh sampel dari `ret` tersebut.
+- `cpu_us` dan `avg_us` mengukur total dan rata-rata CPU thread pada sampel, termasuk dispatch dan fungsi turunan. Estimasi biaya minimum baca jam (`clock_ns`) dikurangi per sampel, tetapi pengukuran fungsi sangat singkat tetap berisik. Bukan waktu tunggu GPU atau total seluruh frame. Jangan jumlahkan panggilan bertingkat. Periksa konsistensi di banyak interval; satu sampel mahal belum cukup untuk mengganti fungsi.
+
 ## Uji pembanding di HP
 
 1. Gunakan save, rute, pengaturan 100%/60 FPS, dan model yang sama. Uji terpisah dengan Heather asli dan satu mod. Jangan campur peluncuran pertama dengan peluncuran yang sudah punya cache.

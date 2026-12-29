@@ -194,6 +194,7 @@ if(EXISTS "${XBE_GENERATED_SH3_PC}/x86_func_mapping.cpp")
         ${REPO}/engine/win32/win32_dsound_dinput.cpp
         ${REPO}/engine/win32/win32_d3d8.cpp
         ${REPO}/engine/games/sh3_pc/game_hooks_sh3_pc.cpp
+        ${REPO}/engine/games/sh3_pc/call_profile.cpp
     )
 
     add_library(sh3pcrecomp SHARED

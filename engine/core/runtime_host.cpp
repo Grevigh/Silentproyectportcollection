@@ -12,6 +12,10 @@
 #include "core/perf_hint.h"
 #include "core/storage.h"
 #include "gpu/backend.h"
+#ifdef SH_GAME_SH3_PC
+#include "core/logger.h"
+#include "games/sh3_pc/call_profile.h"
+#endif
 
 namespace br::host {
 
@@ -176,6 +180,9 @@ void Pace() {
     static uint32_t s_prev_pso = 0, s_prev_drw = 0, s_prev_rp = 0, s_prev_fb = 0, s_prev_tex = 0;
 
     const bool was_skipped = br::host::g_skip_render.load(std::memory_order_relaxed);
+#ifdef SH_GAME_SH3_PC
+    sh3::EnableCallProfile(br::logger::IsVerbose());
+#endif
     br::host::RecordPresentedFrame(!was_skipped);
 
     const auto& cfg = br::config::Current();
@@ -316,6 +323,9 @@ void Pace() {
              ren_ms, gpuw_ms, rec_ms, acq_ms,
              wait_ms, wk_ms[0], wk_ms[1], wk_ms[2], wk_ms[3], wk_ms[5],
              drw_pf, rp_pf, fb_pf, tex_d, pso_d, s_over, s_ticks);
+#ifdef SH_GAME_SH3_PC
+        sh3::ReportCallProfile();
+#endif
         s_win_start = done;
         s_ticks = s_rendered = s_over = 0;
         s_sum_ms = s_max_ms = s_slept_ms = 0;

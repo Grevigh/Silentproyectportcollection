@@ -251,7 +251,7 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                 Line(Fmt("\tX86_PUSH32(0x%Xu); x86_kernel(ctx, base, %u);", next, ord & 0x7FFFFFFF));
             } else {
                 std::string ea = ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? AddrExpr(ops[0]) : "";
-                Line(Fmt("\t{ uint32_t t = %s; X86_PUSH32(0x%Xu); x86_icall(ctx, base, t); }", Read(ops[0], ea).c_str(), next));
+                Line(Fmt("\t{ uint32_t t = %s; X86_PUSH32(0x%Xu); X86_CALL_SITE(ctx, base, t, 0x%Xu); }", Read(ops[0], ea).c_str(), next, next));
             }
             pending_.valid = false;
             return;

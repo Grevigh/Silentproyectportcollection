@@ -29,10 +29,10 @@ fi
 
 # Build unified x86 static recompiler (xbe_recomp: supports Xbox XBE + Windows PE32)
 TOOLS_BUILD="$ROOT/out/build/linux-tools"
-if [ ! -x "$TOOLS_BUILD/xbe_recomp" ]; then
+if [ ! -f "$TOOLS_BUILD/CMakeCache.txt" ]; then
     cmake -S tools -B "$TOOLS_BUILD" -DCMAKE_BUILD_TYPE=Release
-    cmake --build "$TOOLS_BUILD" --target xbe_recomp -j"$(nproc)"
 fi
+cmake --build "$TOOLS_BUILD" --target xbe_recomp -j"$(nproc)"
 
 if [ ! -f generated/sh2/x86_func_mapping.cpp ]; then
     echo "=== Recompiling Silent Hill 2: Restless Dreams (Xbox XDK 3925) ==="
@@ -44,7 +44,9 @@ if [ ! -f generated/sh4/x86_func_mapping.cpp ]; then
     "$TOOLS_BUILD/xbe_recomp" config/silenthill4.toml --xdk sdk/xdk
 fi
 
-if [ -f assets/sh3_pc/sh3.exe ] && [ ! -f generated/sh3_pc/x86_func_mapping.cpp ]; then
+SH3_MAP=generated/sh3_pc/x86_func_mapping.cpp
+if [ -f assets/sh3_pc/sh3.exe ] && { [ ! -f "$SH3_MAP" ] || [ "$TOOLS_BUILD/xbe_recomp" -nt "$SH3_MAP" ] ||
+    [ config/silenthill3_pc.toml -nt "$SH3_MAP" ] || [ assets/sh3_pc/sh3.exe -nt "$SH3_MAP" ]; }; then
     echo "=== Recompiling Silent Hill 3 (PC PE32 sh3.exe) x86 -> C++ ==="
     "$TOOLS_BUILD/xbe_recomp" config/silenthill3_pc.toml
 fi

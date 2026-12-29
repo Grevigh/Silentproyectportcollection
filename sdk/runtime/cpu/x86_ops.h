@@ -52,6 +52,12 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 
 // runtime services, implemented in src/cpu/dispatch.cpp
 void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target);
+#ifdef SH_GAME_SH3_PC
+void x86_profile_call(X86Context& ctx, uint8_t* base, uint32_t target, uint32_t return_va);
+#define X86_CALL_SITE x86_profile_call
+#else
+#define X86_CALL_SITE(ctx, base, target, return_va) x86_icall(ctx, base, target)
+#endif
 // a jump to a C++ catch continuation unwinds the host stack to the frame that resumes there (esp as the CRT set it)
 struct X86Resume {
     uint32_t target, esp;
