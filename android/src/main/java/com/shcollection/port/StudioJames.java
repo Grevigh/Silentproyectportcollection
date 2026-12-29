@@ -11,7 +11,7 @@ final class StudioJames {
     static void write(StudioRig rig,float[] uv,int[] pixels,OutputStream out) throws IOException {
         int[] ids=new int[7311], strip=new int[18251], local=new int[rig.vertices.length/6];
         for (int grid:new int[]{96,72,56,48,40,36,32,28,24,20,16,12,8}) {
-            int[] cells=StudioRig.simplify(rig,grid);
+            int[] cells=StudioRig.simplify(rig,grid,false);
             if (cells==null) continue;
             Arrays.fill(local,0);
             int nv=0,ni=0;

@@ -36,7 +36,7 @@ final class StudioHeather {
     }
 
     private static ByteBuffer build(StudioRig r,ByteBuffer mdl,float[] uv,int budget,int grid) throws IOException {
-        int[] remap=StudioRig.simplify(r,grid);
+        int[] remap=StudioRig.simplify(r,grid,true);
         if (remap==null) return null;
         ByteBuffer out=bytes(budget);
         int[] local=new int[remap.length], ids=new int[1200], strip=new int[3000];

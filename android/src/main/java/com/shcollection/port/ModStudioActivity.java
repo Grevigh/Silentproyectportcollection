@@ -205,6 +205,7 @@ public final class ModStudioActivity extends Activity {
         try {
             android.graphics.Canvas canvas=new android.graphics.Canvas(atlas);
             canvas.drawColor(0xffbec7d0);
+            android.graphics.Paint filter=new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
             int cols=rig.images.size()<2?1:rig.images.size()<=4?2:3, tile=512/cols;
             for (int i=0;i<rig.images.size();i++) {
                 byte[] data=rig.images.get(i);
@@ -214,11 +215,11 @@ public final class ModStudioActivity extends Activity {
                 int size=Math.max(opt.outWidth,opt.outHeight);
                 if (size<=0 || size>8192) continue;
                 opt.inJustDecodeBounds=false; opt.inSampleSize=1;
-                while (size>tile*opt.inSampleSize) opt.inSampleSize*=2;
+                while (size>=2*tile*opt.inSampleSize) opt.inSampleSize*=2;
                 android.graphics.Bitmap map=android.graphics.BitmapFactory.decodeByteArray(data,0,data.length,opt);
                 if (map==null) continue;
                 int x=i%cols*tile,y=i/cols*tile;
-                try { canvas.drawBitmap(map,null,new android.graphics.Rect(x,y,x+tile,y+tile),null); }
+                try { canvas.drawBitmap(map,null,new android.graphics.Rect(x,y,x+tile,y+tile),filter); }
                 finally { map.recycle(); }
             }
             atlas.getPixels(pixels,0,512,0,0,512,512);

@@ -181,20 +181,37 @@ final class StudioRig {
 
     // Cluster by bind position and dominant joint. Smaller grids are used only
     // if the strips would exceed the original resource's byte budget.
-    static int[] simplify(StudioRig r,int grid) {
+    static int[] simplify(StudioRig r,int grid,boolean preserveUV) {
         int[] cells=new int[1<<16], keys=new int[cells.length], remap=new int[r.vertices.length/6];
+        // A position cell may contain multiple UV islands (hair over skin,
+        // opposite sides of a seam). Keep separate texture representatives.
+        int[] next=!preserveUV || r.uv==null?null:new int[remap.length];
         int used=0;
+        int[] slots=null;
+        if (next!=null && r.images.size()>1) {
+            slots=new int[remap.length];
+            for (int[] batch:r.batches) for (int k=batch[0];k<batch[0]+batch[1];k++)
+                slots[r.indices[k]]=batch[2];
+        }
         for (int i=0;i<remap.length;i++) {
             int p=i*6;
             int key=jointForVertex(r,p);
             for (int k=0;k<3;k++) key=key*512+Math.round(r.vertices[p+k]*grid);
             int slot=(key*0x9e3779b9)>>>16;
             while (cells[slot]!=0 && keys[slot]!=key) slot=(slot+1)&65535;
-            if (cells[slot]==0) {
+            int match=cells[slot]-1;
+            if (next!=null) {
+                while (match>=0 && ((slots!=null && slots[i]!=slots[match]) ||
+                        Math.abs(r.uv[i*2]-r.uv[match*2])>.04f ||
+                        Math.abs(r.uv[i*2+1]-r.uv[match*2+1])>.04f)) match=next[match];
+            }
+            if (match<0) {
                 if (++used>11000) return null;
+                if (next!=null) next[i]=cells[slot]-1;
+                match=i;
                 keys[slot]=key; cells[slot]=i+1;
             }
-            remap[i]=cells[slot]-1;
+            remap[i]=match;
         }
         return remap;
     }
