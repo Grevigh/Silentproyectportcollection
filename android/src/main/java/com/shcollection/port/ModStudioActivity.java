@@ -499,7 +499,8 @@ public final class ModStudioActivity extends Activity {
                     if (isDestroyed() || isFinishing()) return;
                     brush.edit=edit; fingerprint=pendingFingerprint;
                     preview.model=r; preview.zoom=1; preview.yaw=0;
-                    done(r.indices.length/3+" tris · "+r.images.size()+" maps"+(restored?" · Edited rig":" · Auto-rig")+
+                    String skin=restored?"Edited rig":r.authored.cardinality()>0?"Source rig":r.mapped>0?"Mapped rig":"Auto-rig";
+                    done(r.indices.length/3+" tris · "+r.images.size()+" maps · "+skin+
                             (uri!=null && cache.exists()?"\nApply to replace previous mod":""));
                     refresh();
                 });

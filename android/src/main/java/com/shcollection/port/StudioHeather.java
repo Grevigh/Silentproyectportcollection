@@ -50,47 +50,60 @@ final class StudioHeather {
 
     // SH3 stores the second transform as a bind-space pair, not another raw
     // bone. Each part has room for 15 palette entries including these pairs.
+    // Decide each vertex once for both the dry run and the two variants.
+    // Reusing a vertex in another strip must never change its skinning.
+    private static final class Skin {
+        final int[] bone, pair;
+        final float[] weight;
+        final int[] table=new int[91];
+        Skin(StudioRig r,ByteBuffer mdl) throws IOException {
+            int n=r.vertices.length/6;
+            bone=new int[n]; pair=new int[n]; weight=new float[n];
+            for (int i=0;i<table.length;i++) table[i]=mdl.getShort(0x1370+2*i)&0xffff;
+            for (int id=0;id<n;id++) {
+                int p=id*6;
+                bone[id]=BONES[StudioRig.jointForVertex(r,p)]; pair[id]=-1; weight[id]=1;
+                float w=r.vertices[p+5];
+                int a=(int)r.vertices[p+3], b=(int)r.vertices[p+4];
+                if (a==b || w<=.001f || w>=.999f) continue;
+                if (a>b) { int tmp=a; a=b; b=tmp; w=1-w; }
+                int from=BONES[a], to=BONES[b];
+                // Helpers between template endpoints in Heather's bind pose.
+                if (a==0 && b==1) from=2;
+                if (a==0 && (b==3 || b==6)) from=4;
+                if (a==1 && b==2) from=6;
+                if (a==4 && b==5) from=38;
+                if (a==7 && b==8) from=37;
+                if (a==9 && b==10) from=8;
+                if (a==12 && b==13) from=7;
+                if (a==9 && b==12) { from=3; to=5; w=1-w; }
+                for (int i=0;i<table.length;i++) if (table[i]==(from | to<<8)) {
+                    check(i<64); // template pairs fit the strip mask
+                    bone[id]=from; pair[id]=i; weight[id]=w;
+                    break;
+                }
+            }
+        }
+        long pairBit(int id) { return pair[id]<0?0:1L<<pair[id]; }
+    }
+
     private static final class Palette {
         final int[] bones=new int[15], pairs=new int[15], primary=new int[1200], secondary=new int[1200];
         final float[] weights=new float[1200];
         int nb,np;
         private int find(int[] list,int count,int value) {
             for (int i=0;i<count;i++) if (list[i]==value) return i;
-            return -1;
+            list[count]=value; return count;
         }
-        void fit(StudioRig r,ByteBuffer mdl,int[] ids,int count) {
+        void fit(Skin skin,int[] ids,int count) {
             nb=np=0;
             for (int k=0;k<count;k++) {
-                int bone=BONES[StudioRig.jointForVertex(r,ids[k]*6)];
-                int slot=find(bones,nb,bone);
-                if (slot<0) { slot=nb; bones[nb++]=bone; }
-                primary[k]=slot; secondary[k]=-1; weights[k]=1;
-            }
-            for (int k=0;k<count;k++) {
-                int p=ids[k]*6;
-                float w=r.vertices[p+5];
-                if (w<=.001f || w>=.999f) continue;
-                int a=(int)r.vertices[p+3], b=(int)r.vertices[p+4];
-                if (a==b) continue;
-                if (a>b) { int tmp=a; a=b; b=tmp; w=1-w; }
-                int from=BONES[a], to=BONES[b];
-                // Native shoulders blend from the chest, not the pelvis.
-                if (a==0 && (b==3 || b==6)) from=4;
-                // Neck and knee helpers sit between the template endpoints.
-                if (a==1 && b==2) from=6;
-                if (a==9 && b==10) from=8;
-                if (a==12 && b==13) from=7;
-                int pair=-1;
-                for (int i=0;i<91;i++) {
-                    int key=mdl.getShort(0x1370+2*i)&0xffff;
-                    if (key==(from | to<<8)) { pair=i; break; }
-                }
-                if (pair<0) continue;
-                int base=find(bones,nb,from), extra=find(pairs,np,pair);
-                if (nb+np+(base<0?1:0)+(extra<0?1:0)>15) continue;
-                if (base<0) { base=nb; bones[nb++]=from; }
-                if (extra<0) { extra=np; pairs[np++]=pair; }
-                primary[k]=base; secondary[k]=extra; weights[k]=w;
+                int id=ids[k];
+                primary[k]=find(bones,nb,skin.bone[id]);
+                if (primary[k]==nb) nb++;
+                secondary[k]=skin.pair[id]<0?-1:find(pairs,np,skin.pair[id]);
+                if (secondary[k]==np) np++;
+                weights[k]=skin.weight[id];
             }
         }
     }
@@ -132,15 +145,20 @@ final class StudioHeather {
 
     // A dry run counts the exact padded strip sizes without allocating a body
     // or converting any vertices. Both variants share topology, not bind poses.
-    private static boolean build(StudioRig r,ByteBuffer mdl,float[] uv,float[] normals,int budget,int[] remap,ByteBuffer out) throws IOException {
+    private static boolean build(StudioRig r,ByteBuffer mdl,float[] uv,float[] normals,int budget,int[] remap,Skin skin,ByteBuffer out) throws IOException {
         int[] local=new int[remap.length], ids=new int[1200], strip=new int[3000];
         Palette pal=out==null?null:new Palette();
         int parts=0, used=0;
         for (int i=0;i<r.indices.length;) {
             int nv=0,ni=0;
+            long bones=0,pairs=0;
             while (i<r.indices.length && nv<=1197 && ni<=2994) {
                 int a=remap[r.indices[i++]],b=remap[r.indices[i++]],c=remap[r.indices[i++]];
                 if (a==b || b==c || c==a) continue;
+                long addBones=bones | (1L<<skin.bone[a]) | (1L<<skin.bone[b]) | (1L<<skin.bone[c]);
+                long addPairs=pairs | skin.pairBit(a) | skin.pairBit(b) | skin.pairBit(c);
+                if (Long.bitCount(addBones)+Long.bitCount(addPairs)>15) { i-=3; break; }
+                bones=addBones; pairs=addPairs;
                 if (local[a]==0) { ids[nv]=a; local[a]=++nv; }
                 if (local[b]==0) { ids[nv]=b; local[b]=++nv; }
                 if (local[c]==0) { ids[nv]=c; local[c]=++nv; }
@@ -162,7 +180,7 @@ final class StudioHeather {
                 continue;
             }
             out.put(mdl.array(),START,160);
-            pal.fit(r,mdl,ids,nv);
+            pal.fit(skin,ids,nv);
             int[] fields={size,0,HEADER,size/16-12,ni,0,160,pal.nb,160,pal.np,160+2*pal.nb,840,900,1,190,192,HEADER,nv,index,ni};
             for (int k=0;k<fields.length;k++) out.putInt(start+k*4,fields[k]);
             for (int k=0;k<pal.nb;k++) out.putShort((short)pal.bones[k]);
@@ -188,10 +206,11 @@ final class StudioHeather {
             out.writeInt(0x53484d31);
             float[] normals=normals(r);
             int budget=0x501d50-0x440200-START;
+            Skin skin=new Skin(r,read(f,0xf9299c,0x1370+182));
             int[] remap=null;
             for (int grid:new int[]{160,144,128,120,112,108,104,100,96,92,88,84,82,80,78,76,74,72,70,68,66,64,62,60,58,56,54,52,48,44,40,36,32,24,16}) {
                 int[] candidate=StudioRig.simplify(r,grid,true);
-                if (candidate!=null && build(r,null,uv,normals,budget,candidate,null)) { remap=candidate; break; }
+                if (candidate!=null && build(r,null,uv,normals,budget,candidate,skin,null)) { remap=candidate; break; }
             }
             check(remap!=null);
             ByteBuffer body=bytes(budget);
@@ -205,7 +224,8 @@ final class StudioHeather {
                 check(image.getInt(8)==0x02000200 && image.getInt(16)==1048576);
                 check(at==(entry==47?0xf9299c:0x239520c) && size==(entry==47?0x502070:0x501d50));
                 body.clear();
-                check(build(r,mdl,uv,normals,budget,remap,body));
+                for (int i=0;i<skin.table.length;i++) check((mdl.getShort(0x1370+2*i)&0xffff)==skin.table[i]);
+                check(build(r,mdl,uv,normals,budget,remap,skin,body));
                 out.writeInt(at); out.writeInt(size); out.writeInt(mdl.getInt(0x80)); out.writeInt(body.limit());
                 out.write(body.array(),0,body.limit());
             }

@@ -16,6 +16,8 @@ final class StudioGlb {
     private int n,count,rawCount,rawVertices,imageBytes;
     private final Map<Integer,Integer> images=new HashMap<>();
     private final Map<Integer,int[]> skins=new HashMap<>();
+    private final Map<Integer,Integer> parents=new HashMap<>();
+    private final Map<int[],int[]> jointParents=new HashMap<>();
     private final List<Part> infer=new ArrayList<>(), apply=new ArrayList<>();
 
     StudioGlb(ByteBuffer data) throws Exception {
@@ -51,10 +53,23 @@ final class StudioGlb {
         StudioRig rig=new StudioRig(n,count);
         for (Part part:parts) part.write(rig);
         rig.fit();
+        for (Map.Entry<Integer,int[]> entry:skins.entrySet()) {
+            JSONArray ids=root.getJSONArray("skins").getJSONObject(entry.getKey()).getJSONArray("joints");
+            Map<Integer,Integer> slots=new HashMap<>();
+            for (int i=0;i<ids.length();i++) slots.put(ids.getInt(i),i);
+            int[] links=new int[ids.length()];
+            for (int i=0;i<links.length;i++) {
+                int parent=parents.getOrDefault(ids.getInt(i),-1);
+                while (parent>=0 && !slots.containsKey(parent)) parent=parents.getOrDefault(parent,-1);
+                links[i]=slots.getOrDefault(parent,-1);
+            }
+            jointParents.put(entry.getValue(),links);
+        }
         // Learn numeric bone IDs from all primitives sharing this skin before
         // assigning any of them. A cape alone is a poor guide to the torso.
         for (Part part:infer) part.write(rig);
         for (Part part:apply) part.write(rig);
+        rig.smoothSkin();
         return rig;
     }
 
@@ -107,7 +122,11 @@ final class StudioGlb {
             for (int i=0;i<list.length();i++) add(list.getJSONObject(i),world,map);
         }
         JSONArray children=node.optJSONArray("children");
-        if (children!=null) for (int i=0;i<children.length();i++) visit(children.getInt(i),world,depth+1);
+        if (children!=null) for (int i=0;i<children.length();i++) {
+            int child=children.getInt(i);
+            parents.put(child,id);
+            visit(child,world,depth+1);
+        }
     }
 
     // A negative entry redirects a vertex to the first sample in its cell.
@@ -246,13 +265,29 @@ final class StudioGlb {
         });
         apply.add(rig->{
             int[] resolved=map.clone();
+            int[] links=jointParents.get(map);
             for (int joint=0;joint<map.length;joint++) if (map[joint]<0) {
+                // Follow the authored skeleton for secondary chains (hair,
+                // fingers, straps), not the geometric region they hang over.
+                int ancestor=links[joint];
+                while (ancestor>=0 && map[ancestor]<0) ancestor=links[ancestor];
+                if (ancestor>=0 && map[ancestor]!=0) {
+                    resolved[joint]=map[ancestor];
+                    continue;
+                }
                 float total=0,best=0; int winner=-1;
                 for (int k=0;k<15;k++) {
                     float score=scores[joint*15+k]; total+=score;
                     if (score>best) { best=score; winner=k; }
                 }
                 if (total>=2 && best>=total*.6f) resolved[joint]=winner;
+                else if (ancestor>=0) resolved[joint]=map[ancestor];
+            }
+            // Numeric rigs: inherit only after all confident votes are in.
+            for (int joint=0;joint<map.length;joint++) if (resolved[joint]<0) {
+                int ancestor=links[joint];
+                while (ancestor>=0 && resolved[ancestor]<0) ancestor=links[ancestor];
+                if (ancestor>=0) resolved[joint]=resolved[ancestor];
             }
             float[] weights=new float[15];
             for (int local=0;local<used;local++) {
@@ -273,8 +308,9 @@ final class StudioGlb {
                     else if (weights[k]>weights[b]) b=k;
                 }
                 float sum=weights[a]+weights[b];
-                if (sum<=0 || (guessed && sum<.65f)) continue;
+                if (sum<.5f || (guessed && sum<.65f)) continue;
                 rig.blend(dst,a,b,weights[a]/sum);
+                if (!guessed) rig.authored.set(dst/6);
                 rig.mapped++;
                 if (guessed) rig.inferred++;
             }

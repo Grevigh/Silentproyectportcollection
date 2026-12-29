@@ -20,6 +20,12 @@ No props or floor. Aim for 15,000 triangles. Export uncompressed GLB 2.0
 with UVs and one embedded base-color PNG.
 ```
 
+### Menguji ulang mod lama
+
+**Source rig** berarti ada bobot dari tulang yang dikenali, **Mapped rig** berarti pemetaan diperkirakan dari pengaruh tulang, dan **Auto-rig** berarti bobot dibuat dari bentuk dan sambungan mesh. Seperti [pemetaan tulang HCTP](https://github.com/PotatoRecomp/HCTP-PS2Recomp/blob/85ff479b9028b33446396926d595f19a90e80822/src/game/glb_model.cpp#L494-L507), tulang tambahan dapat mengikuti induk terdekat. Hasilnya tetap disesuaikan ke 15 sendi Studio dan maksimal dua pengaruh per vertex.
+
+Buka MODS lagi lalu tekan **Apply** untuk membangun ulang mod lama. Jika muncul **Edited rig**, bobot tersimpan masih diprioritaskan. Untuk mencoba hasil otomatis, pilih **Edit → Joints & weights → Reset auto-rig**. Gunakan **Undo** sebelum menyimpan jika ingin kembali. **Save rig & preview** menimpa edit lama; setelah itu pilih **Back → Apply** dan buka ulang game.
+
 ### Bagikan sebagai ZIP
 
 ```text

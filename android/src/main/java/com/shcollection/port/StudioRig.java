@@ -10,6 +10,7 @@ final class StudioRig {
     final float[] vertices;
     final int[] indices;
     int mapped, inferred;
+    final java.util.BitSet authored=new java.util.BitSet();
     // Preview-only data. Keep the existing native rig layout stable.
     float[] uv;
     final java.util.ArrayList<float[]> materials=new java.util.ArrayList<>();
@@ -96,13 +97,103 @@ final class StudioRig {
                 // Keep wide headwear off the shoulder and elbow joints.
                 blend(i,2,1,(y-shoulder-.06f)/.035f);
             } else if (x>.075f && Math.abs(y-shoulder)<.11f) {
-                if (x<.15f) blend(i,arm,0,(x-.075f)/.075f);
+                if (x<.15f) blend(i,arm,1,(x-.075f)/.075f);
                 else if (x>Math.abs(joints[(arm+2)*3])-.025f)
                     blend(i,arm+1,arm+2,(Math.abs(joints[(arm+2)*3])+.025f-x)/.05f);
                 else blend(i,arm,arm+1,(Math.abs(joints[(arm+1)*3])+.04f-x)/.08f);
             } else blend(i,0,1,1-y/shoulder);
         }
         fitLowerBody();
+    }
+
+    // Smooth geometric and inferred weights only, preserving authored weights.
+    // Weld UV splits for the solve, never the actual render vertices. Nearby
+    // but disconnected surfaces (e.g. two trouser legs) stay independent.
+    void smoothSkin() {
+        int n=vertices.length/6;
+        if (authored.cardinality()==n) return;
+        int[] root=new int[n], head=new int[n], next=new int[indices.length];
+        int[] table=new int[Integer.highestOneBit(n*2)<<1];
+        java.util.Arrays.fill(head,-1);
+        for (int i=0;i<n;i++) {
+            int p=i*6;
+            int hash=0;
+            for (int k=0;k<3;k++) hash=31*hash+Math.round(vertices[p+k]*100000);
+            int slot=(hash^(hash>>>16))&(table.length-1);
+            root[i]=i;
+            for (int probe=0;probe<32;probe++,slot=(slot+1)&(table.length-1)) {
+                if (table[slot]==0) { table[slot]=i+1; break; }
+                int other=table[slot]-1;
+                int k=0;
+                while (k<3 && vertices[p+k]==vertices[other*6+k]) k++;
+                if (k==3) { root[i]=other; break; }
+            }
+        }
+        for (int i=0;i<indices.length;i++) {
+            int v=root[indices[i]];
+            next[i]=head[v]; head[v]=i;
+        }
+        // A skirt or coat spanning both legs must not follow the two knees
+        // in opposite directions. Fade out from actual crossing edges along
+        // the surface, not through nearby layers of clothing or into boots.
+        float[] bridge=new float[n];
+        for (int e=0;e<indices.length;e++) {
+            int a=root[indices[e]], b=root[indices[e%3==2?e-2:e+1]];
+            if (vertices[a*6+1]>.015f || vertices[b*6+1]>.015f ||
+                    (vertices[a*6]<0)==(vertices[b*6]<0)) continue;
+            bridge[a]=bridge[b]=1;
+        }
+        for (int pass=0;pass<6;pass++) for (int e=0;e<indices.length;e++) {
+            int t=(pass&1)==0?e:indices.length-1-e;
+            int a=root[indices[t]], b=root[indices[t%3==2?t-2:t+1]];
+            if (bridge[a]==bridge[b]) continue;
+            if (bridge[a]<bridge[b]) { int temp=a; a=b; b=temp; }
+            float dx=vertices[a*6]-vertices[b*6], dy=vertices[a*6+1]-vertices[b*6+1], dz=vertices[a*6+2]-vertices[b*6+2];
+            bridge[b]=Math.max(bridge[b],bridge[a]-10*(float)Math.sqrt(dx*dx+dy*dy+dz*dz));
+        }
+        for (int i=0;i<n;i++) {
+            int p=i*6;
+            if (bridge[root[i]]<=0 || authored.get(i) || vertices[p+1]>.035f) continue;
+            int leg=vertices[p]>=0?9:12;
+            float follow=Math.min(1,(.035f-vertices[p+1])*10)*(1-bridge[root[i]]);
+            if (longSkirt) follow=Math.min(follow,.42f*Math.min(1,Math.abs(vertices[p])/.07f));
+            blend(p,0,leg,1-follow);
+        }
+        float[] result=new float[3*n], votes=new float[15];
+        for (int pass=0;pass<3;pass++) {
+            for (int i=0;i<n;i++) {
+                if (root[i]!=i) continue;
+                java.util.Arrays.fill(votes,0);
+                int p=i*6;
+                float count=0;
+                for (int e=head[i];e>=0;e=next[e]) {
+                    int start=e-e%3;
+                    for (int t=start;t<start+3;t++) if (t!=e) {
+                        int q=indices[t]*6;
+                        float dx=vertices[q]-vertices[p], dy=vertices[q+1]-vertices[p+1], dz=vertices[q+2]-vertices[p+2];
+                        float scale=1/(1+1600*(dx*dx+dy*dy+dz*dz));
+                        votes[(int)vertices[q+3]]+=scale*vertices[q+5];
+                        votes[(int)vertices[q+4]]+=scale*(1-vertices[q+5]);
+                        count+=scale;
+                    }
+                }
+                float self=Math.max(1,count);
+                votes[(int)vertices[p+3]]+=self*vertices[p+5];
+                votes[(int)vertices[p+4]]+=self*(1-vertices[p+5]);
+                // Route opposing thighs through the pelvis on a continuous
+                // hem or crotch. Otherwise a single edge spans two strides.
+                float shared=Math.min(votes[9],votes[12]);
+                votes[9]-=shared; votes[12]-=shared; votes[0]+=2*shared;
+                int a=0;
+                for (int k=1;k<15;k++) if (votes[k]>votes[a]) a=k;
+                int b=a;
+                for (int k=0;k<15;k++) if (k!=a && (PARENT[k]==a || PARENT[a]==k) &&
+                        votes[k]>0 && (b==a || votes[k]>votes[b])) b=k;
+                result[i*3]=a; result[i*3+1]=b;
+                result[i*3+2]=a==b?1:votes[a]/(votes[a]+votes[b]);
+            }
+            for (int i=0;i<n;i++) if (!authored.get(i)) System.arraycopy(result,root[i]*3,vertices,i*6+3,3);
+        }
     }
 
     private void detectSkirt() {
@@ -170,7 +261,11 @@ final class StudioRig {
     private void fitLowerBody() {
         for (int i=0;i<vertices.length;i+=6) {
             float y=vertices[i+1];
-            if (y>-.065f) continue;
+            if (y>-.065f) {
+                if (longSkirt && y<.035f && vertices[i+3]==0 && vertices[i+4]>=9)
+                    blend(i,0,(int)vertices[i+4],1-.42f*Math.min(1,Math.abs(vertices[i])/.07f)*(.035f-y)*10);
+                continue;
+            }
             int leg=vertices[i]>=0?9:12;
             if (vertices[i+3]!=leg || vertices[i+4]!=leg+1) continue;
             if (longSkirt) {
