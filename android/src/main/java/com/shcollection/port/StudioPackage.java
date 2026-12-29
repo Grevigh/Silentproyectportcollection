@@ -19,8 +19,9 @@ final class StudioPackage {
             boolean found=false;
             for (ZipEntry e;(e=archive.getNextEntry())!=null;) {
                 if (++entries>64 || e.getSize()>remaining) throw new IOException("Archive exceeds limit");
-                boolean model=!e.isDirectory() && e.getName().toLowerCase(Locale.ROOT).endsWith(".glb");
-                if (model && found) throw new IOException("Select a ZIP with one GLB");
+                String name=e.getName().toLowerCase(Locale.ROOT);
+                boolean model=!e.isDirectory() && (name.endsWith(".glb") || name.endsWith(".vrm"));
+                if (model && found) throw new IOException("Select a ZIP with one model");
                 remaining-=copy(archive,model?target:null,remaining);
                 found|=model;
             }

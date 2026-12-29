@@ -136,7 +136,7 @@ public final class ModStudioActivity extends Activity {
         scroll.addView(box); root.addView(scroll,panel);
         TextView heading=label(box,target+"  /  "+game.toUpperCase(java.util.Locale.ROOT),null);
         heading.setGravity(Gravity.START); heading.setTextSize(20); heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        status=label(box,"GLB or ZIP · 48 MiB max",null);
+        status=label(box,"GLB, VRM or ZIP · 48 MiB max",null);
         status.setGravity(Gravity.START); status.setTextSize(12); status.setTextColor(MUTED);
         main=column(box);
         picker=label(main,"Import",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -153,6 +153,7 @@ public final class ModStudioActivity extends Activity {
             editButton.setText(show?"Back":"Edit"); scroll.scrollTo(0,0);
         });
         advanced=column(box); advanced.setVisibility(View.GONE);
+        if (heather || james) label(advanced,"AI mod guide",v->aiGuide());
         if (heather) rigButton=label(advanced,"Joints & weights",v->openRig());
         if (heather) textures=label(advanced,"PNG textures",v->textureMenu());
         choices(advanced,true,"Studio","Clay","Metal","Unlit");
@@ -177,6 +178,41 @@ public final class ModStudioActivity extends Activity {
     private LinearLayout column(LinearLayout parent) {
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
         parent.addView(box); return box;
+    }
+
+    private void aiGuide() {
+        if (!heather) { aiPrompt(-1); return; }
+        new android.app.AlertDialog.Builder(this).setTitle("AI mod guide")
+                .setItems(new String[]{"New 3D model","Edit a PNG texture"},(dialog,i)->{
+                    if (i==0) { aiPrompt(-1); return; }
+                    String[] maps=new String[StudioHeather.WIDTH.length];
+                    for (int j=0;j<maps.length;j++) maps[j]="Map "+(j+1)+" · "+StudioHeather.WIDTH[j]+" × "+StudioHeather.HEIGHT[j];
+                    new android.app.AlertDialog.Builder(this).setTitle("Original Heather")
+                            .setItems(maps,(menu,slot)->aiPrompt(slot)).show();
+                }).show();
+    }
+
+    private void aiPrompt(int slot) {
+        boolean model=slot<0;
+        String map=model?"":"Map "+(slot+1);
+        EditText idea=new EditText(this);
+        idea.setHint(model?"Describe your character":"Describe the new look");
+        idea.setMaxLines(3);
+        String steps=model?
+                "1. Copy the prompt into a 3D tool like Meshy or Tripo.\n2. Download a textured GLB.\n3. Import it here, check Walk and Run in Edit, then Apply and restart.":
+                "1. In PNG textures, export "+map+".\n2. Send the PNG and prompt to an image editor.\n3. Import the result into "+map+" and restart SH3. Restore original first if a custom model is active.";
+        new android.app.AlertDialog.Builder(this).setTitle(model?"New 3D model":map)
+                .setMessage(steps).setView(idea).setNegativeButton("Cancel",null)
+                .setPositiveButton("Copy prompt",(dialog,which)->{
+                    String description=idea.getText().toString().trim();
+                    if (description.isEmpty()) description=model?"[YOUR CHARACTER]":"[YOUR EDIT]";
+                    String prompt=model?
+                            "Create a game-ready 3D model of "+description+". One full-body humanoid, upright Y-up T-pose, arms horizontal, palms down, feet apart. Keep gaps between limbs and torso. Use fitted clothes and short hair, no props, floor or base. Aim for 15,000 triangles with clean loops at knees, hips and elbows. Export uncompressed GLB 2.0 with UVs and one embedded base-color PNG.":
+                            "Edit this flat game UV texture: "+description+". Return a "+StudioHeather.WIDTH[slot]+" x "+StudioHeather.HEIGHT[slot]+" PNG. Preserve alpha, seams, silhouettes and exact pixel positions. Change paint only inside the existing pieces. No crop, rotation, lighting, text or 3D render.";
+                    android.content.ClipboardManager clipboard=getSystemService(android.content.ClipboardManager.class);
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Mod prompt",prompt));
+                    if (android.os.Build.VERSION.SDK_INT<33) Toast.makeText(this,"Prompt copied",Toast.LENGTH_SHORT).show();
+                }).show();
     }
 
     private void openRig() {
@@ -467,7 +503,7 @@ public final class ModStudioActivity extends Activity {
                             (uri!=null && cache.exists()?"\nApply to replace previous mod":""));
                     refresh();
                 });
-            } catch (Exception | StackOverflowError e) { done("Use one GLB or a ZIP with one GLB · 48 MiB unpacked max"); }
+            } catch (Exception | StackOverflowError e) { done("Use one GLB or compatible VRM, directly or in a ZIP · 48 MiB unpacked max"); }
         });
     }
 

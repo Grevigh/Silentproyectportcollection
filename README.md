@@ -68,6 +68,7 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 ## ✨ Full Feature List
 
 ### 🎬 Collection Launcher
+- **Character mods**: Select SH3 (Heather) or SH2 (James), then **MODS → Edit → AI mod guide** to copy a prompt for an external 3D tool. [Model replacement, ZIP packs and Heather PNG guide / Cara ganti model dengan AI](docs/MODDING.md).
 - **Custom Background Picker (`BG`)**: Use any gallery **Image (`JPG`/`PNG`/`WEBP`)** or **looping muted Video (`MP4`)**, or auto-load 
 - **100% Isolated Multi-Process Architecture (`:sh2`, `:sh3`, `:sh4`, `:chaos`)**:
   - Launcher uses 0 MB of native engine RAM.
