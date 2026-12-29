@@ -45,7 +45,11 @@ struct RuntimeConfig {
     bool gamepad_rumble = true;
     uint32_t console_language = 1; // 1=EN, 2=JA, 3=DE, 4=FR, 5=ES, 6=IT
     bool show_fps_hud = true;
+#ifdef SH_GAME_SH2
+    bool verbose_log = true;
+#else
     bool verbose_log = false;
+#endif
     bool unlimited_health = false;
     bool unlimited_mana = false;
 };

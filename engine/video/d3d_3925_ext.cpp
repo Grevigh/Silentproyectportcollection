@@ -15,6 +15,7 @@
 #include "core/logger.h"
 #include "gpu/state.h"
 #include "input/pad_hub.h"
+#include "video/sh2_gpu_trace.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "xdk/d3d8.h"
@@ -229,6 +230,10 @@ HLE_STDCALL(D3DDevice_Present, 4) {
     static uint32_t s_presents = 0;
     ++s_presents;
     g_sh2_present_counter = s_presents;
+    if (br::logger::IsVerbose()) {
+        const uint32_t flags = mem::IsCommitted(0x004AFAC0u) ? R32(0x004AFAC0u) & 0xC0u : 0;
+        sh2::trace::NoteGuest(s_presents, flags);
+    }
     SyncSh2VBlankDiv();
     br::logger::NotePresent(s_presents);
     if (s_presents == 1) br::logger::SetStage("rendering");

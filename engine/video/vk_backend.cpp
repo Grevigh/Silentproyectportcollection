@@ -36,6 +36,9 @@
 #include "video/etc2_transcode.h"
 #include "video/gpu_profile.h"
 #include "video/shader_compiler.h"
+#ifdef SH_GAME_SH2
+#include "video/sh2_gpu_trace.h"
+#endif
 
 namespace gpu {
 
@@ -46,6 +49,9 @@ constexpr int kFrames = 3;
 // A lost VkDevice cannot finish outstanding work. Don't return to a caller
 // that would recycle in-flight resources, copy a readback or present a bad frame.
 [[noreturn]] void StopRenderer(VkResult result, const char* operation) {
+#ifdef SH_GAME_SH2
+    sh2::trace::gpu.Dump(operation, int(result));
+#endif
     LOGE("vulkan: %s failed (%d); stopping game session", operation, int(result));
     logx::Flush();
     br::config::Telemetry().renderer_error.store(int(result), std::memory_order_relaxed);
@@ -2764,6 +2770,9 @@ VulkanBackend::Alloc VulkanBackend::Constants(const void* data, size_t bytes) {
 // ---- command recording
 
 void VulkanBackend::Begin() {
+#ifdef SH_GAME_SH2
+    sh2::trace::gpu.Begin(profile_.kind == br::gpu_profile::Kind::MaliLegacy && api_ < VK_API_VERSION_1_2);
+#endif
     CurrentFrame().upload_begun = false;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2813,6 +2822,9 @@ void VulkanBackend::PollFences() {
         CheckGpu(status, "query fence");
         CheckGpu(vkResetFences(dev_, 1, &pending_[done].fence), "reset fence");
         fenced_ = pending_[done].value;
+#ifdef SH_GAME_SH2
+        sh2::trace::gpu.Completed(fenced_);
+#endif
         spare_fences_.push_back(pending_[done].fence);
         done++;
     }
@@ -2840,9 +2852,15 @@ void VulkanBackend::WaitValue(uint64_t v) {
         if (fenced_ >= v) return;  // another thread completed it since Completed()
         const auto it = std::find_if(pending_.begin(), pending_.end(), [v](const Pending& p) { return p.value == v; });
         if (it == pending_.end()) StopRenderer(VK_ERROR_UNKNOWN, "missing submitted fence");
+#ifdef SH_GAME_SH2
+        sh2::trace::gpu.Waiting(v);
+#endif
         WaitForGpu("wait for fence", [&](uint64_t timeout) {
             return vkWaitForFences(dev_, 1, &it->fence, VK_TRUE, timeout);
         });
+#ifdef SH_GAME_SH2
+        sh2::trace::gpu.Waiting(0);
+#endif
         PollFences();
         return;
     }
@@ -2944,6 +2962,10 @@ void VulkanBackend::Submit(bool wait, bool present) {
     }
     value_ = signal;
     f.value = signal;
+#ifdef SH_GAME_SH2
+    sh2::trace::gpu.Submitted(signal, presents_ + 1, f.used, present ? int32_t(present_index_) : -1,
+                              wait, cb_count == 2);
+#endif
     if (wait) {
         ResetFrame(f);
         CheckGpu(vkResetCommandPool(dev_, f.pool, 0), "reset flush commands");
@@ -3003,6 +3025,9 @@ void VulkanBackend::BeginRender(Image* color, Image* depth, bool depth_writes) {
     pass_wrote_attachments_ = true;
     rendering_ = true;
     gpu::g_perf_passes.fetch_add(1, std::memory_order_relaxed);
+#ifdef SH_GAME_SH2
+    if (sh2::trace::gpu.recording) ++sh2::trace::gpu.current.passes;
+#endif
     rend_color_ = color;
     rend_depth_ = depth;
     rend_depth_ro_ = false;
@@ -3069,6 +3094,9 @@ void VulkanBackend::BeginRenderClear(Image* color, Image* depth, bool clear_c, b
     pass_wrote_attachments_ = true;
     rendering_ = true;
     gpu::g_perf_passes.fetch_add(1, std::memory_order_relaxed);
+#ifdef SH_GAME_SH2
+    if (sh2::trace::gpu.recording) ++sh2::trace::gpu.current.passes;
+#endif
     rend_color_ = color;
     rend_depth_ = depth;
     rend_depth_ro_ = false;
@@ -3624,6 +3652,9 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     if (!pipe) return VK_NULL_HANDLE;
     if (history_.size() < kHistoryLimit) history_.push_back(k);
     gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
+#ifdef SH_GAME_SH2
+    if (sh2::trace::gpu.recording) ++sh2::trace::gpu.current.compiles;
+#endif
     pipelines_[h] = pipe;
     fast = {h, pipe};
     return pipe;
@@ -3856,11 +3887,17 @@ void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float
     SetViewport(float(to.offset.x), float(to.offset.y), float(to.extent.width), float(to.extent.height));
     SetScissor(0, 0, int32_t(dst.w), int32_t(dst.h));
     vkCmdDraw(Cb(), 3, 1, 0, 0);
+#ifdef SH_GAME_SH2
+    if (sh2::trace::gpu.recording) ++sh2::trace::gpu.current.blits;
+#endif
 }
 
 // a copy of the target to read while drawing to it
 Image* VulkanBackend::Feedback(Target& t) {
     gpu::g_perf_feedback.fetch_add(1, std::memory_order_relaxed);
+#ifdef SH_GAME_SH2
+    if (sh2::trace::gpu.recording) ++sh2::trace::gpu.current.feedback;
+#endif
     if (!t.fb && !CreateImage(t.fb, t.img.fmt, t.w, t.h, 1, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                               VK_IMAGE_VIEW_TYPE_2D))
         return nullptr;
@@ -4072,6 +4109,17 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
 void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p,
                                   const uint32_t* colours) {
     gpu::g_perf_tex_up.fetch_add(1, std::memory_order_relaxed);
+#ifdef SH_GAME_SH2
+    if (sh2::trace::gpu.recording) {
+        auto& batch = sh2::trace::gpu.current;
+        ++batch.uploads;
+        batch.tex_data = d.data;
+        batch.tex_fmt = d.format;
+        batch.tex_w = d.width;
+        batch.tex_h = d.height;
+        batch.tex_levels = tx.levels;
+    }
+#endif
     // Use the frame's pre-pass upload_cb whenever this texture has not yet been sampled or uploaded
     // in the current frame: avoids calling EndRender() mid-frame and prevents Mali/Adreno TBDR tile flushes!
     const uint64_t cur_frame = presents_ + 1;
@@ -4788,6 +4836,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vkCmdDraw(Cb(), a.draw_count, 1, 0, 0);
     }
     gpu::g_perf_draws.fetch_add(1, std::memory_order_relaxed);
+#ifdef SH_GAME_SH2
+    if (sh2::trace::gpu.recording) {
+        auto& batch = sh2::trace::gpu.current;
+        sh2::trace::gpu.Record({k.vs, k.ps, batch.draws + 1, batch.passes, draw_rt_ ? draw_rt_->data : 0u,
+                                draw_ds_ ? draw_ds_->data : 0u, bt.w, bt.h, prim, a.vertex_count, a.index_count,
+                                stages.active_mask, uint32_t(stages.fmt[0]), stages.tex_w[0], stages.tex_h[0],
+                                a.base_vertex, k.blend, k.wmask, k.zwrite});
+    }
+#endif
 }
 
 VkRect2D ScaledRect(const Target& t, int x0, int y0, int x1, int y1) {

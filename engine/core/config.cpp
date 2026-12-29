@@ -60,7 +60,7 @@ void ParseLine(const std::string& line) {
     else if (k == "gamepad_rumble") g_cfg.gamepad_rumble = as_bool(true);
     else if (k == "console_language") g_cfg.console_language = std::clamp(as_u32(1), 1u, 6u);
     else if (k == "show_fps_hud") g_cfg.show_fps_hud = as_bool(true);
-    else if (k == "verbose_log") g_cfg.verbose_log = as_bool(false);
+    else if (k == "verbose_log") g_cfg.verbose_log = as_bool(g_cfg.verbose_log);
     else if (k == "unlimited_health") g_cfg.unlimited_health = as_bool(false);
     else if (k == "unlimited_mana") g_cfg.unlimited_mana = as_bool(false);
 }

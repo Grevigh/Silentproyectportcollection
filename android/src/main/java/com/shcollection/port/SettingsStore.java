@@ -12,6 +12,12 @@ public final class SettingsStore {
         return "shcollection_settings_" + ProjectStorage.getActiveGame();
     }
 
+    // Older builds saved the old false default with every unrelated settings change.
+    // Start SH2 diagnostics enabled once on upgrade, then respect the user's choice.
+    private static String verboseKey() {
+        return ProjectStorage.GAME_SH2.equals(ProjectStorage.getActiveGame()) ? "sh2GpuVerbose" : "verboseLog";
+    }
+
     public static final int PRESET_LOW_END = 0;   // 75% scale, 30fps Full Speed, Auto Skip ON
     public static final int PRESET_BALANCED = 1;  // 100% (480p), 60fps + Auto No-Slow-Mo Skip ON
     public static final int PRESET_HIGH_END = 2;  // 150% (720p), 60fps smooth, Aniso 8x
@@ -65,7 +71,7 @@ public final class SettingsStore {
     // System, Cheats & Logs
     public int consoleLanguage = 1;     // 1=EN, 2=JA, 3=DE, 4=FR, 5=ES, 6=IT
     public boolean showFpsHud = true;
-    public boolean verboseLog = false;
+    public boolean verboseLog = ProjectStorage.GAME_SH2.equals(ProjectStorage.getActiveGame());
     public boolean unlimitedHealth = false;
     public boolean unlimitedMana = false;
 
@@ -158,7 +164,7 @@ public final class SettingsStore {
 
         s.consoleLanguage = p.getInt("consoleLanguage", 1);
         s.showFpsHud = p.getBoolean("showFpsHud", true);
-        s.verboseLog = p.getBoolean("verboseLog", false);
+        s.verboseLog = p.getBoolean(verboseKey(), s.verboseLog);
         s.unlimitedHealth = p.getBoolean("unlimitedHealth", false);
         s.unlimitedMana = p.getBoolean("unlimitedMana", false);
         return s;
@@ -205,7 +211,7 @@ public final class SettingsStore {
                 .putInt("audioLatency", audioLatency)
                 .putInt("consoleLanguage", consoleLanguage)
                 .putBoolean("showFpsHud", showFpsHud)
-                .putBoolean("verboseLog", verboseLog)
+                .putBoolean(verboseKey(), verboseLog)
                 .putBoolean("unlimitedHealth", unlimitedHealth)
                 .putBoolean("unlimitedMana", unlimitedMana)
                 .apply();

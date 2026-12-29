@@ -167,9 +167,10 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeApplyConfig
     br::logger::SetVerbose(c.verbose_log);
     br::cheats::Configure(c.unlimited_health, c.unlimited_mana);
     br::config::Save();
-    LOGI("jni: settings updated (scale=%u%%, aspect=%u, fps=%u, shd=%u, pfx=%u, grain=%d, cam=%u, fov=%u, vol=%u%%)",
+    LOGI("jni: settings updated (scale=%u%%, aspect=%u, fps=%u, shd=%u, pfx=%u, grain=%d, cam=%u, fov=%u, vol=%u%%, vsync=%d, skip=%d, filter=%u, fxaa=%d, verbose=%d)",
          c.render_scale, c.aspect_mode, c.fps_limit, c.shadow_quality, c.postfx_quality,
-         int(c.film_grain), c.camera_mode, c.camera_fov, c.master_volume);
+         int(c.film_grain), c.camera_mode, c.camera_fov, c.master_volume,
+         int(c.vsync), int(c.frame_skip), c.post_filter, int(c.fxaa), int(c.verbose_log));
 }
 
 JNIEXPORT jfloatArray JNICALL Java_com_shcollection_port_NativeEngine_nativeGetTelemetry(JNIEnv* env, jclass) {

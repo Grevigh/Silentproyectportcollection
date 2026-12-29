@@ -6,6 +6,8 @@
 
 **Current release: `v1.5.1`** — Film Grain / SH3 Realtime Shadows / Verbose Logging OFF by default, native in-game saves only.
 
+**SH2 diagnostic builds on main:** Verbose Logging starts ON for SH2. On legacy Mali Vulkan 1.1, reproduce the issue and send the latest `sh2/logs/silenthill2_NNN.log` (or `SilentHill2/logs/` on legacy installs). `gpu-diag:` records recent submissions and observed fence completions. Unconfirmed work and newly observed draw signatures are leads, not proof of the failing draw. Disable via **Logs → Verbose Logging**.
+
 [![Platform](https://img.shields.io/badge/Platform-Android%2010%2B%20(ARM64--v8a)-3DDC84?logo=android&logoColor=white)](https://github.com/luhaouyu/SilentHillCollection/releases)
 [![Graphics](https://img.shields.io/badge/Graphics-Vulkan%201.1%2B-AC162C?logo=vulkan&logoColor=white)](#architecture--tools)
 [![PGO](https://img.shields.io/badge/Optimized-Clang%20PGO%20%2B%20ThinLTO-7C3AED?logo=llvm&logoColor=white)](#architecture--tools)
