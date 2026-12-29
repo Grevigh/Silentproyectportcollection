@@ -1609,6 +1609,11 @@ private:
         std::vector<Buffer> buffers;
         std::vector<VkDescriptorPool> pools;
         size_t pool_at = 0;  // the descriptor pool sets come from
+#if defined(SH_GAME_SH3_PC)
+        // Unwritten sets belong to this frame slot and expire on pool reset.
+        std::array<VkDescriptorSet, 16> spare_sets{};
+        uint32_t spare_count = 0;
+#endif
         std::unordered_map<uint64_t, VkDescriptorSet> sets;
         struct SetFastSlot {
             uint64_t key = 0;
@@ -1697,6 +1702,7 @@ private:
     void SetViewport(float x, float y, float w, float h);
     void SetScissor(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
     VkDescriptorSet Set(const VkImageView views[4], const VkSampler samplers[4]);
+    VkDescriptorSet AllocateSet(Frame& f);
     void BindSet(VkDescriptorSet set, VkDeviceSize vc, VkDeviceSize dc);
 
     // shaders and pipelines
@@ -2844,6 +2850,9 @@ void VulkanBackend::ResetFrame(Frame& f) {
     if (f.view_gen != view_gen_ || f.sets.size() >= 4096) {
         for (VkDescriptorPool p : f.pools) vkResetDescriptorPool(dev_, p, 0);
         f.pool_at = 0;
+#if defined(SH_GAME_SH3_PC)
+        f.spare_count = 0;
+#endif
         f.sets.clear();
         f.set_fast.fill({});
         f.view_gen = view_gen_;
@@ -3204,20 +3213,13 @@ void VulkanBackend::SetScissor(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     vkCmdSetScissor(Cb(), 0, 1, &r);
 }
 
-// the draw's descriptor set: the ring at b0 and b1 (offsets bound with it), the views and samplers; one per
-// combination a frame
-VkDescriptorSet VulkanBackend::Set(const VkImageView views[4], const VkSampler samplers[4]) {
-    Frame& f = CurrentFrame();
-    uint64_t key = FastKeyHash(views, sizeof(VkImageView) * 4, FastKeyHash(samplers, sizeof(VkSampler) * 4));
-    auto& fast = f.set_fast[key & 127u];
-    if (fast.set != VK_NULL_HANDLE && fast.key == key) return fast.set;
-    if (auto it = f.sets.find(key); it != f.sets.end()) {
-        fast = {key, it->second};
-        return it->second;
-    }
-    VkDescriptorSet set = VK_NULL_HANDLE;
+VkDescriptorSet VulkanBackend::AllocateSet(Frame& f) {
+#if defined(SH_GAME_SH3_PC)
+    if (f.spare_count) return f.spare_sets[--f.spare_count];
+#endif
     for (;;) {
-        if (f.pool_at == f.pools.size()) {
+        bool fresh = f.pool_at == f.pools.size();
+        if (fresh) {
             VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kSetsPerPool * 2},
                                              {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSetsPerPool * 4},
                                              {VK_DESCRIPTOR_TYPE_SAMPLER, kSetsPerPool * 4}};
@@ -3231,11 +3233,44 @@ VkDescriptorSet VulkanBackend::Set(const VkImageView views[4], const VkSampler s
         }
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = f.pools[f.pool_at];
+#if defined(SH_GAME_SH3_PC)
+        // Amortize driver calls on scene changes. A nearly full pool or a
+        // driver rejecting a batch can still serve single-set requests.
+        std::array<VkDescriptorSetLayout, 16> layouts;
+        layouts.fill(set_layout_);
+        ai.descriptorSetCount = uint32_t(layouts.size());
+        ai.pSetLayouts = layouts.data();
+        if (vkAllocateDescriptorSets(dev_, &ai, f.spare_sets.data()) == VK_SUCCESS) {
+            f.spare_count = ai.descriptorSetCount - 1;
+            return f.spare_sets[f.spare_count];
+        }
+#endif
+        VkDescriptorSet set = VK_NULL_HANDLE;
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &set_layout_;
-        if (vkAllocateDescriptorSets(dev_, &ai, &set) == VK_SUCCESS) break;
+        VkResult result = vkAllocateDescriptorSets(dev_, &ai, &set);
+        if (result == VK_SUCCESS) return set;
+        if (fresh || (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL)) {
+            LOG_FIRST(4, "vulkan: descriptor allocation failed (%d)", int(result));
+            return VK_NULL_HANDLE;
+        }
         f.pool_at++;
     }
+}
+
+// the draw's descriptor set: the ring at b0 and b1 (offsets bound with it), the views and samplers; one per
+// combination a frame
+VkDescriptorSet VulkanBackend::Set(const VkImageView views[4], const VkSampler samplers[4]) {
+    Frame& f = CurrentFrame();
+    uint64_t key = FastKeyHash(views, sizeof(VkImageView) * 4, FastKeyHash(samplers, sizeof(VkSampler) * 4));
+    auto& fast = f.set_fast[key & 127u];
+    if (fast.set != VK_NULL_HANDLE && fast.key == key) return fast.set;
+    if (auto it = f.sets.find(key); it != f.sets.end()) {
+        fast = {key, it->second};
+        return it->second;
+    }
+    VkDescriptorSet set = AllocateSet(f);
+    if (!set) return VK_NULL_HANDLE;
     VkDescriptorBufferInfo bi{f.upload.buf, 0, kUboRange};
     VkDescriptorImageInfo ii[4], si[4];
     VkWriteDescriptorSet w[br::shader::kBindings];
@@ -3849,6 +3884,7 @@ void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float
     const VkImageView views[4] = {src.view, lut_.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
     const VkSampler samplers[4] = {linear_, point_, point_, point_};
     VkDescriptorSet set = Set(views, samplers);
+    if (!set) return;
     BeginRender(&dst, nullptr);
     vkCmdBindPipeline(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     bound_pipe_ = pipe;
@@ -3893,6 +3929,7 @@ bool VulkanBackend::DepthCopy(const State& s) {
     const VkImageView views[4] = {src.img.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     const VkSampler samplers[4] = {linear_, point_, point_, point_};
     VkDescriptorSet set = Set(views, samplers);
+    if (!set) return false;
     BeginRender(nullptr, &dst.img);
     vkCmdBindPipeline(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     bound_pipe_ = pipe;
@@ -4647,6 +4684,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     for (int i = 0; i < 4; i++)
         samplers[i] = (((stages.active_mask >> i) & 1u) && s.textures[size_t(i)]) ? StageSampler(s, i, stages, clamp) : point_;
     VkDescriptorSet set = Set(stages.view, samplers);
+    if (!set) return;
 
     // the rendering
     const bool depth_writes = draw_ds_ && (k.zwrite || k.sten);
@@ -5150,6 +5188,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         const VkImageView views[4] = {t->img.view, lut_.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
         const VkSampler samplers[4] = {linear_, point_, point_, point_};
         set = Set(views, samplers);
+        if (!set) pipe = VK_NULL_HANDLE;
     }
     bool covers_all = pipe && (vw >= lw - 1.0f && vh >= lh - 1.0f);
     VkRenderingAttachmentInfoKHR ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
