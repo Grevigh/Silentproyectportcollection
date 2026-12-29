@@ -1709,6 +1709,8 @@ private:
     VkPipeline CompilePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, VkRenderPass rp,
                                VkPipelineCache cache);
     VkPipeline EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, bool allow_async = false);
+    uint64_t PsoFallbackKey(const PsoKey& k) const;
+    void RecordFallback(const PsoKey& k, VkPipeline pipe);
     void StartAsyncPsoWorker();
     void StopAsyncPsoWorker();
     void RunAsyncPsoWorker();
@@ -1847,7 +1849,7 @@ private:
     std::mutex async_cache_mtx_;
     std::condition_variable async_pso_cv_;
     std::deque<AsyncPsoJob> async_pso_q_;
-    std::vector<std::pair<uint64_t, VkPipeline>> async_pso_done_;
+    std::vector<std::pair<AsyncPsoJob, VkPipeline>> async_pso_done_;
     std::unordered_set<uint64_t> async_pso_inflight_;
     std::thread async_pso_thread_;
     bool async_pso_stop_ = false;
@@ -2011,6 +2013,9 @@ private:
     std::unordered_map<uint64_t, VkShaderModule> modules_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
+    // Safe fallback pipeline per immutable geometry/shader state: lets async PSO compilation
+    // draw a nearly-identical pipeline instead of dropping the draw while the exact PSO builds.
+    std::unordered_map<uint64_t, VkPipeline> fallback_pso_;
 #if defined(SH_GAME_SH3_PC)
     // Per-stage D3D8 state survives texture changes. Samplers are device-owned
     // and live as long as this backend; no image handles are cached here.
@@ -3451,25 +3456,42 @@ void VulkanBackend::RunAsyncPsoWorker() {
         if (pipe != VK_NULL_HANDLE) async_cache_dirty_.store(true, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(async_pso_mtx_);
-            async_pso_done_.emplace_back(job.h, pipe);
+            async_pso_done_.emplace_back(job, pipe);
         }
     }
 }
 
+uint64_t VulkanBackend::PsoFallbackKey(const PsoKey& k) const {
+    PsoKey c = k;
+    c.blend = c.src = c.dst = c.op = c.wmask = 0;
+    c.zen = c.zwrite = c.zfunc = 0;
+    c.sten = c.sfunc = c.smask = c.swmask = c.sfail = c.szfail = c.spass = 0;
+    c.cull = c.ccw = 0;
+    c.zbias = 0;
+    c.zslope = 0.0f;
+    if (dyn_state13_) std::memset(c.strides, 0, sizeof(c.strides));
+    return FastKeyHash(&c, sizeof(c));
+}
+
+void VulkanBackend::RecordFallback(const PsoKey& k, VkPipeline pipe) {
+    if (pipe) fallback_pso_[PsoFallbackKey(k)] = pipe;
+}
+
 void VulkanBackend::DrainAsyncPipelines() {
-    std::vector<std::pair<uint64_t, VkPipeline>> ready;
+    std::vector<std::pair<AsyncPsoJob, VkPipeline>> ready;
     {
         std::lock_guard<std::mutex> lk(async_pso_mtx_);
         if (async_pso_done_.empty()) return;
         ready.swap(async_pso_done_);
     }
-    for (auto& [h, pipe] : ready) {
-        async_pso_inflight_.erase(h);
+    for (auto& [job, pipe] : ready) {
+        async_pso_inflight_.erase(job.h);
         if (!pipe) continue;  // Allow a later synchronous retry.
-        auto it = pipelines_.find(h);
+        auto it = pipelines_.find(job.h);
         if (it == pipelines_.end()) {
-            pipelines_[h] = pipe;
-            pso_fast_[h & 63u] = {h, pipe};
+            pipelines_[job.h] = pipe;
+            pso_fast_[job.h & 63u] = {job.h, pipe};
+            RecordFallback(job.k, pipe);
             gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
         } else {
             vkDestroyPipeline(dev_, pipe, nullptr);
@@ -3635,6 +3657,7 @@ void VulkanBackend::WarmGuestPipelines() {
         // A failed precompile must not become a permanent null entry on draw.
         if (auto pipe = CompilePipeline(k, vs, ps, rp, cache_)) {
             pipelines_.emplace(h, pipe);
+            RecordFallback(k, pipe);
             history_.push_back(k);
         }
     }
@@ -3661,7 +3684,9 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
             fast = {h, it->second};
             return it->second;
         }
-        if (async_pso_inflight_.count(h)) return VK_NULL_HANDLE;
+        auto fb = fallback_pso_.find(PsoFallbackKey(k));
+        VkPipeline fallback = (fb != fallback_pso_.end()) ? fb->second : VK_NULL_HANDLE;
+        if (async_pso_inflight_.count(h)) return fallback;
         VkRenderPass rp = dynamic_ ? VK_NULL_HANDLE
                                    : Pass(k.has_rt ? VkFormat(k.rtfmt) : VK_FORMAT_UNDEFINED,
                                           k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED);
@@ -3676,7 +3701,7 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
         if (queued) {
             async_pso_inflight_.insert(h);
             async_pso_cv_.notify_one();
-            return VK_NULL_HANDLE;
+            return fallback;
         }
     }
     VkRenderPass rp = dynamic_ ? VK_NULL_HANDLE
@@ -3692,6 +3717,7 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
     pipelines_[h] = pipe;
     fast = {h, pipe};
+    RecordFallback(k, pipe);
     return pipe;
 }
 
@@ -4553,9 +4579,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         pso_k.zslope = 0.0f;
         std::memset(pso_k.strides, 0, sizeof(pso_k.strides));
     }
-    // Compile synchronously using our warm disk cache + Vulkan 1.3 dynamic state so 3D characters,
-    // monsters, and shadows in SH2/SH3/SH4 NEVER blink or vanish for frames on cold PSO hits.
-    VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps, false);
+    // Background-compile cold 3D pipelines on LITTLE cores so entering a new area never stalls
+    // for seconds. A compatible compiled pipeline with the same immutable vertex/shader/RT state
+    // is used as a fallback while the exact PSO builds, so characters never blink or vanish.
+    // 2D/UI (pretransformed) stays synchronous so menus and fades never glitch.
+    const bool allow_async_pso = (presents_ > 30) && !a.pretransformed && dyn_state13_;
+    VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps, allow_async_pso);
     if (!pipe) return;
 
     // Only flush the upload ring if the two UBOs themselves would overflow f->upload.buf;
