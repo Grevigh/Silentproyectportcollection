@@ -2009,6 +2009,15 @@ private:
     std::unordered_map<uint64_t, VkShaderModule> modules_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
+#if defined(SH_GAME_SH3_PC)
+    // Per-stage D3D8 state survives texture changes. Samplers are device-owned
+    // and live as long as this backend; no image handles are cached here.
+    struct StageSamplerSlot {
+        std::array<uint32_t, 16> state{};
+        VkSampler sampler = VK_NULL_HANDLE;
+    };
+    std::array<StageSamplerSlot, 4> stage_samplers_{};
+#endif
     std::unordered_map<uint64_t, VkSampler> samplers_;
     std::unordered_map<uint64_t, Target> targets_;
     std::unordered_map<uint64_t, Tex> textures_;
@@ -3706,6 +3715,18 @@ VkBorderColor Border(uint32_t argb) {
 VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp) {
     VkSamplerCreateInfo sd{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     const auto& t = s.tss[size_t(i)];
+    const uint32_t aniso = app::Get().aniso;
+#if defined(SH_GAME_SH3_PC)
+    auto& last = stage_samplers_[i];
+    const std::array<uint32_t, 16> state = {
+        t[kTssMagFilter], t[kTssMinFilter], t[kTssMipFilter], t[kTssMaxAnisotropy],
+        t[kTssAddressU], t[kTssAddressV], t[kTssAddressW], t[kTssMipLodBias],
+        t[kTssMaxMipLevel], t[kTssBorderColor], aniso, stages.levels[i],
+        uint32_t(stages.fmt[i]), uint32_t(stages.info[i].kind),
+        uint32_t(clamp) | (stages.info[i].shadow ? 2u : 0u),
+        stages.info[i].shadow ? s.rs[kRsShadowFunc] : 0u};
+    if (last.sampler && last.state == state) return last.sampler;
+#endif
     uint32_t mag = t[kTssMagFilter], min = t[kTssMinFilter], mip = t[kTssMipFilter];
     auto lin = [](uint32_t f) { return f >= kTexfLinear; };
     bool filterable = stages.fmt[i] != VK_FORMAT_R32_SFLOAT || r32f_linear_;
@@ -3714,7 +3735,6 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     sd.mipmapMode = mip == kTexfLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     bool anisotropic = min == kTexfAnisotropic || mag == kTexfAnisotropic;
     uint32_t an = anisotropic ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
-    uint32_t aniso = app::Get().aniso;
     bool mipped = mip && stages.levels[i] > 1;
     if (aniso && lin(min) && mipped && !stages.info[i].shadow) an = aniso;
     if (an > 1 && feats_.samplerAnisotropy) {
@@ -3746,7 +3766,11 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
         sd.anisotropyEnable = VK_FALSE;
         sd.maxAnisotropy = 1;
     }
-    return Sampler(sd);
+    VkSampler sampler = Sampler(sd);
+#if defined(SH_GAME_SH3_PC)
+    last = {state, sampler};
+#endif
+    return sampler;
 }
 
 // ---- targets
