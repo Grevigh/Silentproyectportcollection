@@ -88,7 +88,7 @@ public final class SettingsStore {
             anisotropy = 0;
             postFilter = 0;
             fxaa = false;
-            shadowQuality = 0;
+            shadowQuality = 2;  // SH3 native Realtime Shadow off on low-end preset
             postFxQuality = 0;
             filmGrain = false;
         } else if (preset == PRESET_BALANCED) {
