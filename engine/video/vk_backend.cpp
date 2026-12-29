@@ -4311,6 +4311,16 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
 #else
         bool check_mem = !same || pal_changed || ep_changed || streaming_yuv || t.stable < 1 || ((presents_ + key) % 240 == 0);
 #endif
+#if defined(SH_GAME_SH3_PC)
+        // SH3's 512x512 glyph atlas is rewritten one 20x30 cell at a time via LockRect, which bumps
+        // DirtyEpoch every cell. UploadTexture already compares decoded rows exactly against atlas_pixels_
+        // and copies only the dirty span, so hashing the whole 1 MB atlas here on every cell is pure waste.
+        const bool glyph_atlas = same && !pal_changed && ep_changed && d.width == 512 && d.height == 512 &&
+            d.linear && !fi.compressed && fi.bits == 32 && !d.cube && t.levels == 1;
+        if (glyph_atlas) {
+            UploadTexture(t, d, fi, raw_p, palette.va ? palette.colours : nullptr);
+        } else
+#endif
         if (check_mem) {
             uint64_t sig = MemSig(d.data, TotalSize(d)) ^ de ^ palette.hash;
             if (sig != t.sig || !same) {

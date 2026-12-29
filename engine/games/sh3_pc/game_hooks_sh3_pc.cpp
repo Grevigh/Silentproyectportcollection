@@ -1074,7 +1074,16 @@ X86_FUNC(sub_0042BC50) {
 
 X86_FUNC(sub_00436180) {
     static bool s_noise_tex_inited = false;
-    if (!br::config::Current().film_grain && s_noise_tex_inited) {
+    static uint32_t s_noise_tick = 0;
+    const bool grain = br::config::Current().film_grain;
+    if (!grain && s_noise_tex_inited) {
+        ctx.esp += 4u;
+        return;
+    }
+    // When the user explicitly enables film grain, still halve the per-frame CPU DXT3
+    // generation + LockRect/UnlockRect GPU texture upload (~50-60 -> ~25-30 uploads/sec).
+    // Holding the previous noise pattern for one extra frame is visually indistinguishable.
+    if (grain && s_noise_tex_inited && ((++s_noise_tick & 1u) != 0u)) {
         ctx.esp += 4u;
         return;
     }
