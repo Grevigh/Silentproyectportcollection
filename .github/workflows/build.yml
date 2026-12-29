@@ -49,9 +49,23 @@ jobs:
 
       - name: Install Android SDK components
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "platforms;android-34" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ndk_bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          for attempt in 1 2 3; do
+            if "$sdkmanager" --install "platforms;android-34" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" &&
+               test -s "$ANDROID_HOME/platforms/android-34/android.jar" &&
+               "$ndk_bin/clang++" --version &&
+               "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin/cmake" --version; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::Incomplete Android SDK installation (attempt $attempt), retrying"
+              sleep $((attempt * 10))
+            fi
+          done
+          echo "::error::Android SDK tools unavailable after three attempts"
+          exit 1
 
       - name: Decrypt SH2, SH3 PC, SH4 & Chaos Legion executables
         env:
