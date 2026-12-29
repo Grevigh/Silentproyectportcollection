@@ -18,7 +18,7 @@ public final class ModStudioActivity extends Activity {
     private final StudioPreview preview=new StudioPreview();
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private GLSurfaceView surface;
-    private TextView status, picker;
+    private TextView status, picker, empty;
     private File cache, source;
     private boolean heather, james;
     private TextView apply, export, reset, textures;
@@ -40,18 +40,14 @@ public final class ModStudioActivity extends Activity {
     };
 
     private int dp(int d) { return Math.round(getResources().getDisplayMetrics().density*d); }
-    private GradientDrawable glass(int radius,int stroke,int... colors) {
-        GradientDrawable g=new GradientDrawable(GradientDrawable.Orientation.TL_BR,colors);
-        g.setCornerRadius(dp(radius)); g.setStroke(dp(1),stroke);
-        return g;
-    }
+    private static final int TEXT=0xffeeeeee, MUTED=0xffb0b0b0, PANEL=0xff171717;
 
-    private void style(TextView v,int accent) {
-        boolean on=accent!=0;
-        GradientDrawable chip=on?glass(14,0xdaffffff,0xfff4ffff,accent,accent):
-                glass(14,0x55dcf8ff,0x40ffffff,0x18b5daff,0x23d1baff);
-        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x45ffffff),chip,null));
-        v.setTextColor(on?0xff121932:0xfff5faff);
+    private void style(TextView v,boolean selected) {
+        GradientDrawable bg=new GradientDrawable();
+        bg.setColor(selected?TEXT:0xff292929);
+        bg.setCornerRadius(dp(5));
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf(selected?0x22000000:0x22ffffff),bg,null));
+        v.setTextColor(selected?PANEL:TEXT);
     }
 
     private LinearLayout row(LinearLayout box) {
@@ -59,34 +55,33 @@ public final class ModStudioActivity extends Activity {
     }
 
     private void choices(LinearLayout box,boolean material,String... names) {
-        TextView title=label(box,material?"MATERIAL  /  PREVIEW":"MOTION",null);
-        title.setTextSize(11); title.setLetterSpacing(.12f); title.setGravity(Gravity.START);
-        title.setTextColor(material?0xffffc2e7:0xff90f6ff);
+        TextView title=label(box,material?"Material":"Motion",null);
+        title.setTextSize(12); title.setGravity(Gravity.START);
+        title.setTextColor(MUTED);
         LinearLayout strip=row(box);
         TextView[] buttons=new TextView[names.length];
-        int[] colors={0xff77efe9,0xffffba92,0xffb4caff,0xffffa9db};
         for (int i=0;i<names.length;i++) {
             final int index=i;
             TextView button=buttons[i]=label(strip,names[i],v->{
                 for (int k=0;k<buttons.length;k++) {
                     buttons[k].setSelected(k==index);
-                    style(buttons[k],k==index?colors[k]:0);
+                    style(buttons[k],k==index);
                 }
                 if (material) { preview.material=index; surface.requestRender(); }
                 else { preview.pose=index; refresh(); }
             });
             button.setPadding(dp(1),0,dp(1),0); button.setTextSize(12);
             button.setSelected(i==0);
-            if (i==0) style(button,colors[0]);
+            if (i==0) style(button,true);
         }
     }
 
     private TextView label(LinearLayout row,String text,View.OnClickListener action) {
         TextView v=new TextView(this);
-        v.setText(text); v.setTextSize(13); v.setTextColor(0xfff1f5f9);
+        v.setText(text); v.setTextSize(13); v.setTextColor(TEXT);
         v.setGravity(Gravity.CENTER); v.setPadding(dp(5),dp(4),dp(5),dp(4));
         if (action!=null) {
-            style(v,0);
+            style(v,false);
             v.setOnClickListener(action); v.setMinHeight(dp(44));
         }
         LinearLayout.LayoutParams lp=row.getOrientation()==LinearLayout.HORIZONTAL?
@@ -109,11 +104,14 @@ public final class ModStudioActivity extends Activity {
         cache=new File(getFilesDir(),james?"sh2-james.mod":heather?"sh3-heather.mod":game+"-studio.rig");
         source=new File(getFilesDir(),game+"-studio.glb");
         String target="sh2".equals(game)?"James":"sh3".equals(game)?"Heather":"Henry";
-        LinearLayout root=new LinearLayout(this); root.setBackground(glass(0,0,0xff112835,0xff41316c,0xff772f60));
+        LinearLayout root=new LinearLayout(this); root.setBackgroundColor(PANEL);
         surface=new GLSurfaceView(this); surface.setEGLContextClientVersion(3);
         surface.setRenderer(preview); surface.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
         FrameLayout stage=new FrameLayout(this);
         stage.addView(surface); brush=new StudioBrush(surface,preview); stage.addView(brush);
+        empty=new TextView(this);
+        empty.setText("No model loaded"); empty.setTextColor(MUTED);
+        stage.addView(empty,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
         root.addView(stage,new LinearLayout.LayoutParams(0,-1,1));
         ScaleGestureDetector pinch=new ScaleGestureDetector(this,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
             public boolean onScale(ScaleGestureDetector d) {
@@ -131,42 +129,39 @@ public final class ModStudioActivity extends Activity {
         });
         ScrollView scroll=new ScrollView(this);
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(9),dp(8),dp(9),dp(8));
-        scroll.setBackground(glass(22,0x77dfffff,0xc9427185,0xdd191c3e,0xc834214c));
+        box.setPadding(dp(14),dp(12),dp(14),dp(12));
+        scroll.setBackgroundColor(PANEL);
         int width=Math.min(dp(316),Math.max(dp(240),getResources().getDisplayMetrics().widthPixels*39/100));
         LinearLayout.LayoutParams panel=new LinearLayout.LayoutParams(width,-1);
-        panel.setMargins(dp(8),dp(8),dp(8),dp(8));
         scroll.addView(box); root.addView(scroll,panel);
-        TextView heading=label(box,"MOD STUDIO   /   "+game.toUpperCase(java.util.Locale.ROOT)+" · "+target,null);
-        heading.setTextSize(16); heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        status=label(box,"Y-up T-pose  ·  GLB or ZIP\nSwipe to rotate  ·  Pinch to zoom",null);
-        status.setTextSize(12); status.setTextColor(0xffcbeaff);
+        TextView heading=label(box,target+"  /  "+game.toUpperCase(java.util.Locale.ROOT),null);
+        heading.setGravity(Gravity.START); heading.setTextSize(20); heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        status=label(box,"GLB or ZIP · 48 MiB max",null);
+        status.setGravity(Gravity.START); status.setTextSize(12); status.setTextColor(MUTED);
         main=column(box);
-        picker=label(main,"Import GLB / ZIP",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+        picker=label(main,"Import",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1));
-        style(picker,0xff88f4eb);
-        apply=label(main,(heather || james)?"Apply "+target:"Enable in-game mesh test",v->saveRig());
-        style(apply,0xffffaedd);
-        reset=label(main,(heather || james)?"Restore Original":"Disable mesh test",v->{
+        apply=label(main,(heather || james)?"Apply":"Enable in-game mesh test",v->saveRig());
+        reset=label(main,(heather || james)?"Restore original":"Disable mesh test",v->{
             status.setText(!cache.exists() || cache.delete()?"Original mesh · next launch":"Cannot disable test");
             controls(true);
         });
-        editButton=label(box,"Edit  ▾",v->{
+        editButton=label(box,"Edit",v->{
             boolean show=advanced.getVisibility()!=View.VISIBLE;
             advanced.setVisibility(show?View.VISIBLE:View.GONE);
             main.setVisibility(show?View.GONE:View.VISIBLE);
-            editButton.setText(show?"‹  Main":"Edit  ▾"); scroll.scrollTo(0,0);
+            editButton.setText(show?"Back":"Edit"); scroll.scrollTo(0,0);
         });
         advanced=column(box); advanced.setVisibility(View.GONE);
-        if (heather) rigButton=label(advanced,"Edit rig · joints & weights",v->openRig());
-        if (heather) textures=label(advanced,"Heather · PNG textures",v->textureMenu());
+        if (heather) rigButton=label(advanced,"Joints & weights",v->openRig());
+        if (heather) textures=label(advanced,"PNG textures",v->textureMenu());
         choices(advanced,true,"Studio","Clay","Metal","Unlit");
         choices(advanced,false,"T-Pose","Idle","Walk","Run");
         LinearLayout tools=row(advanced);
         label(tools,"Skeleton · Off",v->{
             preview.skeleton=!preview.skeleton;
             v.setSelected(preview.skeleton);
-            style((TextView)v,preview.skeleton?0xffffca88:0);
+            style((TextView)v,preview.skeleton);
             ((TextView)v).setText(preview.skeleton?"Skeleton · On":"Skeleton · Off"); surface.requestRender();
         });
         label(tools,"Reset view",v->{ preview.zoom=1; preview.yaw=0; surface.requestRender(); });
@@ -197,6 +192,8 @@ public final class ModStudioActivity extends Activity {
     private void slider(String name,int min,int max,int initial,java.util.function.IntConsumer update) {
         TextView caption=label(paintTools,name+initial,null);
         SeekBar bar=new SeekBar(this); bar.setMax(max-min); bar.setProgress(initial-min);
+        bar.setProgressTintList(ColorStateList.valueOf(TEXT));
+        bar.setThumbTintList(ColorStateList.valueOf(TEXT));
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             public void onStartTrackingTouch(SeekBar b) {}
             public void onStopTrackingTouch(SeekBar b) {}
@@ -208,7 +205,7 @@ public final class ModStudioActivity extends Activity {
     }
 
     private void buildRigControls() {
-        finishRig=label(editor,"Save rig & preview",v->saveEdit()); style(finishRig,0xff87f4ec);
+        finishRig=label(editor,"Save rig & preview",v->saveEdit()); style(finishRig,true);
         LinearLayout joint=row(editor);
         brush.selection=label(joint,"Chest",v->new android.app.AlertDialog.Builder(this).setTitle("Select joint")
                 .setItems(StudioBrush.NAMES,(dialog,i)->{ brush.bone=i; brush.update(); }).show());
@@ -219,7 +216,7 @@ public final class ModStudioActivity extends Activity {
         LinearLayout modes=row(editor);
         TextView move=label(modes,"Move joints",null), paint=label(modes,"Paint weights",null);
         View.OnClickListener choose=v->{
-            brush.painting=v==paint; style(move,v==move?0xff86eaff:0); style(paint,v==paint?0xffffb181:0);
+            brush.painting=v==paint; style(move,v==move); style(paint,v==paint);
             paintTools.setVisibility(brush.painting?View.VISIBLE:View.GONE); brush.invalidate();
         };
         move.setMinHeight(dp(44)); paint.setMinHeight(dp(44));
@@ -251,7 +248,7 @@ public final class ModStudioActivity extends Activity {
                     brush.setVisibility(View.GONE); preview.selected=-1; preview.yaw=0;
                     preview.pose=savedPose; preview.skeleton=savedSkeleton;
                     editor.setVisibility(View.GONE); advanced.setVisibility(View.VISIBLE); editButton.setVisibility(View.VISIBLE);
-                    done("Rig saved · Main → Apply Heather to install"); refresh();
+                    done("Rig saved. Go back and tap Apply."); refresh();
                 });
             } catch (IOException e) { done("Cannot save rig · retry"); }
         });
@@ -271,6 +268,9 @@ public final class ModStudioActivity extends Activity {
             enableChildren(editor,ready);
         }
         picker.setEnabled(ready);
+        empty.setVisibility(ready && preview.model==null?View.VISIBLE:View.GONE);
+        style(picker,preview.model==null);
+        style(apply,preview.model!=null);
         if (textures!=null) { textures.setEnabled(ready); textures.setAlpha(ready?1f:.45f); }
         apply.setEnabled(ready && preview.model!=null);
         reset.setEnabled(ready && cache.exists());

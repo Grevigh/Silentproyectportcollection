@@ -54,8 +54,8 @@ final class StudioBrush extends View {
                 int parent=StudioRig.PARENT[i]; c.drawLine(x(i),y(i),x(parent),y(parent),pen);
             }
             for (int i=0;i<15;i++) {
-                pen.setColor(0xdd102139); c.drawCircle(x(i),y(i),6*dp,pen);
-                pen.setColor(0xff87ffff); c.drawCircle(x(i),y(i),4*dp,pen);
+                pen.setColor(0xdd141414); c.drawCircle(x(i),y(i),6*dp,pen);
+                pen.setColor(0xffeeeeee); c.drawCircle(x(i),y(i),4*dp,pen);
             }
             pen.setColor(0xffffad54); c.drawCircle(x(bone),y(bone),7*dp,pen);
         } else if (dragging) {

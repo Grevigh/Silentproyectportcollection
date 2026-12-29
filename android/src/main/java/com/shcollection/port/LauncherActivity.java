@@ -335,15 +335,13 @@ public final class LauncherActivity extends Activity {
         cornerRow.setOrientation(LinearLayout.HORIZONTAL);
         cornerRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        modsButton = makeMinimalActionBtn("MODS", true, v -> startActivity(
+        modsButton = makeMinimalActionBtn("MODS", false, v -> startActivity(
                 new Intent(this, ModStudioActivity.class).putExtra("game", games[selectedIndex].id)));
-        modsButton.setTextSize(14f);
-        modsButton.setTextColor(0xFFFFFFFF);
-        GradientDrawable modsGlass = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xF9A71F50, 0xF965102F});
-        modsGlass.setStroke(dp(1), 0xFFFFB7CB);
-        modsGlass.setCornerRadius(dp(10));
-        modsButton.setBackground(modsGlass);
+        modsButton.setTextSize(13f);
+        GradientDrawable modsBackground = new GradientDrawable();
+        modsBackground.setColor(0xE6222222);
+        modsBackground.setCornerRadius(dp(5));
+        modsButton.setBackground(modsBackground);
         LinearLayout.LayoutParams modsLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
         modsLp.rightMargin = dp(10);
@@ -633,7 +631,6 @@ public final class LauncherActivity extends Activity {
         GameEntry g = games[selectedIndex];
         if (modsButton != null) {
             modsButton.setVisibility(ProjectStorage.GAME_CHAOS.equals(g.id) ? View.GONE : View.VISIBLE);
-            modsButton.setText("MODS · " + g.id.toUpperCase(java.util.Locale.ROOT));
         }
         backdropView.setTheme(g.posterBitmap, g.mistColor);
         updateCarouselPositions(animate);

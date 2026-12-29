@@ -12,7 +12,7 @@ final class StudioPreview implements GLSurfaceView.Renderer {
     volatile StudioRig model;
     volatile float yaw, zoom=1;
     volatile int pose, material;
-    private int stage, stageSize, finish, tint, surfaceProps, projection;
+    private int finish, tint, surfaceProps, projection;
     volatile boolean skeleton;
     volatile int selected=-1, revision;
     private int uploadedRevision, highlight;
@@ -44,21 +44,7 @@ final class StudioPreview implements GLSurfaceView.Renderer {
 
     @Override public void onSurfaceCreated(GL10 gl,EGLConfig config) {
         uploaded=null;
-        glClearColor(.046f,.056f,.083f,1);
-        // One full-screen triangle: softbox glow, elliptical plinth and contact shadow.
-        String backgroundVS="#version 300 es\n"+
-                "out vec2 q; void main(){ q=vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.-1.;gl_Position=vec4(q,0.,1.);}";
-        String backgroundFS="#version 300 es\nprecision highp float; in vec2 q; uniform vec2 size; out vec4 color;"+
-                "void main(){ vec2 p=vec2(q.x*size.x,q.y); vec2 l=p-vec2(-.62,.55),r=p-vec2(.78,.18);"+
-                "vec3 c=vec3(.029,.043,.093)+vec3(.04,.31,.37)/(1.+3.*dot(l,l))+vec3(.36,.10,.34)/(1.+3.*dot(r,r));"+
-                "c+=vec3(.15,.16,.26)*max(0.,1.-.86*dot(p,p));"+
-                "vec2 floorP=(p+vec2(0.,size.y))*vec2(1.,5.5);float d=length(floorP);"+
-                "float edge=max(fwidth(d),.001);float ring=1.-smoothstep(.0,edge*1.6,abs(d-.62));"+
-                "vec3 glow=mix(vec3(.32,.91,1.),vec3(.99,.53,.84),smoothstep(-.6,.6,p.x));"+
-                "c+=glow*(.08*(1.-smoothstep(.6,.63,d))+.55*ring+.08/(1.+40.*abs(d-.62)));"+
-                "c*=.99-.64*(1.-smoothstep(.0,.31,d));color=vec4(c,1.);}";
-        stage=link(backgroundVS,backgroundFS);
-        if (stage!=0) stageSize=glGetUniformLocation(stage,"size");
+        glClearColor(.19f,.19f,.19f,1);
         String modelVS="#version 300 es\n"+
                 "layout(location=0) in vec3 pos; layout(location=1) in vec3 skin; layout(location=2) in vec2 tex;"+
                 "out float influence; uniform int selected; out vec2 uv; uniform mat4 view,bones[15]; uniform vec3 projection; out vec3 p; void main(){"+
@@ -73,16 +59,15 @@ final class StudioPreview implements GLSurfaceView.Renderer {
                 "if(influence>=0.){color=vec4(mix(base.rgb*.35,vec3(1.,.35,.12),influence),1.);return;}"+
                 "if(finish==3){color=vec4(base.rgb,1.);return;}"+
                 "float metal=props.x,rough=props.y;"+
-                "if(finish==1){base.rgb=vec3(.95,.58,.42);metal=0.;rough=.88;}"+
-                "if(finish==2){base.rgb=vec3(.63,.78,.91);metal=1.;rough=.18;}"+
+                "if(finish==1){base.rgb=vec3(.78);metal=0.;rough=.88;}"+
+                "if(finish==2){base.rgb=vec3(.8);metal=1.;rough=.18;}"+
                 "float key=max(0.,dot(n,normalize(vec3(-.5,.72,.8))));float rim=1.-clamp(n.z,0.,1.);"+
-                "vec3 edge=mix(vec3(.12,.84,1.),vec3(1.,.28,.65),n.x*.5+.5);"+
                 "float gloss=pow(max(0.,dot(n,normalize(vec3(-.32,.46,1.)))),mix(84.,7.,rough));"+
-                "vec3 lit=base.rgb*(vec3(.48,.51,.59)+vec3(.67,.62,.56)*key);"+
-                "vec3 env=mix(vec3(.07,.10,.23),vec3(.75,.91,1.),smoothstep(-.12,.29,n.y));"+
-                "env+=vec3(.83,.61,.45)*(1.-smoothstep(.01,.17,abs(n.y+.28)));"+
+                "vec3 lit=base.rgb*(.50+.64*key);"+
+                "vec3 env=mix(vec3(.12),vec3(.91),smoothstep(-.12,.29,n.y));"+
+                "env+=vec3(.64)*(1.-smoothstep(.01,.17,abs(n.y+.28)));"+
                 "lit=mix(lit,env*base.rgb,metal*(1.-rough*.65));"+
-                "lit+=edge*rim*rim*.52+gloss*(.08+.58*metal)*(1.-rough*.75);color=vec4(lit,1.);}";
+                "lit+=rim*rim*.16+gloss*(.08+.58*metal)*(1.-rough*.75);color=vec4(lit,1.);}";
         program=link(modelVS,modelFS);
         if (program==0) return;
         highlight=glGetUniformLocation(program,"selected");
@@ -193,10 +178,6 @@ final class StudioPreview implements GLSurfaceView.Renderer {
     @Override public void onDrawFrame(GL10 gl) {
         glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         float z=1.62f*zoom*Math.min(1,aspect);
-        if (stage!=0) {
-            glDisable(GL_DEPTH_TEST); glUseProgram(stage);
-            glUniform2f(stageSize,aspect,z*.5f); glDrawArrays(GL_TRIANGLES,0,3);
-        }
         StudioRig r=model;
         if (r==null || program==0) return;
         glUseProgram(program);
