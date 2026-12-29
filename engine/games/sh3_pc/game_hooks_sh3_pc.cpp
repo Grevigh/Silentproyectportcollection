@@ -1032,12 +1032,12 @@ X86_FUNC(sub_004D4700) {
     __imp__sub_004D4700(ctx, base);
 }
 
-// Optional Performance Hook: SH3 Film Grain / Noise Filter toggle (default On).
+// Optional Performance Hook: SH3 Film Grain / Noise Filter toggle (default Off).
 // When Off, uses SH3's exact native Noise Effect remap in sub_0042BC50 (mode 1->0, 4/5->2) so
 // DOF/Blur, Fog, and Flashlight stay 100% untouched, AND skips sub_00436180's per-frame CPU LCG
 // noise texture generation + D3D8 LockRect/UnlockRect GPU upload (drops ~50-60 tex uploads/sec -> 0).
 X86_FUNC(sub_0042BC50) {
-    static bool s_prev_grain = true;
+    static bool s_prev_grain = false;
     const bool want_grain = br::config::Current().film_grain;
     if (mem::IsCommitted(0x0072D278u)) {
         auto read_u16 = [](uint32_t va) -> uint16_t {
