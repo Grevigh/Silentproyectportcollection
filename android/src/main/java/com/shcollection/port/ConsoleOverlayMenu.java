@@ -371,9 +371,11 @@ public class ConsoleOverlayMenu extends FrameLayout {
         } else if (currentTab == TAB_CAMERA) {
             String cameraGame = ProjectStorage.getActiveGame();
             final String[] camModes = {"Classic (Fixed)", "Free TPP"};
-            addOptionRow("Camera Mode", () -> camModes[settings.cameraMode % camModes.length], dir -> {
-                settings.cameraMode = (settings.cameraMode + (dir == 0 ? 1 : dir) + camModes.length) % camModes.length;
-            });
+            if (!ProjectStorage.GAME_SH4.equals(cameraGame)) {
+                addOptionRow("Camera Mode", () -> camModes[settings.cameraMode % camModes.length], dir -> {
+                    settings.cameraMode = (settings.cameraMode + (dir == 0 ? 1 : dir) + camModes.length) % camModes.length;
+                });
+            }
             if (ProjectStorage.GAME_SH2.equals(cameraGame) || ProjectStorage.GAME_SH3.equals(cameraGame)
                     || ProjectStorage.GAME_SH4.equals(cameraGame)) {
                 addToggleRow("Auto Follow (Free TPP)", () -> settings.cameraFollow, v -> settings.cameraFollow = v);

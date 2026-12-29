@@ -361,9 +361,9 @@ X86_FUNC(sub_000F2600) {
     }
 
     // Keep both Room 302 timelines in native first person.
-    const bool allow_ots = cfg.camera_mode == 1 && stage >= 2 && stage <= 9 && !paused &&
-        !R32(0xF9BFE0) && !R32(0xF9BFE4) && !R32(0xF9BFEC) && !R32(0xC91BB4) &&
-        R32(0xC91BAC);
+    (void)stage; (void)paused;
+    // Free OTS TPP disabled (unstable in Otherworld tight geometry); always use SH4's native camera.
+    const bool allow_ots = false;
     if (!allow_ots) {
         g_ots.active = false;
         // Enable touch-swipe -> Right Stick in BOTH Room 302 FPV AND all Otherworld Third-Person stages

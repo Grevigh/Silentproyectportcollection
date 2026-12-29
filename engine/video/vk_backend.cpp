@@ -4583,11 +4583,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // for seconds. A compatible compiled pipeline with the same immutable vertex/shader/RT state
     // is used as a fallback while the exact PSO builds, so characters never blink or vanish.
     // 2D/UI (pretransformed) stays synchronous so menus and fades never glitch.
-#if defined(SH_GAME_SH3_PC)
     const bool allow_async_pso = (presents_ > 30) && !a.pretransformed && dyn_state13_;
-#else
-    const bool allow_async_pso = false;
-#endif
     VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps, allow_async_pso);
     if (!pipe) return;
 
