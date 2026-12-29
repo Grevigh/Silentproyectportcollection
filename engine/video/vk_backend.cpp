@@ -10,26 +10,20 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <map>
 #include <mutex>
-#include <pthread.h>
-#include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include <dxgiformat.h>
 
 #include "app/app.h"
 #include "core/config.h"
-#include "core/perf_hint.h"
 #include "core/runtime_host.h"
 #include "core/storage.h"
 #include "core/log.h"
@@ -1566,7 +1560,6 @@ bool HasStencil(VkFormat f) {
 
 class VulkanBackend final : public Backend {
 public:
-    ~VulkanBackend() override { StopAsyncPsoWorker(); }
     bool Init(uint32_t width, uint32_t height) override;
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override;
@@ -1708,13 +1701,7 @@ private:
     VkPipeline FullScreenPipeline(const char* hlsl, const char* ps_entry, VkFormat color, VkFormat depth, bool over);
     VkPipeline CompilePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, VkRenderPass rp,
                                VkPipelineCache cache);
-    VkPipeline EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, bool allow_async = false);
-    uint64_t PsoFallbackKey(const PsoKey& k) const;
-    void RecordFallback(const PsoKey& k, VkPipeline pipe);
-    void StartAsyncPsoWorker();
-    void StopAsyncPsoWorker();
-    void RunAsyncPsoWorker();
-    void DrainAsyncPipelines();
+    VkPipeline EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps);
     VkSampler Sampler(const VkSamplerCreateInfo& ci);
     VkSampler StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp);
 
@@ -1837,23 +1824,6 @@ private:
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipelineCache cache_ = VK_NULL_HANDLE;
-    VkPipelineCache async_cache_ = VK_NULL_HANDLE;
-    struct AsyncPsoJob {
-        uint64_t h = 0;
-        PsoKey k{};
-        VkShaderModule vs = VK_NULL_HANDLE;
-        VkShaderModule ps = VK_NULL_HANDLE;
-        VkRenderPass rp = VK_NULL_HANDLE;
-    };
-    std::mutex async_pso_mtx_;
-    std::mutex async_cache_mtx_;
-    std::condition_variable async_pso_cv_;
-    std::deque<AsyncPsoJob> async_pso_q_;
-    std::vector<std::pair<AsyncPsoJob, VkPipeline>> async_pso_done_;
-    std::unordered_set<uint64_t> async_pso_inflight_;
-    std::thread async_pso_thread_;
-    bool async_pso_stop_ = false;
-    std::atomic<bool> async_cache_dirty_{false};
     VkSemaphore timeline_ = VK_NULL_HANDLE;
     std::atomic<uint64_t> value_{0};
     Frame frames_[kFrames];
@@ -1937,6 +1907,7 @@ private:
     uint32_t static_geo_gen_ = 1;
     std::array<StaticGeoFastSlot, 256> static_geo_fast_{};
     std::unordered_map<const uint8_t*, StaticGeoEntry> static_geo_map_;
+    uint64_t static_geo_pruned_frame_ = 0;
     bool LookupOrCacheStaticGeo(const uint8_t* src, uint32_t bytes, VkBuffer& out_buf, VkDeviceSize& out_off) {
         if (!src || bytes < 256u || bytes > (4u << 20)) return false;
         uint64_t head = 0, mid = 0, tail = 0;
@@ -1951,7 +1922,11 @@ private:
             out_off = fs.off;
             return true;
         }
-        if (static_geo_map_.size() >= 2048u && static_geo_map_.find(src) == static_geo_map_.end()) {
+        // Many permanent entries can keep this map above the threshold. Scanning
+        // it for every new VB/IB in a busy room costs O(entries * new slices).
+        if (static_geo_map_.size() >= 2048u && static_geo_pruned_frame_ != presents_ + 1 &&
+            static_geo_map_.find(src) == static_geo_map_.end()) {
+            static_geo_pruned_frame_ = presents_ + 1;
             for (auto it = static_geo_map_.begin(); it != static_geo_map_.end();) {
                 if (!it->second.cached && (presents_ + 1 - it->second.last_frame) > 4u) {
                     it = static_geo_map_.erase(it);
@@ -2013,9 +1988,6 @@ private:
     std::unordered_map<uint64_t, VkShaderModule> modules_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
-    // Safe fallback pipeline per immutable geometry/shader state: lets async PSO compilation
-    // draw a nearly-identical pipeline instead of dropping the draw while the exact PSO builds.
-    std::unordered_map<uint64_t, VkPipeline> fallback_pso_;
 #if defined(SH_GAME_SH3_PC)
     // Per-stage D3D8 state survives texture changes. Samplers are device-owned
     // and live as long as this backend; no image handles are cached here.
@@ -2344,9 +2316,9 @@ bool VulkanBackend::CreateDevice() {
                               : etc2_ok_ ? "HW ETC2/EAC transcoded"
                               : r5g6b5_ok_ ? "CPU decoded (opaque DXT1->R5G6B5)"
                               : "CPU decoded (BGRA8)";
-    LOGI("vulkan: profile=%s, depth=%s, BC=%s, dyn13=%d, store_none=%d, async_pso_capable=%d",
+    LOGI("vulkan: profile=%s, depth=%s, BC=%s, dyn13=%d, store_none=%d",
          profile_.name, depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
-         bc_mode, int(dyn_state13_), int(store_op_none_), int(profile_.async_pso));
+         bc_mode, int(dyn_state13_), int(store_op_none_));
     return true;
 }
 
@@ -3408,97 +3380,6 @@ VkPipeline VulkanBackend::FullScreenPipeline(const char* hlsl, const char* ps_en
     return pipe;
 }
 
-void VulkanBackend::StartAsyncPsoWorker() {
-    if (!profile_.async_pso || async_pso_thread_.joinable() || !dev_) return;
-    // Normal guest draws require a synchronous result. Only pay for the
-    // second driver cache and worker if a caller opts into background work.
-    if (!async_cache_) {
-        VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        if (vkCreatePipelineCache(dev_, &ci, nullptr, &async_cache_) != VK_SUCCESS) {
-            async_cache_ = VK_NULL_HANDLE;
-            return;
-        }
-    }
-    async_pso_stop_ = false;
-    async_pso_thread_ = std::thread([this] { RunAsyncPsoWorker(); });
-}
-
-void VulkanBackend::StopAsyncPsoWorker() {
-    if (async_pso_thread_.joinable()) {
-        {
-            std::lock_guard<std::mutex> lk(async_pso_mtx_);
-            async_pso_stop_ = true;
-        }
-        async_pso_cv_.notify_all();
-        async_pso_thread_.join();
-    }
-}
-
-void VulkanBackend::RunAsyncPsoWorker() {
-#ifdef __ANDROID__
-    pthread_setname_np(pthread_self(), "pso-bg");
-#endif
-    br::perf::PinBackgroundThread();
-    for (;;) {
-        AsyncPsoJob job;
-        {
-            std::unique_lock<std::mutex> lk(async_pso_mtx_);
-            async_pso_cv_.wait(lk, [&] { return async_pso_stop_ || !async_pso_q_.empty(); });
-            if (async_pso_stop_) break;
-            job = async_pso_q_.front();
-            async_pso_q_.pop_front();
-        }
-        VkPipeline pipe = VK_NULL_HANDLE;
-        {
-            std::lock_guard<std::mutex> clk(async_cache_mtx_);
-            pipe = CompilePipeline(job.k, job.vs, job.ps, job.rp, async_cache_);
-        }
-        if (pipe != VK_NULL_HANDLE) async_cache_dirty_.store(true, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lk(async_pso_mtx_);
-            async_pso_done_.emplace_back(job, pipe);
-        }
-    }
-}
-
-uint64_t VulkanBackend::PsoFallbackKey(const PsoKey& k) const {
-    PsoKey c = k;
-    c.blend = c.src = c.dst = c.op = c.wmask = 0;
-    c.zen = c.zwrite = c.zfunc = 0;
-    c.sten = c.sfunc = c.smask = c.swmask = c.sfail = c.szfail = c.spass = 0;
-    c.cull = c.ccw = 0;
-    c.zbias = 0;
-    c.zslope = 0.0f;
-    if (dyn_state13_) std::memset(c.strides, 0, sizeof(c.strides));
-    return FastKeyHash(&c, sizeof(c));
-}
-
-void VulkanBackend::RecordFallback(const PsoKey& k, VkPipeline pipe) {
-    if (pipe) fallback_pso_[PsoFallbackKey(k)] = pipe;
-}
-
-void VulkanBackend::DrainAsyncPipelines() {
-    std::vector<std::pair<AsyncPsoJob, VkPipeline>> ready;
-    {
-        std::lock_guard<std::mutex> lk(async_pso_mtx_);
-        if (async_pso_done_.empty()) return;
-        ready.swap(async_pso_done_);
-    }
-    for (auto& [job, pipe] : ready) {
-        async_pso_inflight_.erase(job.h);
-        if (!pipe) continue;  // Allow a later synchronous retry.
-        auto it = pipelines_.find(job.h);
-        if (it == pipelines_.end()) {
-            pipelines_[job.h] = pipe;
-            pso_fast_[job.h & 63u] = {job.h, pipe};
-            RecordFallback(job.k, pipe);
-            gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            vkDestroyPipeline(dev_, pipe, nullptr);
-        }
-    }
-}
-
 VkPipeline VulkanBackend::CompilePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps,
                                           VkRenderPass rp, VkPipelineCache cache) {
     VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
@@ -3657,7 +3538,6 @@ void VulkanBackend::WarmGuestPipelines() {
         // A failed precompile must not become a permanent null entry on draw.
         if (auto pipe = CompilePipeline(k, vs, ps, rp, cache_)) {
             pipelines_.emplace(h, pipe);
-            RecordFallback(k, pipe);
             history_.push_back(k);
         }
     }
@@ -3667,7 +3547,7 @@ void VulkanBackend::WarmGuestPipelines() {
          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 }
 
-VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, bool allow_async) {
+VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps) {
     uint64_t h = FastKeyHash(&k, sizeof(k));
     auto& fast = pso_fast_[h & 63u];
     ++draw_hits_;
@@ -3676,37 +3556,12 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
         fast = {h, it->second};
         return it->second;
     }
-    // Check if an async LITTLE-core compilation already completed or is in flight
-    if (allow_async && profile_.async_pso && !async_pso_thread_.joinable()) StartAsyncPsoWorker();
-    if (allow_async && profile_.async_pso && async_pso_thread_.joinable()) {
-        DrainAsyncPipelines();
-        if (auto it = pipelines_.find(h); it != pipelines_.end()) {
-            fast = {h, it->second};
-            return it->second;
-        }
-        auto fb = fallback_pso_.find(PsoFallbackKey(k));
-        VkPipeline fallback = (fb != fallback_pso_.end()) ? fb->second : VK_NULL_HANDLE;
-        if (async_pso_inflight_.count(h)) return fallback;
-        VkRenderPass rp = dynamic_ ? VK_NULL_HANDLE
-                                   : Pass(k.has_rt ? VkFormat(k.rtfmt) : VK_FORMAT_UNDEFINED,
-                                          k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED);
-        bool queued = false;
-        {
-            std::lock_guard<std::mutex> lk(async_pso_mtx_);
-            if (async_pso_q_.size() < 48u) {
-                async_pso_q_.push_back({h, k, vs, ps, rp});
-                queued = true;
-            }
-        }
-        if (queued) {
-            async_pso_inflight_.insert(h);
-            async_pso_cv_.notify_one();
-            return fallback;
-        }
-    }
+    // The key already excludes dynamic state. Blend and color writes are baked
+    // into the pipeline, so a miss needs an exact compile before this draw.
     VkRenderPass rp = dynamic_ ? VK_NULL_HANDLE
                                : Pass(k.has_rt ? VkFormat(k.rtfmt) : VK_FORMAT_UNDEFINED,
                                       k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED);
+    if (!dynamic_ && !rp) return VK_NULL_HANDLE;
     --draw_hits_;
     ++draw_misses_;
     const auto start = std::chrono::steady_clock::now();
@@ -3717,7 +3572,6 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     gpu::g_perf_pso_created.fetch_add(1, std::memory_order_relaxed);
     pipelines_[h] = pipe;
     fast = {h, pipe};
-    RecordFallback(k, pipe);
     return pipe;
 }
 
@@ -4579,12 +4433,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         pso_k.zslope = 0.0f;
         std::memset(pso_k.strides, 0, sizeof(pso_k.strides));
     }
-    // Background-compile cold 3D pipelines on LITTLE cores so entering a new area never stalls
-    // for seconds. A compatible compiled pipeline with the same immutable vertex/shader/RT state
-    // is used as a fallback while the exact PSO builds, so characters never blink or vanish.
-    // 2D/UI (pretransformed) stays synchronous so menus and fades never glitch.
-    const bool allow_async_pso = (presents_ > 30) && !a.pretransformed && dyn_state13_;
-    VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps, allow_async_pso);
+    VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps);
     if (!pipe) return;
 
     // Only flush the upload ring if the two UBOs themselves would overflow f->upload.buf;
@@ -5419,10 +5268,6 @@ void VulkanBackend::SavePipelineCache(bool force) {
 
     // Vulkan cache access stays on the owning thread. Only immutable copies
     // go to the single file writer; it never touches the device or backend.
-    if (async_cache_ != VK_NULL_HANDLE && async_cache_dirty_.exchange(false, std::memory_order_relaxed)) {
-        std::lock_guard<std::mutex> clk(async_cache_mtx_);
-        vkMergePipelineCaches(dev_, cache_, 1, &async_cache_);
-    }
     size_t size = 0;
     std::vector<char> blob;
     bool queried = vkGetPipelineCacheData(dev_, cache_, &size, nullptr) == VK_SUCCESS;
@@ -5463,7 +5308,6 @@ void VulkanBackend::SavePipelineCache(bool force) {
 }
 
 void VulkanBackend::Present(const Surface& front) {
-    if (async_pso_thread_.joinable()) DrainAsyncPipelines();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();

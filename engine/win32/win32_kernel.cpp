@@ -341,7 +341,23 @@ std::string ResolveWinPath(const std::string& win_path, bool for_write) {
         auto it = g_path_cache.find(low);
         if (it != g_path_cache.end()) return it->second;
     }
-    std::string resolved = ResolveCaseInsensitive(g_game_dir, p);
+    std::string resolved;
+#if defined(SH_GAME_SH3_PC)
+    // SH3 PC replacement archives mirror data/ under mods/ next to sh3.exe.
+    // Only probe on a path-cache miss; saves, configs and writes never use this layer.
+    if (!for_write && low.ends_with(".arc")) {
+        const std::string rel = fs::path(low).lexically_normal().generic_string();
+        if (rel.starts_with("data/") && rel.find_first_of("*?") == std::string::npos) {
+            auto mod = ResolveCaseInsensitive(fs::path(g_game_dir) / "mods", rel);
+            std::error_code ec;
+            if (fs::is_regular_file(mod, ec) && fs::file_size(mod, ec) > 0 && !ec) {
+                resolved = std::move(mod);
+                LOGI("sh3: archive override %s", resolved.c_str());
+            }
+        }
+    }
+#endif
+    if (resolved.empty()) resolved = ResolveCaseInsensitive(g_game_dir, p);
     if (for_write) {
         std::error_code ec;
         fs::create_directories(fs::path(resolved).parent_path(), ec);
@@ -1836,6 +1852,10 @@ void ResolvePeImports(const xbe::Image& img, const std::string& game_dir, const 
     s_defaultGuestStack = std::max(0x40000u, img.DefaultStackSize());
     g_game_dir = game_dir;
     g_save_dir = data_dir;
+    {
+        std::lock_guard<std::mutex> lk(g_path_cache_lock);
+        g_path_cache.clear();
+    }
     g_pe_base = img.base;
     {
         std::error_code ec;

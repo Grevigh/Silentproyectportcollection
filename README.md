@@ -4,7 +4,7 @@
 
 **100% Native AOT x86 → ARM64 Static Recompilation of Silent Hill 2 (Xbox), Silent Hill 3 (PC), Silent Hill 4 (Xbox) & Chaos Legion (PC Bonus) for Android Vulkan**
 
-**Current release: `v1.5.1`** — defaults tuned for smooth 60 FPS (Film Grain / SH3 Realtime Shadows / Verbose Logging OFF, async cold PSO compilation with compatible fallback, native in-game saves only).
+**Current release: `v1.5.1`** — Film Grain / SH3 Realtime Shadows / Verbose Logging OFF by default, native in-game saves only.
 
 [![Platform](https://img.shields.io/badge/Platform-Android%2010%2B%20(ARM64--v8a)-3DDC84?logo=android&logoColor=white)](https://github.com/luhaouyu/SilentHillCollection/releases)
 [![Graphics](https://img.shields.io/badge/Graphics-Vulkan%201.1%2B-AC162C?logo=vulkan&logoColor=white)](#architecture--tools)
@@ -83,7 +83,7 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 - **Single Shared Native Vulkan Renderer (`vk_backend.cpp`)** powering all 4 games (Adreno, Mali & PowerVR TBDR optimized):
   - **Hardware BC1–BC3 → ETC2/EAC O(1) Transcoder** on Mali, PanVK, PowerVR & non-BC Adreno GPUs (cuts texture VRAM & bandwidth **4×–8×** vs BGRA8).
   - **Android Swapchain Pre-Rotation (`preTransform`)**, **Vulkan 1.3 Extended Dynamic State**, **Early-Z/FPK Opaque Pixel Shaders**, **`STORE_OP_NONE` Read-Only Depth**, and pre-pass texture uploads (zero mid-pass TBDR tile flushes).
-  - **Async Background PSO Compiler** pinned to LITTLE cores with a **compatible compiled-pipeline fallback** (same immutable vertex/shader/RT state) so cold 3D pipelines never stall for seconds or make characters vanish; 2D/UI stays synchronous. **Warm disk recipe cache + Vulkan pipeline cache** are checked first.
+  - **Pipeline warmup (main)**: replays saved pipeline recipes at startup using the Vulkan driver cache. New draws wait for an exact pipeline, including blend and color write state. A first encounter can still stutter. Disk writes run in the background.
   - **3-Tier big.LITTLE CPU Affinity** pinning game & render threads to big cores + Android ADPF hints.
   - **AMD FidelityFX FSR 1.0 (FP16 Single-Pass EASU + RCAS)** filter in Settings, alongside Sharpen, Vivid, CRT, and FXAA.
   - Translates **Xbox NV2A** vertex/pixel combiners AND **PC Direct3D 8 (`vs_1_1`, `ps_1_1`–`ps_1_4`)** bytecode natively into FP16-optimized HLSL → SPIR-V via in-process `glslang`.
@@ -96,7 +96,7 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
   - **Aspect Ratio**: `4:3` · `16:9 Widescreen` · `Fill` (true Hor+ widescreen with wide CPU frustum culling & edge-to-edge cutout support).
   - **Frame Rate Targets**: `30 FPS` · `60 FPS` · `90 FPS` (with hybrid sleep+spin pacing & live cutscene/ADXT 30 FPS subtitle sync in SH2 that automatically unlocks back to 60/90 FPS after every cutscene) + VSync toggle.
   - **Internal Resolution Scaling**: `75%` · `100% (Native)` · `150%` · `200%` + Anisotropic Filtering (`1x–16x`) + FXAA.
-  - **Performance Defaults (`v1.5.1`)**: **Film Grain / Noise OFF** (skips per-frame CPU noise generation + texture upload + full-screen blend pass), **SH3 native Realtime Shadow OFF** (`[0x008E2B88]=0`, skips 3 soft-shadow passes & shadow RT; toggleable in overlay, forced OFF on Low-End preset), **Verbose Logging OFF** (`icall:` sampling only when enabled for debugging; `perf:` telemetry always logged).
+  - **Performance defaults**: **Film Grain / Noise OFF**, **SH3 Realtime Shadow OFF** (skips three render passes; toggleable in the overlay), **Verbose Logging OFF** (`icall:` sampling only when enabled for debugging; `perf:` telemetry always logged).
 
 ### 🎮 Controls, Audio & Diagnostics
 - **Photorealistic Mobile Touch Controls (`LiquidGlassPadView`)**:
@@ -157,6 +157,12 @@ All three games share **one unified static-recompilation & Vulkan engine**:
      └── TIM/ ...
      ```
 3. Launch **Silent Hill Collection**, grant **All files access**, pick your game, and tap **PLAY**.
+
+### SH3 PC archive mods (main, after v1.5.1)
+
+Close the game and extract replacement `.arc` files into `mods/data/` next to `sh3.exe`, mirroring the original `data/` paths. For example, a costume mod can replace `sh3_pc/mods/data/chrpl.arc`. Keep the original `sh3_pc/data/` intact. Only include `arc.arc` if the mod needs a different index.
+
+Restart SH3 to pick up changes. To disable all overrides, rename `mods` to `mods.off` and restart. This loader handles extracted SH3 PC archives only, not RAR/ZIP files, DLL/ASI plugins, executable patches or Xbox games.
 
 ### Verified Executables
 | Game | Expected File | Verified SHA-1 |

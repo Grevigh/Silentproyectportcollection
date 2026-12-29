@@ -1,6 +1,6 @@
 #pragma once
 // Mobile GPU & Vulkan driver classifier for SilentHillCollection-Android.
-// Automatically tunes TBDR, hardware ETC2 transcoding, and async PSO compilation
+// Automatically tunes TBDR and hardware ETC2 transcoding
 // across ARM Mali (Bifrost / Valhall / 5th-Gen), Qualcomm Adreno (6xx/7xx/8xx),
 // Mesa Turnip, Mesa PanVK, and Imagination PowerVR GPUs.
 
@@ -28,8 +28,6 @@ struct Profile {
     bool is_tbdr = true;
     // Prefer hardware BC1..BC3 -> ETC2/EAC transcoding over SW BC decode or PanVK emulated BC
     bool prefer_etc2 = false;
-    // Compile cold 3D PSOs asynchronously on a LITTLE-core background worker thread
-    bool async_pso = true;
     // Allow VK_ATTACHMENT_STORE_OP_NONE on read-only depth passes when extension/1.3 is present
     bool allow_store_none = true;
 };
@@ -66,7 +64,6 @@ inline Profile Classify(uint32_t vendor_id, uint32_t driver_id, const char* devi
         p.is_tbdr = true;
         // PanVK emulates BC in software/compute on Mali, bloating RAM: always prefer native HW ETC2!
         p.prefer_etc2 = true;
-        p.async_pso = true;
         return p;
     }
 
@@ -75,7 +72,6 @@ inline Profile Classify(uint32_t vendor_id, uint32_t driver_id, const char* devi
         p.name = "Adreno-Turnip";
         p.is_tbdr = true;
         p.prefer_etc2 = !has_native_bc;
-        p.async_pso = true;
         return p;
     }
 
@@ -88,7 +84,6 @@ inline Profile Classify(uint32_t vendor_id, uint32_t driver_id, const char* devi
         p.name = modern ? "Mali-Modern" : "Mali-Legacy";
         p.is_tbdr = true;
         p.prefer_etc2 = !has_native_bc;
-        p.async_pso = true;
         return p;
     }
 
@@ -100,7 +95,6 @@ inline Profile Classify(uint32_t vendor_id, uint32_t driver_id, const char* devi
         p.name = gen7 ? "Adreno-7xx+" : "Adreno-6xx";
         p.is_tbdr = true;
         p.prefer_etc2 = !has_native_bc;
-        p.async_pso = true;
         return p;
     }
 
@@ -109,7 +103,6 @@ inline Profile Classify(uint32_t vendor_id, uint32_t driver_id, const char* devi
         p.name = "PowerVR";
         p.is_tbdr = true;
         p.prefer_etc2 = !has_native_bc;
-        p.async_pso = true;
         return p;
     }
 
@@ -117,7 +110,6 @@ inline Profile Classify(uint32_t vendor_id, uint32_t driver_id, const char* devi
     p.name = "Generic";
     p.is_tbdr = false;
     p.prefer_etc2 = !has_native_bc;
-    p.async_pso = true;
     return p;
 }
 

@@ -33,7 +33,6 @@ X86_EXTERN_FUNC(__imp__sub_00472E40);  // CameraCutLatch check in sub_004D3A50 (
 X86_EXTERN_FUNC(__imp__sub_0060BAF0);  // atan2f in sub_004D3A50 (2D heading)
 X86_EXTERN_FUNC(__imp__sub_0046EEA0);  // SelectTarget(float* player, float* aimPoint)
 X86_EXTERN_FUNC(__imp__sub_004D4700);  // FaceTarget(int useAimPoint)
-X86_EXTERN_FUNC(__imp__sub_0048B430);  // Realtime Shadow option init (sets native [0x008E2B88]=1)
 X86_EXTERN_FUNC(__imp__sub_00490690);  // Soft Shadow render pass (native early-out on [0x008E2B88]==0)
 X86_EXTERN_FUNC(__imp__sub_00491320);  // Soft Shadow composite pass 1
 X86_EXTERN_FUNC(__imp__sub_004913C0);  // Soft Shadow composite pass 2
@@ -1036,26 +1035,21 @@ X86_FUNC(sub_004D4700) {
     __imp__sub_004D4700(ctx, base);
 }
 
-// Optional Performance Hook: SH3 native Realtime Shadow option (default On, toggleable in overlay).
-// [0x008E2B88] is the game's own shadow flag: 0 = OFF makes SH3 early-out render + both composite
-// passes and skip allocating the shadow RT, with zero rendering glitch (unlike RT downscaling).
+// Gate only the three passes. Native init (48B430) and cleanup (48B580)
+// share [008E2B88]; clearing it after init also prevents cleanup and re-enable.
 namespace {
 inline bool Sh3ShadowsOff() { return br::config::Current().shadow_quality >= 2u; }
 }
-X86_FUNC(sub_0048B430) {
-    __imp__sub_0048B430(ctx, base);
-    if (Sh3ShadowsOff() && mem::IsCommitted(0x008E2B88u)) X86_MEM32(0x008E2B88u) = 0u;
-}
 X86_FUNC(sub_00490690) {
-    if (Sh3ShadowsOff()) { ctx.esp += 4u; return; }
+    if (Sh3ShadowsOff()) { ctx.eax = 0; ctx.esp += 4u; return; }
     __imp__sub_00490690(ctx, base);
 }
 X86_FUNC(sub_00491320) {
-    if (Sh3ShadowsOff()) { ctx.esp += 4u; return; }
+    if (Sh3ShadowsOff()) { ctx.eax = 0; ctx.esp += 4u; return; }
     __imp__sub_00491320(ctx, base);
 }
 X86_FUNC(sub_004913C0) {
-    if (Sh3ShadowsOff()) { ctx.esp += 4u; return; }
+    if (Sh3ShadowsOff()) { ctx.eax = 0; ctx.esp += 4u; return; }
     __imp__sub_004913C0(ctx, base);
 }
 
