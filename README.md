@@ -4,6 +4,8 @@
 
 **100% Native AOT x86 → ARM64 Static Recompilation of Silent Hill 2 (Xbox), Silent Hill 3 (PC), Silent Hill 4 (Xbox) & Chaos Legion (PC Bonus) for Android Vulkan**
 
+**Current release: `v1.5.1`** — defaults tuned for smooth 60 FPS (Film Grain / SH3 Realtime Shadows / Verbose Logging OFF, async cold PSO compilation with compatible fallback, native in-game saves only).
+
 [![Platform](https://img.shields.io/badge/Platform-Android%2010%2B%20(ARM64--v8a)-3DDC84?logo=android&logoColor=white)](https://github.com/luhaouyu/SilentHillCollection/releases)
 [![Graphics](https://img.shields.io/badge/Graphics-Vulkan%201.1%2B-AC162C?logo=vulkan&logoColor=white)](#architecture--tools)
 [![PGO](https://img.shields.io/badge/Optimized-Clang%20PGO%20%2B%20ThinLTO-7C3AED?logo=llvm&logoColor=white)](#architecture--tools)
@@ -31,10 +33,10 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 
 | Game | Source Edition | Native Engine / Process | Status | Highlights |
 | :--- | :--- | :--- | :---: | :--- |
-| **Silent Hill 2: Restless Dreams** *(USA)* | Original Xbox (`XDK 3925`) | `libsh2recomp.so` (`:sh2`) | ✅ **Playable (60/90 FPS)** | Smooth Free OTS TPP Camera + Wall & Body Collision Guard, Custom FOV, Live Cutscene 30→60/90 FPS Sync, Optional Film Grain |
-| **Silent Hill 3** *(EN)* | Windows PC (`PE32 sh3.exe`) | `libsh3pcrecomp.so` (`:sh3`) | ✅ **Playable (60 FPS)** | Static x86→ARM64 Recomp (17,737 funcs), Free OTS Swipe Camera, True Hor+ Widescreen, Shadow/PostFX/Film Grain Toggles, 48 kHz DSound8 |
-| **Silent Hill 4: The Room** *(USA)* | Original Xbox (`XDK 5849`) | `libsh4recomp.so` (`:sh4`) | ✅ **Playable (60 FPS)** | Room 302 FPV & Otherworld TPP Touch-Swipe Look, Wide Frustum Culling Fix, Hor+ Fill Screen, XMV FMV |
-| **Chaos Legion** *(EN · Bonus)* | Windows PC (`PE32 ChaosLegion.exe`) | `libchaosrecomp.so` (`:chaos`) | Not Playable Rn  **Bonus Playable (60 FPS)** | Static x86→ARM64 Recomp (7,919 funcs), Native D3D8/DSound8/DInput8 → Vulkan, Right-Screen Swipe Camera |
+| **Silent Hill 2: Restless Dreams** *(USA)* | Original Xbox (`XDK 3925`) | `libsh2recomp.so` (`:sh2`) | ✅ **Playable (60/90 FPS)** | Smooth Free OTS TPP Camera + Wall & Body Collision Guard, Custom FOV, Live Cutscene 30→60/90 FPS Sync, Optional Film Grain (OFF by default) |
+| **Silent Hill 3** *(EN)* | Windows PC (`PE32 sh3.exe`) | `libsh3pcrecomp.so` (`:sh3`) | ✅ **Playable (60 FPS)** | Static x86→ARM64 Recomp (17,737 funcs), Free OTS Swipe Camera, True Hor+ Widescreen, native Realtime Shadow & Film Grain hooks (both OFF by default), 48 kHz DSound8 |
+| **Silent Hill 4: The Room** *(USA)* | Original Xbox (`XDK 5849`) | `libsh4recomp.so` (`:sh4`) | ✅ **Playable (60 FPS)** | Room 302 FPV & native Otherworld TPP with Touch-Swipe Look (Free OTS disabled), Wide Frustum Culling Fix, Hor+ Fill Screen, XMV FMV |
+| **Chaos Legion** *(EN · Bonus · WIP)* | Windows PC (`PE32 ChaosLegion.exe`) | `libchaosrecomp.so` (`:chaos`) | ⚠️ **WIP / dev-test only** | Static x86→ARM64 Recomp (7,919 funcs), Native D3D8/DSound8/DInput8 → Vulkan; known guest crash on stage load (hold PLAY to dev-test) |
 
 ---
 
@@ -81,7 +83,8 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 - **Single Shared Native Vulkan Renderer (`vk_backend.cpp`)** powering all 4 games (Adreno, Mali & PowerVR TBDR optimized):
   - **Hardware BC1–BC3 → ETC2/EAC O(1) Transcoder** on Mali, PanVK, PowerVR & non-BC Adreno GPUs (cuts texture VRAM & bandwidth **4×–8×** vs BGRA8).
   - **Android Swapchain Pre-Rotation (`preTransform`)**, **Vulkan 1.3 Extended Dynamic State**, **Early-Z/FPK Opaque Pixel Shaders**, **`STORE_OP_NONE` Read-Only Depth**, and pre-pass texture uploads (zero mid-pass TBDR tile flushes).
-  - **Async Background PSO Compiler** pinned to LITTLE cores + **3-Tier big.LITTLE CPU Affinity** pinning game & render threads to big cores + Android ADPF hints.
+  - **Async Background PSO Compiler** pinned to LITTLE cores with a **compatible compiled-pipeline fallback** (same immutable vertex/shader/RT state) so cold 3D pipelines never stall for seconds or make characters vanish; 2D/UI stays synchronous. **Warm disk recipe cache + Vulkan pipeline cache** are checked first.
+  - **3-Tier big.LITTLE CPU Affinity** pinning game & render threads to big cores + Android ADPF hints.
   - **AMD FidelityFX FSR 1.0 (FP16 Single-Pass EASU + RCAS)** filter in Settings, alongside Sharpen, Vivid, CRT, and FXAA.
   - Translates **Xbox NV2A** vertex/pixel combiners AND **PC Direct3D 8 (`vs_1_1`, `ps_1_1`–`ps_1_4`)** bytecode natively into FP16-optimized HLSL → SPIR-V via in-process `glslang`.
   - Hidden-visibility, `__restrict`, `-ffp-contract=fast` FMA + **Clang ThinLTO** (optional PGO) recompiled ARM64 codegen.
@@ -93,6 +96,7 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
   - **Aspect Ratio**: `4:3` · `16:9 Widescreen` · `Fill` (true Hor+ widescreen with wide CPU frustum culling & edge-to-edge cutout support).
   - **Frame Rate Targets**: `30 FPS` · `60 FPS` · `90 FPS` (with hybrid sleep+spin pacing & live cutscene/ADXT 30 FPS subtitle sync in SH2 that automatically unlocks back to 60/90 FPS after every cutscene) + VSync toggle.
   - **Internal Resolution Scaling**: `75%` · `100% (Native)` · `150%` · `200%` + Anisotropic Filtering (`1x–16x`) + FXAA.
+  - **Performance Defaults (`v1.5.1`)**: **Film Grain / Noise OFF** (skips per-frame CPU noise generation + texture upload + full-screen blend pass), **SH3 native Realtime Shadow OFF** (`[0x008E2B88]=0`, skips 3 soft-shadow passes & shadow RT; toggleable in overlay, forced OFF on Low-End preset), **Verbose Logging OFF** (`icall:` sampling only when enabled for debugging; `perf:` telemetry always logged).
 
 ### 🎮 Controls, Audio & Diagnostics
 - **Photorealistic Mobile Touch Controls (`LiquidGlassPadView`)**:
@@ -105,6 +109,7 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
   - **SH3 PC**: Real-time 48 kHz stereo float DirectSound8 mixer via SDL3 AudioStream.
 - **In-Game Console Overlay Menu & Live Log Viewer**:
   - Real-time FPS / frame-time HUD, live settings without restart, minimalist crimson progress-bar boot screen, and log viewer/exporter.
+  - **Native in-game saves only** (Save Anywhere / overlay save tab removed in `v1.5.1`); optional SH3 `icall:` CPU sampling under **LOGS → Verbose Logging** for profiling.
 
 ---
 
@@ -167,7 +172,7 @@ All three games share **one unified static-recompilation & Vulkan engine**:
 
 | Device / SoC | GPU | Recommended Settings | Performance |
 | :--- | :--- | :--- | :--- |
-| **TECNO KN3 (UNISOC T7250)** | Mali-G57 (Vulkan 1.3) | 75% Scale + FSR 1.0 · 60 FPS · Aniso 2x | **SH2 / SH4:** Locked 60 FPS · **SH3 PC:** ~59.4–60 FPS (stable!) |
+| **TECNO KN3 (UNISOC T7250)** | Mali-G57 (Vulkan 1.3) | 100% Scale · 60 FPS · Grain OFF · SH3 Shadow OFF (`v1.5.1` defaults) | **SH2:** ~54–60 FPS · **SH3 PC:** ~58–60 FPS typical, ~37–50 FPS in ~800-draw rooms · **SH4:** ~57–60 FPS |
 | **MediaTek Helio G99** | Mali-G57 MC2 | 75–100% Scale + FSR 1.0 · 60 FPS · Aniso 2x | **SH2 / SH4 / SH3 PC:** 55–60 FPS |
 | **Snapdragon 680 / 7xx / 8xx** | Adreno 6xx / 7xx | 100–200% Scale · 60/90 FPS · Aniso 4x–8x | **SH2 / SH4 / SH3 PC / Chaos:** 60–90 FPS |
 
@@ -191,8 +196,21 @@ All three games share **one unified static-recompilation & Vulkan engine**:
 
 ## 🙏 Credits & Acknowledgments
 
+### Games & Original Creators
 - **Konami / Team Silent** — Original creators of *Silent Hill 2*, *Silent Hill 3*, and *Silent Hill 4: The Room*.
-- **SDL3**, **KhronosGroup/glslang**, and **Zydis** — Cross-platform Android windowing, input, audio, SPIR-V compilation, and x86 decoding.
+- **Capcom** — Original creator of *Chaos Legion*.
+
+### Open-Source Components & Toolchain
+| Project | Version | License | Used for |
+| :--- | :--- | :--- | :--- |
+| [SDL3](https://github.com/libsdl-org/SDL) | `release-3.4.16` | zlib | Android `ANativeWindow`, Vulkan surface, Bluetooth/USB gamepad, 48 kHz low-latency audio stream |
+| [Khronos glslang](https://github.com/KhronosGroup/glslang) | `15.1.0` | BSD-3-Clause / Apache-2.0 | In-process HLSL (D3D8 / NV2A) → SPIR-V shader compilation with disk cache |
+| [Zydis](https://github.com/zyantific/zydis) | `4.1.1` | MIT | x86 instruction decoding in the `xbe_recomp` static recompiler |
+| [tomlplusplus](https://github.com/marzer/tomlplusplus) | `3.4.0` | MIT | `config/*.toml` and `settings.toml` parsing |
+| [XboxXBE-Recomp](https://github.com/TGP482/XboxXBE-Recomp) (`sdk/tools`) | bundled / `main` | see upstream | Base `xbe_recomp` / `xbe_symbols` recompiler SDK extended for PE32 + unified Vulkan |
+| [Khronos Vulkan Headers](https://github.com/KhronosGroup/Vulkan-Headers) | Android NDK r28 | Apache-2.0 | Vulkan 1.1+ / 1.3 extended dynamic state, dynamic rendering |
+| [AMD FidelityFX FSR 1.0](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | in-house FP16 EASU+RCAS | MIT | Optional FSR 1.0 upscaling filter |
+| **Android NDK r28 (Clang 19)**, **CMake**, **Gradle 8.7** | NDK `28.2.13676358` | Apache-2.0 / GPL | AOT ARM64 codegen, optional Clang PGO + ThinLTO, 16 KB page-aligned APK |
 
 ---
 
