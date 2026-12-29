@@ -28,7 +28,7 @@ struct RuntimeConfig {
     uint32_t anisotropy = 2;       // 0, 2, 4, 8, 16
     uint32_t post_filter = 0;      // 0=None, 1=Sharpen, 2=Vivid, 3=CRT, 4=FSR 1.0
     bool fxaa = false;
-    uint32_t shadow_quality = 0;   // 0=High (Native), 1=Low (Half-Res RT), 2=Off (SH3 skip / Minimal RT)
+    uint32_t shadow_quality = 0;   // SH3 native Realtime Shadow: 0=On (default), 2=Off ([0x008E2B88]=0)
     uint32_t postfx_quality = 0;   // 0=High (Native), 1=Low (Half-Res DOF/Blur), 2=Fast (Quarter-Res; Fog untouched)
     bool film_grain = false;        // SH2/SH3 native Film Grain / Noise Filter (Off skips CPU noise gen + blend pass)
     bool camera_follow = true;

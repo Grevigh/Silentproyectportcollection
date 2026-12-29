@@ -337,6 +337,13 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 });
             }
 
+            if (ProjectStorage.GAME_SH3.equals(ProjectStorage.getActiveGame())) {
+                addToggleRow("Realtime Shadows", () -> settings.shadowQuality < 2, v -> {
+                    settings.shadowQuality = v ? 0 : 2;
+                    settings.perfPreset = SettingsStore.PRESET_CUSTOM;
+                });
+            }
+
             addToggleRow("VSync", () -> settings.vsync, v -> {
                 settings.vsync = v;
                 settings.perfPreset = SettingsStore.PRESET_CUSTOM;

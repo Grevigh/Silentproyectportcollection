@@ -128,7 +128,7 @@ public final class SettingsStore {
         s.anisotropy = p.getInt("anisotropy", 2);
         s.postFilter = p.getInt("postFilter", 0);
         s.fxaa = p.getBoolean("fxaa", false);
-        s.shadowQuality = 0;
+        s.shadowQuality = Math.max(0, Math.min(2, p.getInt("shadowQuality", 0)));
         s.postFxQuality = 0;
         s.filmGrain = p.getBoolean("filmGrain", false);
         s.cameraFollow = p.getBoolean("cameraFollow", true);
