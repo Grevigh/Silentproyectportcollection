@@ -65,7 +65,7 @@ public final class SettingsStore {
     // System, Cheats & Logs
     public int consoleLanguage = 1;     // 1=EN, 2=JA, 3=DE, 4=FR, 5=ES, 6=IT
     public boolean showFpsHud = true;
-    public boolean verboseLog = true;
+    public boolean verboseLog = false;
     public boolean unlimitedHealth = false;
     public boolean unlimitedMana = false;
 
@@ -158,7 +158,7 @@ public final class SettingsStore {
 
         s.consoleLanguage = p.getInt("consoleLanguage", 1);
         s.showFpsHud = p.getBoolean("showFpsHud", true);
-        s.verboseLog = p.getBoolean("verboseLog", true);
+        s.verboseLog = p.getBoolean("verboseLog", false);
         s.unlimitedHealth = p.getBoolean("unlimitedHealth", false);
         s.unlimitedMana = p.getBoolean("unlimitedMana", false);
         return s;
