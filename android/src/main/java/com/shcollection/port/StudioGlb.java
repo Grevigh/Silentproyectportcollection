@@ -188,6 +188,18 @@ final class StudioGlb {
             int slot=uv==null?-1:texture(p,rig);
             if (slot>=0 && rig.uv==null) rig.uv=new float[2*n];
             rig.batches.add(new int[]{first,kept,slot});
+            float[] material={1,1,1,1,0,.65f};
+            if (p.has("material")) {
+                JSONObject pbr=root.getJSONArray("materials").getJSONObject(p.getInt("material")).optJSONObject("pbrMetallicRoughness");
+                if (pbr!=null) {
+                    JSONArray color=pbr.optJSONArray("baseColorFactor");
+                    if (color!=null) for (int k=0;k<4;k++) material[k]=(float)color.getDouble(k);
+                    material[4]=(float)pbr.optDouble("metallicFactor",1);
+                    material[5]=(float)pbr.optDouble("roughnessFactor",1);
+                }
+            }
+            for (float value:material) check(value>=0 && value<=1);
+            rig.materials.add(material);
             System.arraycopy(order,0,rig.indices,first,kept);
             for (int local=0;local<used;local++) {
                 int i=source[local];

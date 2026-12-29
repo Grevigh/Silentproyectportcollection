@@ -2,6 +2,9 @@ package com.shcollection.port;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
@@ -29,12 +32,53 @@ public final class ModStudioActivity extends Activity {
     };
 
     private int dp(int d) { return Math.round(getResources().getDisplayMetrics().density*d); }
+    private GradientDrawable glass(int radius,int stroke,int... colors) {
+        GradientDrawable g=new GradientDrawable(GradientDrawable.Orientation.TL_BR,colors);
+        g.setCornerRadius(dp(radius)); g.setStroke(dp(1),stroke);
+        return g;
+    }
+
+    private void style(TextView v,int accent) {
+        boolean on=accent!=0;
+        GradientDrawable chip=on?glass(14,0xdaffffff,0xfff4ffff,accent,accent):
+                glass(14,0x55dcf8ff,0x40ffffff,0x18b5daff,0x23d1baff);
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x45ffffff),chip,null));
+        v.setTextColor(on?0xff121932:0xfff5faff);
+    }
+
+    private LinearLayout row(LinearLayout box) {
+        LinearLayout r=new LinearLayout(this); box.addView(r); return r;
+    }
+
+    private void choices(LinearLayout box,boolean material,String... names) {
+        TextView title=label(box,material?"MATERIAL  /  PREVIEW":"MOTION",null);
+        title.setTextSize(11); title.setLetterSpacing(.12f); title.setGravity(Gravity.START);
+        title.setTextColor(material?0xffffc2e7:0xff90f6ff);
+        LinearLayout strip=row(box);
+        TextView[] buttons=new TextView[names.length];
+        int[] colors={0xff77efe9,0xffffba92,0xffb4caff,0xffffa9db};
+        for (int i=0;i<names.length;i++) {
+            final int index=i;
+            TextView button=buttons[i]=label(strip,names[i],v->{
+                for (int k=0;k<buttons.length;k++) {
+                    buttons[k].setSelected(k==index);
+                    style(buttons[k],k==index?colors[k]:0);
+                }
+                if (material) { preview.material=index; surface.requestRender(); }
+                else { preview.pose=index; refresh(); }
+            });
+            button.setPadding(dp(1),0,dp(1),0); button.setTextSize(12);
+            button.setSelected(i==0);
+            if (i==0) style(button,colors[0]);
+        }
+    }
+
     private TextView label(LinearLayout row,String text,View.OnClickListener action) {
         TextView v=new TextView(this);
         v.setText(text); v.setTextSize(13); v.setTextColor(0xfff1f5f9);
-        v.setGravity(Gravity.CENTER); v.setPadding(dp(6),dp(10),dp(6),dp(10));
+        v.setGravity(Gravity.CENTER); v.setPadding(dp(5),dp(4),dp(5),dp(4));
         if (action!=null) {
-            v.setBackground(LiquidGlassTheme.makeGlassChip(dp(12),false));
+            style(v,0);
             v.setOnClickListener(action); v.setMinHeight(dp(44));
         }
         LinearLayout.LayoutParams lp=row.getOrientation()==LinearLayout.HORIZONTAL?
@@ -57,7 +101,7 @@ public final class ModStudioActivity extends Activity {
         cache=new File(getFilesDir(),james?"sh2-james.mod":heather?"sh3-heather.mod":game+"-studio.rig");
         source=new File(getFilesDir(),game+"-studio.glb");
         String target="sh2".equals(game)?"James":"sh3".equals(game)?"Heather":"Henry";
-        LinearLayout root=new LinearLayout(this); root.setBackgroundColor(0xff0d111b);
+        LinearLayout root=new LinearLayout(this); root.setBackground(glass(0,0,0xff112835,0xff41316c,0xff772f60));
         surface=new GLSurfaceView(this); surface.setEGLContextClientVersion(3);
         surface.setRenderer(preview); surface.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
         root.addView(surface,new LinearLayout.LayoutParams(0,-1,1));
@@ -77,30 +121,31 @@ public final class ModStudioActivity extends Activity {
         });
         ScrollView scroll=new ScrollView(this);
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(10),dp(8),dp(10),dp(8)); box.setBackground(LiquidGlassTheme.makeGlassPanel(dp(18),true));
-        scroll.addView(box); root.addView(scroll,new LinearLayout.LayoutParams(dp(248),-1));
-        label(box,"MODS · "+game.toUpperCase(java.util.Locale.ROOT)+" / "+target,null).setTextSize(17);
-        status=label(box,"Preview only · Y-up T-pose\nSwipe to rotate · Pinch to zoom",null);
+        box.setPadding(dp(9),dp(8),dp(9),dp(8));
+        scroll.setBackground(glass(22,0x77dfffff,0xc9427185,0xdd191c3e,0xc834214c));
+        int width=Math.min(dp(316),Math.max(dp(240),getResources().getDisplayMetrics().widthPixels*39/100));
+        LinearLayout.LayoutParams panel=new LinearLayout.LayoutParams(width,-1);
+        panel.setMargins(dp(8),dp(8),dp(8),dp(8));
+        scroll.addView(box); root.addView(scroll,panel);
+        TextView heading=label(box,"MOD STUDIO   /   "+game.toUpperCase(java.util.Locale.ROOT)+" · "+target,null);
+        heading.setTextSize(16); heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        status=label(box,"Y-up T-pose  ·  GLB or ZIP\nSwipe to rotate  ·  Pinch to zoom",null);
+        status.setTextSize(12); status.setTextColor(0xffcbeaff);
         picker=label(box,"Import GLB / ZIP",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1));
-        String[] names={"T-Pose","Idle","Walk","Run"};
-        TextView[] modes=new TextView[4];
-        LinearLayout row=null;
-        for (int i=0;i<4;i++) {
-            if (i%2==0) { row=new LinearLayout(this); box.addView(row); }
-            final int mode=i;
-            modes[i]=label(row,names[i],v->{
-                preview.pose=mode;
-                for (TextView button:modes) button.setBackground(LiquidGlassTheme.makeGlassChip(dp(12),button==v));
-                refresh();
-            });
-        }
-        modes[0].performClick();
-        label(box,"Skeleton · Off",v->{
+        style(picker,0xff88f4eb);
+        choices(box,true,"Studio","Clay","Metal","Unlit");
+        choices(box,false,"T-Pose","Idle","Walk","Run");
+        LinearLayout tools=row(box);
+        label(tools,"Skeleton · Off",v->{
             preview.skeleton=!preview.skeleton;
+            v.setSelected(preview.skeleton);
+            style((TextView)v,preview.skeleton?0xffffca88:0);
             ((TextView)v).setText(preview.skeleton?"Skeleton · On":"Skeleton · Off"); surface.requestRender();
         });
+        label(tools,"Reset view",v->{ preview.zoom=1; preview.yaw=0; surface.requestRender(); });
         apply=label(box,(heather || james)?"Apply "+target+" · Experimental":"Enable in-game mesh test",v->saveRig());
+        style(apply,0xffffaedd);
         reset=label(box,(heather || james)?"Restore Original":"Disable mesh test",v->{
             status.setText(!cache.exists() || cache.delete()?"Original model · next launch":"Cannot disable test");
             controls(true);

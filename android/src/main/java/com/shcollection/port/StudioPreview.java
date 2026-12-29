@@ -11,7 +11,8 @@ import static android.opengl.GLES30.*;
 final class StudioPreview implements GLSurfaceView.Renderer {
     volatile StudioRig model;
     volatile float yaw, zoom=1;
-    volatile int pose;
+    volatile int pose, material;
+    private int stage, stageSize, finish, tint, surfaceProps, projection;
     volatile boolean skeleton;
     private StudioRig uploaded;
     private final int[] buffers=new int[4];
@@ -29,26 +30,61 @@ final class StudioPreview implements GLSurfaceView.Renderer {
         return id;
     }
 
+    private static int link(String vertex,String fragment) {
+        int vs=shader(GL_VERTEX_SHADER,vertex), fs=shader(GL_FRAGMENT_SHADER,fragment);
+        int id=glCreateProgram(); glAttachShader(id,vs); glAttachShader(id,fs);
+        glLinkProgram(id); glDeleteShader(vs); glDeleteShader(fs);
+        int[] ok=new int[1]; glGetProgramiv(id,GL_LINK_STATUS,ok,0);
+        if (ok[0]!=0) return id;
+        android.util.Log.e("StudioPreview",glGetProgramInfoLog(id)); glDeleteProgram(id); return 0;
+    }
+
     @Override public void onSurfaceCreated(GL10 gl,EGLConfig config) {
         uploaded=null;
         glClearColor(.046f,.056f,.083f,1);
-        int vs=shader(GL_VERTEX_SHADER,"#version 300 es\n"+
-                "layout(location=0) in vec3 pos; layout(location=1) in vec3 skin;"+
-                "layout(location=2) in vec2 tex; out vec2 uv; uniform mat4 view, bones[15]; out vec3 p; void main(){"+
-                "vec4 v=vec4(pos,1.0); vec4 a=bones[int(skin.x)]*v; vec4 b=bones[int(skin.y)]*v;"+
-                "gl_Position=view*mix(b,a,skin.z); uv=tex; p=gl_Position.xyz; gl_PointSize=7.0;}");
-        int fs=shader(GL_FRAGMENT_SHADER,"#version 300 es\nprecision highp float;"+
-                "in vec2 uv; uniform sampler2D albedo; uniform bool textured; in vec3 p; uniform bool overlay; out vec4 color; void main(){"+
-                "vec3 n=normalize(cross(dFdx(p),dFdy(p)));"+
-                "float d=0.28+0.72*abs(dot(n,normalize(vec3(0.3,0.6,1.0))));"+
-                "vec4 c=textured?texture(albedo,uv):vec4(0.74,0.85,0.97,1.0); if(c.a<0.4) discard;"+
-                "color=overlay?vec4(1.0,0.45,0.15,1.0):vec4(c.rgb*(textured?0.45+0.55*d:d),1.0);}");
-        program=glCreateProgram(); glAttachShader(program,vs); glAttachShader(program,fs);
-        glLinkProgram(program); glDeleteShader(vs); glDeleteShader(fs);
-        int[] ok=new int[1]; glGetProgramiv(program,GL_LINK_STATUS,ok,0);
-        if (ok[0]==0) {
-            android.util.Log.e("StudioPreview",glGetProgramInfoLog(program)); program=0; return;
-        }
+        // One full-screen triangle: softbox glow, elliptical plinth and contact shadow.
+        String backgroundVS="#version 300 es\n"+
+                "out vec2 q; void main(){ q=vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.-1.;gl_Position=vec4(q,0.,1.);}";
+        String backgroundFS="#version 300 es\nprecision highp float; in vec2 q; uniform vec2 size; out vec4 color;"+
+                "void main(){ vec2 p=vec2(q.x*size.x,q.y); vec2 l=p-vec2(-.62,.55),r=p-vec2(.78,.18);"+
+                "vec3 c=vec3(.029,.043,.093)+vec3(.04,.31,.37)/(1.+3.*dot(l,l))+vec3(.36,.10,.34)/(1.+3.*dot(r,r));"+
+                "c+=vec3(.15,.16,.26)*max(0.,1.-.86*dot(p,p));"+
+                "vec2 floorP=(p+vec2(0.,size.y))*vec2(1.,5.5);float d=length(floorP);"+
+                "float edge=max(fwidth(d),.001);float ring=1.-smoothstep(.0,edge*1.6,abs(d-.62));"+
+                "vec3 glow=mix(vec3(.32,.91,1.),vec3(.99,.53,.84),smoothstep(-.6,.6,p.x));"+
+                "c+=glow*(.08*(1.-smoothstep(.6,.63,d))+.55*ring+.08/(1.+40.*abs(d-.62)));"+
+                "c*=.99-.64*(1.-smoothstep(.0,.31,d));color=vec4(c,1.);}";
+        stage=link(backgroundVS,backgroundFS);
+        if (stage!=0) stageSize=glGetUniformLocation(stage,"size");
+        String modelVS="#version 300 es\n"+
+                "layout(location=0) in vec3 pos; layout(location=1) in vec3 skin; layout(location=2) in vec2 tex;"+
+                "out vec2 uv; uniform mat4 view,bones[15]; uniform vec3 projection; out vec3 p; void main(){"+
+                "vec4 v=vec4(pos,1.); p=(view*mix(bones[int(skin.y)]*v,bones[int(skin.x)]*v,skin.z)).xyz;"+
+                "gl_Position=vec4(p*projection,1.);uv=tex;gl_PointSize=7.;}";
+        String modelFS="#version 300 es\nprecision highp float;"+
+                "in vec2 uv; uniform sampler2D albedo; uniform bool textured; in vec3 p; uniform bool overlay;"+
+                "uniform int finish; uniform vec4 tint; uniform vec2 props; out vec4 color; void main(){"+
+                "if(overlay){color=vec4(1.,.66,.25,1.);return;}"+
+                "vec3 n=normalize(cross(dFdx(p),dFdy(p))); if(n.z<0.) n=-n;"+
+                "vec4 base=tint; if(textured) base*=texture(albedo,uv); if(base.a<.4) discard;"+
+                "if(finish==3){color=vec4(base.rgb,1.);return;}"+
+                "float metal=props.x,rough=props.y;"+
+                "if(finish==1){base.rgb=vec3(.95,.58,.42);metal=0.;rough=.88;}"+
+                "if(finish==2){base.rgb=vec3(.63,.78,.91);metal=1.;rough=.18;}"+
+                "float key=max(0.,dot(n,normalize(vec3(-.5,.72,.8))));float rim=1.-clamp(n.z,0.,1.);"+
+                "vec3 edge=mix(vec3(.12,.84,1.),vec3(1.,.28,.65),n.x*.5+.5);"+
+                "float gloss=pow(max(0.,dot(n,normalize(vec3(-.32,.46,1.)))),mix(84.,7.,rough));"+
+                "vec3 lit=base.rgb*(vec3(.48,.51,.59)+vec3(.67,.62,.56)*key);"+
+                "vec3 env=mix(vec3(.07,.10,.23),vec3(.75,.91,1.),smoothstep(-.12,.29,n.y));"+
+                "env+=vec3(.83,.61,.45)*(1.-smoothstep(.01,.17,abs(n.y+.28)));"+
+                "lit=mix(lit,env*base.rgb,metal*(1.-rough*.65));"+
+                "lit+=edge*rim*rim*.52+gloss*(.08+.58*metal)*(1.-rough*.75);color=vec4(lit,1.);}";
+        program=link(modelVS,modelFS);
+        if (program==0) return;
+        finish=glGetUniformLocation(program,"finish");
+        projection=glGetUniformLocation(program,"projection");
+        tint=glGetUniformLocation(program,"tint");
+        surfaceProps=glGetUniformLocation(program,"props");
         glUseProgram(program);
         palette=glGetUniformLocation(program,"bones[0]");
         camera=glGetUniformLocation(program,"view");
@@ -147,12 +183,21 @@ final class StudioPreview implements GLSurfaceView.Renderer {
 
     @Override public void onDrawFrame(GL10 gl) {
         glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        float z=1.62f*zoom*Math.min(1,aspect);
+        if (stage!=0) {
+            glDisable(GL_DEPTH_TEST); glUseProgram(stage);
+            glUniform2f(stageSize,aspect,z*.5f); glDrawArrays(GL_TRIANGLES,0,3);
+        }
         StudioRig r=model;
         if (r==null || program==0) return;
+        glUseProgram(program);
         if (uploaded!=r) upload(r);
         animate(r,pose);
-        float z=1.7f*zoom*Math.min(1,aspect);
-        Matrix.setIdentityM(view,0); Matrix.scaleM(view,0,z/aspect,z,-.85f);
+        glUniform3f(projection,z/aspect,z,-.85f);
+        glUniform1i(finish,material);
+        glUniform4f(tint,.78f,.84f,.94f,1);
+        glUniform2f(surfaceProps,0,.65f);
+        Matrix.setIdentityM(view,0);
         Matrix.rotateM(view,0,yaw,0,1,0);
         glUniformMatrix4fv(camera,1,false,view,0);
         glUniformMatrix4fv(palette,15,false,bones,0);
@@ -162,7 +207,11 @@ final class StudioPreview implements GLSurfaceView.Renderer {
             glUniform1i(textured,0);
             glDrawElements(GL_TRIANGLES,r.indices.length,GL_UNSIGNED_INT,0);
         }
-        for (int[] batch:r.batches) {
+        for (int i=0;i<r.batches.size();i++) {
+            int[] batch=r.batches.get(i);
+            float[] mat=r.materials.get(i);
+            glUniform4fv(tint,1,mat,0);
+            glUniform2fv(surfaceProps,1,mat,4);
             int id=batch[2]<0?0:textures[batch[2]];
             glUniform1i(textured,id==0?0:1);
             glBindTexture(GL_TEXTURE_2D,id);

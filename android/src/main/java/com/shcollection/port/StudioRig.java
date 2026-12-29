@@ -12,6 +12,7 @@ final class StudioRig {
     int mapped, inferred;
     // Preview-only data. Keep the existing native rig layout stable.
     float[] uv;
+    final java.util.ArrayList<float[]> materials=new java.util.ArrayList<>();
     final java.util.ArrayList<byte[]> images=new java.util.ArrayList<>();
     final java.util.ArrayList<int[]> batches=new java.util.ArrayList<>();
     boolean longSkirt;
@@ -42,6 +43,7 @@ final class StudioRig {
             int v=in.readInt(); check(v>=0 && v<r.vertices.length/6); r.indices[i]=v;
         }
         check(in.read()==-1);
+        r.detectSkirt();
         r.fitLowerBody();
         return r;
     }
@@ -73,6 +75,7 @@ final class StudioRig {
             for (int k=0;k<3;k++) vertices[i+k]=(vertices[i+k]-(hi[k]+lo[k])*.5f)/h;
             if (Math.abs(vertices[i])>reach*.6f) { shoulder+=vertices[i+1]; samples++; }
         }
+        detectSkirt();
         faceForward();
         shoulder=Math.max(.22f,Math.min(.36f,shoulder/Math.max(1,samples)));
         joint(1,0,shoulder); joint(2,0,.43f);
@@ -88,6 +91,9 @@ final class StudioRig {
             if (y<.035f) {
                 if (y>-.065f) blend(i,0,leg,(y+.065f)*10);
                 else blend(i,leg,leg+1,(y+.29f)/.09f);
+            } else if (longSkirt && y>shoulder+.06f) {
+                // Keep wide headwear off the shoulder and elbow joints.
+                blend(i,2,1,(y-shoulder-.06f)/.035f);
             } else if (x>.075f && Math.abs(y-shoulder)<.11f) {
                 if (x<.15f) blend(i,arm,0,(x-.075f)/.075f);
                 else blend(i,arm,arm+1,(Math.abs(joints[(arm+1)*3])+.04f-x)/.08f);
@@ -96,9 +102,48 @@ final class StudioRig {
         fitLowerBody();
     }
 
+    private void detectSkirt() {
+        int across=0, lower=0, wide=0;
+        for (int i=0;i<vertices.length;i+=6) {
+            float y=vertices[i+1];
+            if (y<-.25f && y>-.42f) {
+                lower++;
+                if (Math.abs(vertices[i])<.018f) across++;
+                if (Math.abs(vertices[i])>.12f) wide++;
+            }
+        }
+        longSkirt=lower>40 && across*16>lower && wide*12>lower;
+    }
+
+    // A floor-length skirt hides the feet. Compare the upper torso silhouette
+    // to the neck, requiring a clear overhang on just one side.
+    private boolean torsoFacesBack() {
+        float chestMin=1,chestMax=-1,neckMin=1,neckMax=-1;
+        int chest=0,neck=0;
+        for (int i=0;i<vertices.length;i+=6) {
+            float y=vertices[i+1], z=vertices[i+2];
+            if (Math.abs(vertices[i])>.015f || Math.abs(z)>.16f) continue;
+            if (y>.22f && y<.29f) {
+                chestMin=Math.min(chestMin,z); chestMax=Math.max(chestMax,z); chest++;
+            } else if (y>.33f && y<.355f) {
+                neckMin=Math.min(neckMin,z); neckMax=Math.max(neckMax,z); neck++;
+            }
+        }
+        return chest>=20 && neck>=12 && neckMax-neckMin<.11f &&
+                neckMin-chestMin>.04f && neckMin-chestMin-(chestMax-neckMax)>.035f;
+    }
+
     // The gait solver bends knees toward +Z. Compare toe overhang on both
     // sides against the calves, ignoring trailing accessories and broad hems.
     private void faceForward() {
+        if (!(longSkirt?torsoFacesBack():feetFaceBack())) return;
+        // Rotate around Y before assigning left/right joints; preserve winding.
+        for (int i=0;i<vertices.length;i+=6) {
+            vertices[i]=-vertices[i]; vertices[i+2]=-vertices[i+2];
+        }
+    }
+
+    private boolean feetFaceBack() {
         float[] lo={1,1,1,1}, hi={-1,-1,-1,-1};
         int[] count=new int[4];
         for (int i=0;i<vertices.length;i+=6) {
@@ -110,29 +155,16 @@ final class StudioRig {
             lo[k]=Math.min(lo[k],z); hi[k]=Math.max(hi[k],z); count[k]++;
         }
         for (int k=0;k<2;k++) {
-            if (count[k]<8 || count[k+2]<8 || hi[k]-lo[k]>.18f) return;
+            if (count[k]<8 || count[k+2]<8 || hi[k]-lo[k]>.18f) return false;
             float back=lo[k+2]-lo[k], front=hi[k]-hi[k+2];
-            if (back-front<.02f) return;
+            if (back-front<.02f) return false;
         }
-        // Rotate around Y before assigning left/right joints; preserve winding.
-        for (int i=0;i<vertices.length;i+=6) {
-            vertices[i]=-vertices[i]; vertices[i+2]=-vertices[i+2];
-        }
+        return true;
     }
 
     // A continuous hem crossing the midline should not split with the legs.
     // Also migrate old auto-weighted previews in memory without rewriting the cache.
     private void fitLowerBody() {
-        int across=0, lower=0, wide=0;
-        for (int i=0;i<vertices.length;i+=6) {
-            float y=vertices[i+1];
-            if (y<-.25f && y>-.42f) {
-                lower++;
-                if (Math.abs(vertices[i])<.018f) across++;
-                if (Math.abs(vertices[i])>.12f) wide++;
-            }
-        }
-        longSkirt=lower>40 && across*16>lower && wide*12>lower;
         for (int i=0;i<vertices.length;i+=6) {
             float y=vertices[i+1];
             if (y>-.065f) continue;
