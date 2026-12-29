@@ -923,7 +923,11 @@ std::string PcPsSrc16(uint32_t tok, bool is_ps14, const bool def_used[16], const
 
 }  // namespace
 
-std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
+std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog, uint32_t* sampler_mask) {
+    // Collect actual fetches while translating, not by scanning arbitrary operand
+    // or comment words for TEX. Keep all stages on truncated/unsupported streams.
+    uint32_t sampled = 0;
+    if (sampler_mask) *sampler_mask = 0xFu;
     std::string s = Common();
     s += PsHelpers(k.alpha_test != 0);
     s += "min16float4 ps_cnd(min16float4 a, min16float4 b, min16float4 c) {\n"
@@ -952,6 +956,7 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
     uint32_t ver = prog.empty() ? 0xFFFF0101u : prog[0];
     bool is_ps14 = ((ver & 0xFFu) >= 4u);
     auto sample_stage = [&](int st, const std::string& uv2, const std::string& uvw3) -> std::string {
+        sampled |= 1u << st;
         const TexInfo& t = k.tex[st];
         if (t.kind == kTex2D && !t.shadow) {
             uint32_t bmask = ((t.flags & kTexBorderU) ? 1u : 0u) | ((t.flags & kTexBorderV) ? 2u : 0u);
@@ -981,7 +986,10 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog) {
     while (idx < prog.size()) {
         uint32_t op_tok = prog[idx++];
         uint32_t op = op_tok & 0xFFFFu;
-        if (op == 0xFFFFu) break;
+        if (op == 0xFFFFu) {
+            if (sampler_mask && ver >= 0xFFFF0101u && ver <= 0xFFFF0104u) *sampler_mask = sampled;
+            break;
+        }
         if (op == 0xFFFEu) { idx += (op_tok >> 16) & 0x7FFFu; continue; }
         if (op == 0 || op == 0xFFFDu) continue;  // NOP / PHASE
 

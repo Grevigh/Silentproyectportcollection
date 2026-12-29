@@ -148,6 +148,7 @@ struct PixelShader {
     uint32_t def[0xF0 / 4] = {};  // D3DPIXELSHADERDEF
     std::vector<uint32_t> pc_bytecode;  // PC D3D8 ps_1_1..ps_1_4 token stream (when non-empty)
     uint64_t pc_hash = 0;
+    uint32_t pc_sampler_mask = 0xFu;  // conservative until a complete PC shader translation
 };
 
 struct Viewport {

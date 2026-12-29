@@ -228,7 +228,8 @@ public:
                 }
             }
         }
-        SendState(s, false, snap_mask ? &snap_streams : nullptr, snap_mask);
+        const uint32_t samplers = s.ps ? s.ps->pc_sampler_mask : 0xFu;
+        SendState(s, false, snap_mask ? &snap_streams : nullptr, snap_mask, samplers);
         Cmd c{Op::Draw};
         c.a = prim;
         c.b = start;
@@ -238,8 +239,11 @@ public:
             c.data = Put(indices, size_t(count) * 2);
         }
         cur_->cmds.push_back(c);
-        for (uint32_t tex : s.textures) Use(tex);
-        for (uint32_t pal : s.palettes) Use(pal);
+        for (size_t i = 0; i < s.textures.size(); ++i) {
+            if (!(samplers & (1u << i))) continue;
+            Use(s.textures[i]);
+            Use(s.palettes[i]);
+        }
         for (size_t i = 0; i < s.streams.size(); ++i) {
             if (!(snap_mask & (1u << i))) Use(s.streams[i].vb);
         }
@@ -447,32 +451,38 @@ private:
         return c.at;
     }
 
-    // a field of the render thread's State, when it differs from what was sent
-    void Delta(const void* field, const void* value, size_t n) {
-        uint8_t* sent = reinterpret_cast<uint8_t*>(&sent_) + At(sent_, field);
-        if (Same(sent, static_cast<const uint8_t*>(value), n)) return;
-        std::memcpy(sent, value, n);
-        uint32_t head[2] = {uint32_t(At(sent_, field)), uint32_t(n)};
+    void WriteDelta(size_t off, const void* value, size_t n) {
+        std::memcpy(reinterpret_cast<uint8_t*>(&sent_) + off, value, n);
+        uint32_t head[2] = {uint32_t(off), uint32_t(n)};
         size_t at = cur_->bytes.size();
         cur_->bytes.resize(at + 8 + n);
         std::memcpy(cur_->bytes.data() + at, head, 8);
         std::memcpy(cur_->bytes.data() + at + 8, value, n);
     }
 
-    // the pieces of a range that changed, the last one shorter when the range ends inside it
+    void Delta(const void* field, const void* value, size_t n) {
+        if (!Same(static_cast<const uint8_t*>(field), static_cast<const uint8_t*>(value), n))
+            WriteDelta(At(sent_, field), value, n);
+    }
+
+    // Compare each block once. Adjacent dirty blocks (e.g. bone matrices)
+    // share one packet header and one memcpy on the render thread.
     void SendRange(const uint8_t* now, const Range& r) {
         const uint8_t* sent = reinterpret_cast<const uint8_t*>(&sent_);
-        size_t off = r.off;
-        size_t end = r.off + r.len;
+        size_t off = r.off, first = off;
+        const size_t end = r.off + r.len;
         for (; off + kPiece <= end; off += kPiece) {
-            if (!SamePiece(sent + off, now + off)) Delta(sent + off, now + off, kPiece);
+            if (!SamePiece(sent + off, now + off)) continue;
+            if (first < off) WriteDelta(first, now + first, off - first);
+            first = off + kPiece;
         }
-        if (off < end) Delta(sent + off, now + off, end - off);
+        if (off < end && !Same(sent + off, now + off, end - off)) off = end;
+        if (first < off) WriteDelta(first, now + first, off - first);
     }
 
     // what changed since the last command, in 64 byte pieces
     void SendState(const State& s, bool is_clear = false, const std::array<State::Stream, 16>* snap_streams = nullptr,
-                   uint32_t snap_mask = 0) {
+                   uint32_t snap_mask = 0, uint32_t samplers = 0xFu) {
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
         Cmd c{Op::State};
         size_t first = cur_->bytes.size();
@@ -485,11 +495,13 @@ private:
                 for (const Range& r : ff_ranges_) SendRange(now, r);
             }
         }
-        std::array<uint32_t, 4> textures;
-        for (size_t i = 0; i < 4; i++) textures[i] = Header(s.textures[i]);
+        std::array<uint32_t, 4> textures{}, palettes{};
+        for (size_t i = 0; i < textures.size(); i++) {
+            if (!(samplers & (1u << i))) continue;
+            textures[i] = Header(s.textures[i]);
+            palettes[i] = Header(s.palettes[i]);
+        }
         Delta(&sent_.textures, &textures, sizeof(textures));
-        std::array<uint32_t, 4> palettes;
-        for (size_t i = 0; i < 4; i++) palettes[i] = Header(s.palettes[i]);
         Delta(&sent_.palettes, &palettes, sizeof(palettes));
         auto streams = snap_streams ? *snap_streams : s.streams;
         for (size_t i = 0; i < streams.size(); ++i) {

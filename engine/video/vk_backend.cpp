@@ -800,6 +800,7 @@ struct DrawTextures {
     float wide[4] = {};
     bool blur[4] = {};
     bool small = false;  // a stage reads a target smaller than the frame
+    bool has_fmv = false;
     uint32_t active_mask = 0;
 };
 
@@ -971,15 +972,7 @@ float Flatten(const State& s, const Assembled& a, const DrawTextures& stages, bo
     }
 
     // Scan vertices for 2D/depth-off overlays, RT passes, or YUY2 FMV quads — NEVER flatten depth-tested 3D world meshes!
-    bool has_fmv_tex = false;
-    for (int ti = 0; ti < 4; ++ti) {
-        if (!s.textures[ti]) continue;
-        TextureDesc td;
-        if (Describe(s.textures[ti], td) && (td.format == 0x24 || td.format == 0x25)) {
-            has_fmv_tex = true;
-            break;
-        }
-    }
+    const bool has_fmv_tex = stages.has_fmv;
     if (has_fmv_tex || any_rt || is_2d_pipe || z_off) {
         const VertexElement& e = a.elements[0];
         const VertexBuffer& vb = a.buffers[e.buffer];
@@ -1088,20 +1081,14 @@ float Flatten(const State& s, const Assembled& a, const DrawTextures& stages, bo
             if (full_x) {
                 // Solid/gradient full-screen fades, transitions, and cinema letterbox bars
                 if (!tex_used) return 1.0f;
-                // Check all 4 texture stages for YUY2/UYVY FMV cutscenes or small solid/noise fade textures
-                bool is_fmv = has_fmv_tex;
-                bool is_tiny_solid_or_noise = false;
-                for (int ti = 0; ti < 4; ++ti) {
-                    if (!s.textures[ti]) continue;
-                    TextureDesc td;
-                    if (Describe(s.textures[ti], td)) {
-                        if (td.width <= 64 && td.height <= 64) is_tiny_solid_or_noise = true;
-                    }
-                }
-                if (is_fmv) return 1.0f;
+                if (has_fmv_tex) return 1.0f;
                 if (any_rt && cinema_y) return 1.0f;
                 if (blend_on && cinema_y && (low_z || full_y)) return 1.0f;
-                if (full_y && is_tiny_solid_or_noise) return 1.0f;
+                if (full_y) {
+                    for (int ti = 0; ti < 4; ++ti) {
+                        if (stages.tex_w[ti] && stages.tex_w[ti] <= 64 && stages.tex_h[ti] <= 64) return 1.0f;
+                    }
+                }
             }
             if (any_rt) {
                 LOG_FIRST(16, "flatten-rt-kept: prog=%d insns=%u pre=%d ortho=%d vc=%u x=[%.2f..%.2f] y=[%.2f..%.2f] zen=%u zw=%u zf=0x%x",
@@ -1881,10 +1868,9 @@ private:
         uint32_t gen = 0;
     };
     std::array<VbCacheSlot, 256> vb_cache_{};
-    std::array<VbCacheSlot, 256> ib_cache_{};
     uint32_t vb_cache_gen_ = 1;
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
-    // Cross-frame persistent GPU static geometry buffer for PC Direct3D 8 D3DPOOL_MANAGED VBs/IBs:
+    // Cross-frame persistent GPU static geometry buffer for PC Direct3D 8 D3DPOOL_MANAGED VBs:
     // promotes unchanged static room/character geometry after 2 frames so Draw() binds directly with zero memcpy!
     static constexpr VkDeviceSize kStaticGeoSize = 32ull << 20;
     struct StaticGeoEntry {
@@ -1923,7 +1909,7 @@ private:
             return true;
         }
         // Many permanent entries can keep this map above the threshold. Scanning
-        // it for every new VB/IB in a busy room costs O(entries * new slices).
+        // it for every new VB in a busy room costs O(entries * new slices).
         if (static_geo_map_.size() >= 2048u && static_geo_pruned_frame_ != presents_ + 1 &&
             static_geo_map_.find(src) == static_geo_map_.end()) {
             static_geo_pruned_frame_ = presents_ + 1;
@@ -2741,7 +2727,6 @@ void VulkanBackend::Begin() {
     dummy_vsc_valid_ = false;
     if (++vb_cache_gen_ == 0) {
         vb_cache_.fill({});
-        ib_cache_.fill({});
         vb_cache_gen_ = 1;
     }
     pass_wrote_attachments_ = false;
@@ -4242,6 +4227,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return VK_NULL_HANDLE;
     stages.tex_w[stage] = d.width;
     stages.tex_h[stage] = d.height;
+    stages.has_fmv |= d.format == 0x24 || d.format == 0x25;
     const FormatInfo& fi = Format(d.format);
     info.kind = TextureKind(d);
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
@@ -4272,9 +4258,9 @@ bool VulkanBackend::BindStageTextures(const State& s, DrawTextures& stages) {
     uint32_t active = 0;
     if (s.ps) {
         if (!s.ps->pc_bytecode.empty()) {
-            for (int i = 0; i < 4; i++) {
-                if (s.textures[size_t(i)]) active |= (1u << i);
-            }
+            // A stale binding may be a render target. Resolving it can end the
+            // current tile pass or trigger a feedback copy for an unused stage.
+            active = s.ps->pc_sampler_mask;
         } else {
             uint32_t modes = s.rs[kRsPsTextureModes];
             for (int i = 0; i < 4; i++) {
@@ -4559,32 +4545,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     Alloc ib{};
     if (a.index_count) {
-        uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
-        const uint8_t* isrc = static_cast<const uint8_t*>(a.index_src);
-        bool ib_temp = !a.indices.empty() && isrc == reinterpret_cast<const uint8_t*>(a.indices.data());
-#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
-        if (!ib_temp && LookupOrCacheStaticGeo(isrc, ibytes, ib.buf, ib.off)) {
-            // Static index buffer bound directly from persistent GPU pool (zero per-frame memcpy!)
-        } else
-#endif
-        if (!ib_temp && isrc && ibytes >= 32 && ibytes <= kUploadSize / 4) {
-            uint64_t head = 0, tail = 0;
-            std::memcpy(&head, isrc, 8);
-            std::memcpy(&tail, isrc + ibytes - 8, 8);
-            size_t slot_idx = ((reinterpret_cast<uintptr_t>(isrc) >> 4) ^ (ibytes >> 2)) & 255u;
-            VbCacheSlot& cs = ib_cache_[slot_idx];
-            if (cs.gen == vb_cache_gen_ && cs.src == isrc && cs.bytes == ibytes && cs.head == head && cs.tail == tail) {
-                ib.buf = cs.buf;
-                ib.off = cs.off;
-            } else {
-                ib = Upload(ibytes, 4);
-                std::memcpy(ib.cpu, isrc, ibytes);
-                cs = {isrc, ibytes, head, tail, ib.buf, ib.off, vb_cache_gen_};
-            }
-        } else {
-            ib = Upload(ibytes, 4);
-            std::memcpy(ib.cpu, a.index_src, ibytes);
-        }
+        // The queue snapshots indices into recycled Batch::bytes. Neither that
+        // address nor Assemble's scratch list identifies a persistent guest IB.
+        const VkDeviceSize ibytes = VkDeviceSize(a.index_count) * (a.index16 ? 2 : 4);
+        ib = Upload(ibytes, 4);
+        if (!ib.cpu) return;
+        std::memcpy(ib.cpu, a.index_src, ibytes);
     }
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
     bool clamp = false;

@@ -2403,8 +2403,6 @@ WIN32_STDCALL(Dev_CreatePixelShader, 3) {
         if (p[i] == 0x0000FFFFu) break;  // D3DPS_END
     }
     ps->pc_hash = gpu::Hash(ps->pc_bytecode.data(), ps->pc_bytecode.size() * 4) | 1ull;
-    g_pshaders[ps->handle] = ps;
-    W32(out_h, ps->handle);
     if (!ps->pc_bytecode.empty()) {
         // Pre-warm the common 2D-texture variant (and stage-3 cubemap flashlight variant if used)
         // in the background during loading so first gameplay draw doesn't stall glslang.
@@ -2413,21 +2411,16 @@ WIN32_STDCALL(Dev_CreatePixelShader, 3) {
             pk.programmable = 1;
             pk.pc_ps_hash = ps->pc_hash;
             for (int i = 0; i < 4; ++i) pk.tex[i].kind = (i == 3 && stage3_cube) ? gpu::kTexCube : gpu::kTex2D;
-            std::string src = gpu::PcPixelHlsl(pk, ps->pc_bytecode);
+            std::string src = gpu::PcPixelHlsl(pk, ps->pc_bytecode, stage3_cube ? nullptr : &ps->pc_sampler_mask);
             uint64_t seed = gpu::Hash("main", 4, 2);
             uint64_t hash = gpu::Hash(src.data(), src.size(), seed);
             br::shader::PrecompileAsync(std::move(src), "main", br::shader::Stage::Pixel, hash);
         };
         prewarm_ps(false);
-        bool uses_t3 = false;
-        for (size_t i = 1; i + 1 < ps->pc_bytecode.size(); ++i) {
-            if ((ps->pc_bytecode[i] & 0xFFFFu) == 66u && (ps->pc_bytecode[i + 1] & 3u) == 3u) {
-                uses_t3 = true;
-                break;
-            }
-        }
-        if (uses_t3) prewarm_ps(true);
+        if (ps->pc_sampler_mask & (1u << 3)) prewarm_ps(true);
     }
+    g_pshaders[ps->handle] = ps;
+    W32(out_h, ps->handle);
     static uint32_t s_ps_logs = 0;
     if (++s_ps_logs <= 8) {
         LOGI("win32/d3d8: CreatePixelShader -> %u (ver=0x%08X tokens=%zu)",
