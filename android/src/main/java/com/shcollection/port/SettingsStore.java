@@ -27,7 +27,7 @@ public final class SettingsStore {
     public int anisotropy = 2;          // 0, 2, 4, 8, 16
     public int postFilter = 0;          // 0=Off, 1=Sharpen, 2=Vivid, 3=CRT, 4=FSR 1.0
     public boolean fxaa = false;
-    public int shadowQuality = 0;       // 0=High (Native), 1=Low (Half-Res), 2=Off
+    public int shadowQuality = 2;       // SH3 native Realtime Shadow: 2=Off (default), 0=On
     public int postFxQuality = 0;       // 0=High (Native), 1=Low (Half-Res DOF/Blur), 2=Fast (Fog untouched)
     public boolean filmGrain = false;    // SH2/SH3 native Film Grain / Noise Filter (Off saves CPU upload + GPU pass)
     public boolean cameraFollow = true;
@@ -99,7 +99,7 @@ public final class SettingsStore {
             anisotropy = 2;
             postFilter = 0;
             fxaa = false;
-            shadowQuality = 0;
+            shadowQuality = 2;
             postFxQuality = 0;
             filmGrain = false;
         } else if (preset == PRESET_HIGH_END) {
@@ -110,7 +110,7 @@ public final class SettingsStore {
             anisotropy = 8;
             postFilter = 0;
             fxaa = true;
-            shadowQuality = 0;
+            shadowQuality = 2;
             postFxQuality = 0;
             filmGrain = false;
         }
@@ -128,7 +128,7 @@ public final class SettingsStore {
         s.anisotropy = p.getInt("anisotropy", 2);
         s.postFilter = p.getInt("postFilter", 0);
         s.fxaa = p.getBoolean("fxaa", false);
-        s.shadowQuality = Math.max(0, Math.min(2, p.getInt("shadowQuality", 0)));
+        s.shadowQuality = Math.max(0, Math.min(2, p.getInt("shadowQuality", 2)));
         s.postFxQuality = 0;
         s.filmGrain = p.getBoolean("filmGrain", false);
         s.cameraFollow = p.getBoolean("cameraFollow", true);
