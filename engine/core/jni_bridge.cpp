@@ -15,9 +15,6 @@
 #include "core/log.h"
 #include "core/logger.h"
 #include "core/storage.h"
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-#include "core/save_anywhere.h"
-#endif
 #include "input/pad_hub.h"
 
 namespace br::jni {
@@ -119,12 +116,6 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeSetTouchPad
     br::pad::SetTouchState(uint32_t(buttons), uint32_t(analogMask),
                            int16_t(lx), int16_t(ly), int16_t(rx), int16_t(ry));
 }
-
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-JNIEXPORT jboolean JNICALL Java_com_shcollection_port_NativeEngine_nativeRequestSlotMenu(JNIEnv*, jclass, jboolean load) {
-    return br::save::Request(load == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
-}
-#endif
 
 JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeSetOverlayOpen(
     JNIEnv*, jclass, jboolean open) {

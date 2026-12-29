@@ -42,7 +42,6 @@ public class ConsoleOverlayMenu extends FrameLayout {
     public static final int TAB_SYSTEM = 4;
     public static final int TAB_LOGS = 5;
 
-    private static final int TAB_SAVE = 6;
     private final String[] tabs;
     private final HorizontalScrollView tabScroll;
 
@@ -88,10 +87,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
         super(ctx);
         this.settings = settings;
         this.inGame = inGame;
-        String game = ProjectStorage.getActiveGame();
-        boolean slots = inGame && ProjectStorage.GAME_SH3.equals(game);
-        tabs = slots ? new String[]{"PERFORMANCE", "CAMERA", "CONTROLS", "AUDIO", "SYSTEM", "LOGS", "SAVE"}
-                     : new String[]{"PERFORMANCE", "CAMERA", "CONTROLS", "AUDIO", "SYSTEM", "LOGS"};
+        tabs = new String[]{"PERFORMANCE", "CAMERA", "CONTROLS", "AUDIO", "SYSTEM", "LOGS"};
         this.embedded = embedded;
         this.callbacks = callbacks;
 
@@ -294,14 +290,6 @@ public class ConsoleOverlayMenu extends FrameLayout {
         if (callbacks != null) callbacks.onSettingsChanged(settings);
     }
 
-    private void requestSlotMenu(boolean load) {
-        if (NativeEngine.nativeRequestSlotMenu(load)) {
-            if (callbacks != null) callbacks.onCloseOverlay();
-        } else {
-            Toast.makeText(getContext(), "Return to gameplay and try again", Toast.LENGTH_SHORT).show();
-        }
-    }
-
     private void rebuildTabContent() {
         listContainer.removeAllViews();
         rows.clear();
@@ -436,10 +424,6 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 settings.audioLatency = (settings.audioLatency + (dir == 0 ? 1 : dir) + latNames.length) % latNames.length;
             });
 
-        } else if (currentTab == TAB_SAVE) {
-            addActionRow("Save Anywhere", "SAVE", () -> requestSlotMenu(false));
-            addActionRow("Load Game", "LOAD", () -> requestSlotMenu(true));
-            addInfoRow("Load Game", "Unsaved progress may be lost");
 
         } else if (currentTab == TAB_SYSTEM) {
             addToggleRow("FPS & Speed HUD", () -> settings.showFpsHud, v -> settings.showFpsHud = v);
