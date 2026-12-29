@@ -487,6 +487,12 @@ X86_FUNC(sub_000F2600) {
     Vec3 r_dir = Normalize(Cross(world_up, f_dir));
     Vec3 u_dir = Normalize(Cross(f_dir, r_dir));
 
+    // IMPORTANT: let the native commit run FIRST — sub_000F2600 calls sub_00027AD0
+    // which copies 0x00F9BEF4 -> 0x00F9BF34 and would overwrite our OTS matrix if
+    // we wrote it before calling the original function (leaving the native camera
+    // active with touch-swipe disabled, i.e. camera stuck facing walls in Otherworld).
+    __imp__sub_000F2600(ctx, base);
+
     // Write 4x4 row-major world matrix directly into 0x00F9BF34
     WriteF32(kCamWorldMatAddr + 0x00, r_dir.x); WriteF32(kCamWorldMatAddr + 0x04, r_dir.y);
     WriteF32(kCamWorldMatAddr + 0x08, r_dir.z); WriteF32(kCamWorldMatAddr + 0x0C, 0.0f);
@@ -504,8 +510,6 @@ X86_FUNC(sub_000F2600) {
     if (cfg.camera_fov == 0 && mem::IsCommitted(kCamFovAddr)) {
         WriteF32(kCamFovAddr, 50.0f * kDegToRad);
     }
-
-    __imp__sub_000F2600(ctx, base);
 }
 
 // The task dispatcher can run this callback during load, before FCC40
