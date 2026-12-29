@@ -48,6 +48,13 @@ a 512 x 512 PNG without cropping, rotating, adding text or rendering a person.
 
 3. Cek ukuran persis: Map 1–2 **512 × 512**, Map 3 **512 × 1024**, Map 4 **256 × 256**. Jika garis jahitan bergeser, mulai lagi dari PNG asli. Pilih **PNG textures → map yang sama → Import PNG** dan buka ulang SH3. Untuk membatalkan, pilih **Restore this map**.
 
+### Pakaian PC dan Xbox
+
+- **SH3 → MODS → Edit → PNG textures**: Map 2 (512 × 512) adalah rompi putih. Warnai bagian atas; tangan dan mata juga ada di bawahnya. Map 1 memuat tudung, Map 3 rok dan sepatu. Untuk kostum lain pilih nama kostum, impor PNG 512 × 512 lalu kenakan kostum yang sesuai di game. Setiap impor mengganti kedua salinan tekstur pakaian. Alur ekspor/edit/impor mengikuti [SH3X](https://github.com/316austin316/Silent-Hill-3-Modding).
+- **SH3 → MODS → Edit → Import PC mod**: ekstrak `chrpl.arc` dari mod PC lebih dulu. Harus cocok dengan ukuran dan tabel direktori arsip retail (164.846.492 byte). Salinan privat ini diprioritaskan di atas GLB dan PNG. **Remove PC mod** mengembalikan konfigurasi sebelumnya. Ini tidak memasang DLL atau patch EXE.
+- **SH2 → MODS → Edit → PNG clothing**: jaket dan tangan James, PNG 512 × 512. Lepas GLB untuk melihat kostum asli. **SH4 → MODS → Edit → PNG clothing**: baju Henry 256 × 256 dan lengan 256 × 128, masing-masing dikonversi ke palet Xbox 256 warna. Format Henry mengacu pada [dokumentasi plugin SH4 Xbox](https://github.com/Sparagas/Silent-Hill/blob/main/Noesis%20-%20Python%20Plugins/tex_sh4_textures.py).
+- Buka ulang game setelah mengimpor. Tidak perlu **Apply** untuk PNG. Untuk membatalkan, pilih slot yang sama dan pulihkan tekstur asli. ISO dan arsip game asli tidak ditulis ulang.
+
 ## English
 
 Select SH3 (Heather) or SH2 (James) in the launcher. In **MODS → Edit → AI mod guide**, describe the character and copy the prompt into an external 3D tool. Download an uncompressed, textured GLB. Import one self-contained GLB or compatible binary VRM directly or in a ZIP (48 MiB unpacked, up to 64 entries). The selected game sets the target. Rig fitting runs locally.

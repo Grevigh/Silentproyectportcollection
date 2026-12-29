@@ -20,8 +20,7 @@ template<class T> inline void put(Bytes& b,size_t at,T value) {
 
 // Opaque BC3 atlas, linear 4x4 blocks. Pick the extrema along the channel
 // with the largest range and fit each pixel to the closest palette colour.
-inline void encode(const Bytes& src,size_t start,Bytes& mdl) {
-    size_t dst=0xf8e00;
+inline void encode(const Bytes& src,size_t start,Bytes& mdl,size_t dst=0xf8e00) {
     for (int y=0;y<512;y+=4) for (int x=0;x<512;x+=4) {
         int rgb[16][3], lo[3]={}, hi[3]={};
         for (int i=0;i<16;i++) for (int c=0;c<3;c++) {
@@ -95,6 +94,32 @@ inline bool convert(Bytes& mdl,const Bytes& src) {
     }
     encode(src,indices+ni*2,mdl);
     return true;
+}
+
+inline void Jacket(const kernel::Disc& disc,const kernel::Disc::Entry& entry,uint64_t pos,void* out,uint32_t len) {
+    // Retail James models all end in the same opaque 512x512 BC3 jacket.
+    const char* path=nullptr;
+    switch (entry.size) {
+        case 1447792: path="data\\chr\\jms\\hhh_jms.mdl"; break;
+        case 1527536: path="data\\chr\\jms\\hhl_jms.mdl"; break;
+        case 1543856: path="data\\chr\\jms\\hll_jms.mdl"; break;
+        case 1457008: path="data\\chr\\jms\\lll_jms.mdl"; break;
+        default: return;
+    }
+    const uint64_t at=entry.size-0x40010u;
+    uint64_t start=std::max(pos,at),end=std::min(pos+len,at+0x40000u);
+    if (start>=end || disc.Find(path)!=&entry) return;
+    static const Bytes jacket=[]() -> Bytes {
+        std::ifstream file(storage::Paths().internal_dir/"sh2-jacket.bgra",std::ios::binary|std::ios::ate);
+        if (!file || file.tellg()!=0x100000) return {};
+        Bytes pixels(0x100000),texture(0x40000);
+        file.seekg(0);
+        if (!file.read(reinterpret_cast<char*>(pixels.data()),pixels.size())) return {};
+        encode(pixels,0,texture,0);
+        LOGI("studio: James jacket override ready");
+        return texture;
+    }();
+    if (!jacket.empty()) std::memcpy(static_cast<uint8_t*>(out)+(start-pos),jacket.data()+(start-at),end-start);
 }
 
 inline bool Read(const kernel::Disc& disc,const kernel::Disc::Entry& entry,uint64_t pos,void* out,uint32_t len) {

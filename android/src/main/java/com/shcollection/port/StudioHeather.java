@@ -16,20 +16,49 @@ final class StudioHeather {
     }
 
     static final int[] WIDTH={512,512,512,256}, HEIGHT={512,512,1024,256};
+    static final String[] MAPS={"Face & hood","White vest","Skirt & boots","Hair"};
+    // Slot 1 remains the default vest. Extra slots use the same second map
+    // in the other PC costumes, each present twice in the retail archive.
+    static final int[] OUTFITS={48,49,50,55,56,57,58,59,60,62,64,66,73};
+    static final String[] LABELS={"Bloody vest","Red shirt","Transform","Dragon","Green shirt","Yellow shirt",
+            "Purple shirt","White print","Patterned top","White shirt","Dark shirt","SH3 shirt","Orange shirt"};
+    static int map(int slot) { return slot<4?slot:1; }
+    static String label(int slot) { return slot<4?MAPS[slot]:OUTFITS[slot-4]+" · "+LABELS[slot-4]; }
+    static int entry(int slot) { return slot<4?47:OUTFITS[slot-4]; }
+    static final int ARCHIVE_SIZE=164846492;
     private static final int[] TEXTURE={0x80,0x100100,0x200180,0x400200};
 
     static byte[] original(File archive,int slot) throws IOException {
         try (RandomAccessFile f=new RandomAccessFile(archive,"r")) {
             ByteBuffer dir=read(f,0,1280);
-            check(dir.getInt(0)==0x20030507 && dir.getInt(4)==77 && f.length()==164846492);
+            check(dir.getInt(0)==0x20030507 && dir.getInt(4)==77 && f.length()==ARCHIVE_SIZE);
+            int entry=entry(slot);
+            slot=map(slot);
             int w=WIDTH[slot], h=HEIGHT[slot], length=w*h*4;
-            int at=dir.getInt(16+47*16), size=dir.getInt(24+47*16);
-            check(at==0xf9299c && size==0x502070 && read(f,at+12,4).getInt()==size-0x440200);
+            int at=dir.getInt(16+entry*16), size=dir.getInt(24+entry*16);
+            check(at>=1280 && size>=0x440200 && (long)at+size<=f.length() && read(f,at+12,4).getInt()==size-0x440200);
             int offset=at+size-0x440200+TEXTURE[slot], header=slot==0?96:128;
             ByteBuffer info=read(f,offset-header,32);
             check(info.getInt(8)==(w | h<<16) && info.getInt(16)==length && info.getInt(20)==length+header);
             return read(f,offset,length).array();
         }
+    }
+
+    // Only accept drop-in PC archives with the retail directory layout.
+    static void installArchive(File original,InputStream source,File target) throws IOException {
+        File tmp=File.createTempFile("chrpl-",".tmp",target.getParentFile());
+        try {
+            try (FileOutputStream out=new FileOutputStream(tmp)) {
+                check(StudioPackage.copy(new BufferedInputStream(source),out,ARCHIVE_SIZE)==ARCHIVE_SIZE);
+            }
+            try (RandomAccessFile retail=new RandomAccessFile(original,"r"); RandomAccessFile mod=new RandomAccessFile(tmp,"r")) {
+                int directory=16+77*16;
+                ByteBuffer header=read(retail,0,directory);
+                check(retail.length()==ARCHIVE_SIZE && header.getInt(0)==0x20030507 && header.getInt(4)==77);
+                check(header.equals(read(mod,0,directory)));
+            }
+            check(!Thread.currentThread().isInterrupted() && tmp.renameTo(target));
+        } finally { tmp.delete(); }
     }
 
     // Area-weighted surface normals in GLB space. Accumulate before reducing

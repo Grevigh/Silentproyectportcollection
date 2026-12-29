@@ -9,6 +9,8 @@
 #include "kernel/disc.h"
 #ifdef SH_GAME_SH2
 #include "games/sh2/james_overlay.h"
+#elif defined(SH_GAME_SH4)
+#include "games/sh4/henry_overlay.h"
 #endif
 #include "kernel/kernel.h"
 #include "kernel/exports.h"
@@ -507,6 +509,11 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
         size_t done = f->entry ? MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk)
                       : write  ? std::fwrite(HostPtr(at), 1, chunk, f->fp)
                                : std::fread(HostPtr(at), 1, chunk, f->fp);
+#ifdef SH_GAME_SH2
+        if (f->entry && done) br::james::Jacket(*MountedDisc(),*f->entry,pos+n,HostPtr(at),uint32_t(done));
+#elif defined(SH_GAME_SH4)
+        if (f->entry && done) br::henry::Shirt(*MountedDisc(),*f->entry,pos+n,HostPtr(at),uint32_t(done));
+#endif
         n += uint32_t(done);
         if (done < chunk) break;
     }

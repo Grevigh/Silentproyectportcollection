@@ -680,7 +680,20 @@ WIN32_STDCALL(CreateFileA, 7) {
             mode = "rb+";
         }
     }
-    FILE* fp = std::fopen(host.c_str(), mode);
+    FILE* fp = nullptr;
+#ifdef SH_GAME_SH3_PC
+    // Keep the resolved path on the handle so mapped reads use the same
+    // archive and skip the stock-layout mesh and PNG overlays.
+    if (!write && host.ends_with("/chrpl.arc")) {
+        auto mod = br::storage::Paths().internal_dir / "sh3-player.arc";
+        std::error_code ec;
+        if (fs::file_size(mod, ec) == 164846492 && (fp = std::fopen(mod.c_str(), "rb"))) {
+            host = mod.string();
+            LOG_FIRST(1, "studio: SH3 PC chrpl.arc mod active");
+        }
+    }
+#endif
+    if (!fp) fp = std::fopen(host.c_str(), mode);
     if (!fp) {
         tl_last_err = 2u;  // ERROR_FILE_NOT_FOUND
         if (g_file_open_logs.fetch_add(1, std::memory_order_relaxed) < 64u) {

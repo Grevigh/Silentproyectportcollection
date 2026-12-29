@@ -19,7 +19,9 @@ public final class ModStudioActivity extends Activity {
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private GLSurfaceView surface;
     private TextView status, picker, empty;
-    private File cache, source;
+    private File cache, source, pcArchive;
+    private TextView pcButton;
+    private static final int PC_ARCHIVE=30, PNG_EXPORT=100, PNG_IMPORT=200;
     private boolean heather, james;
     private TextView apply, export, reset, textures;
     private StudioBrush brush;
@@ -100,6 +102,7 @@ public final class ModStudioActivity extends Activity {
         String game=getIntent().getStringExtra("game");
         if (!"sh2".equals(game) && !"sh3".equals(game) && !"sh4".equals(game)) { finish(); return; }
         heather="sh3".equals(game);
+        pcArchive=new File(getFilesDir(),"sh3-player.arc");
         james="sh2".equals(game);
         cache=new File(getFilesDir(),james?"sh2-james.mod":heather?"sh3-heather.mod":game+"-studio.rig");
         source=new File(getFilesDir(),game+"-studio.glb");
@@ -143,7 +146,12 @@ public final class ModStudioActivity extends Activity {
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1));
         apply=label(main,(heather || james)?"Apply":"Enable in-game mesh test",v->saveRig());
         reset=label(main,(heather || james)?"Restore original":"Disable mesh test",v->{
-            status.setText(!cache.exists() || cache.delete()?"Original mesh · next launch":"Cannot disable test");
+            if (heather && pcArchive.exists()) {
+                boolean removed=pcArchive.delete();
+                if (removed && source.isFile()) { load(null); return; }
+                status.setText(removed?"PC mod removed · previous mods resume on restart":"Cannot remove PC mod");
+            }
+            else status.setText(!cache.exists() || cache.delete()?"Original mesh · next launch":"Cannot restore mesh");
             controls(true);
         });
         editButton=label(box,"Edit",v->{
@@ -156,6 +164,12 @@ public final class ModStudioActivity extends Activity {
         if (heather || james) label(advanced,"AI mod guide",v->aiGuide());
         if (heather) rigButton=label(advanced,"Joints & weights",v->openRig());
         if (heather) textures=label(advanced,"PNG textures",v->textureMenu());
+        else textures=label(advanced,"PNG clothing",v->clothingMenu());
+        if (heather) pcButton=label(advanced,"Import PC mod · chrpl.arc",v->
+                new android.app.AlertDialog.Builder(this).setTitle("PC player archive")
+                        .setMessage("Choose an extracted chrpl.arc with the original PC layout. Uses 158 MiB. Overrides GLB and PNG mods until removed.")
+                        .setNegativeButton("Cancel",null).setPositiveButton("Choose file",(d,i)->startActivityForResult(
+                                new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),PC_ARCHIVE)).show());
         choices(advanced,true,"Studio","Clay","Metal","Unlit");
         choices(advanced,false,"T-Pose","Idle","Walk","Run");
         LinearLayout tools=row(advanced);
@@ -172,7 +186,8 @@ public final class ModStudioActivity extends Activity {
         editor=column(box); editor.setVisibility(View.GONE);
         if (heather) buildRigControls();
         controls(true); setContentView(root);
-        if (source.isFile() || (!heather && !james && cache.isFile())) load(null);
+        if (heather && pcArchive.isFile()) status.setText("PC mod active · chrpl.arc");
+        else if (source.isFile() || (!heather && !james && cache.isFile())) load(null);
     }
 
     private LinearLayout column(LinearLayout parent) {
@@ -298,18 +313,24 @@ public final class ModStudioActivity extends Activity {
 
     private void controls(boolean ready) {
         this.ready=ready;
+        boolean pc=heather && pcArchive.isFile();
         if (rigButton!=null) {
             rigButton.setEnabled(ready && brush.edit!=null); rigButton.setAlpha(rigButton.isEnabled()?1:.45f);
             finishRig.setEnabled(ready); brush.setEnabled(ready);
             enableChildren(editor,ready);
         }
-        picker.setEnabled(ready);
+        picker.setEnabled(ready && !pc);
+        empty.setText(pc?"PC mod · in-game preview":"No model loaded");
         empty.setVisibility(ready && preview.model==null?View.VISIBLE:View.GONE);
-        style(picker,preview.model==null);
-        style(apply,preview.model!=null);
-        if (textures!=null) { textures.setEnabled(ready); textures.setAlpha(ready?1f:.45f); }
-        apply.setEnabled(ready && preview.model!=null);
-        reset.setEnabled(ready && cache.exists());
+        style(picker,!pc && preview.model==null);
+        style(apply,!pc && preview.model!=null);
+        textures.setEnabled(ready && !pc); textures.setAlpha(textures.isEnabled()?1f:.45f);
+        if (heather) {
+            pcButton.setEnabled(ready);
+            reset.setText(pc?"Remove PC mod":"Restore original");
+        }
+        apply.setEnabled(ready && !pc && preview.model!=null);
+        reset.setEnabled(ready && (pc || cache.exists()));
         export.setEnabled(ready && source.isFile());
         for (TextView v:new TextView[]{picker,apply,reset,export}) v.setAlpha(v.isEnabled()?1f:.45f);
     }
@@ -359,14 +380,29 @@ public final class ModStudioActivity extends Activity {
     }
 
     private File textureFile(int slot) {
+        if (!heather) return new File(getFilesDir(),james?"sh2-jacket.bgra":"sh4-shirt-"+slot+".p8");
         return new File(getFilesDir(),"sh3-heather-"+slot+".bgra");
     }
 
+    private void clothingMenu() {
+        String[] names=james?new String[]{"Jacket & hands · 512 × 512"}:
+                new String[]{"Shirt · 256 × 256","Sleeves · 256 × 128"};
+        new android.app.AlertDialog.Builder(this).setTitle("Original clothing").setItems(names,(d,slot)->{
+            File file=textureFile(slot);
+            String[] actions=file.isFile()?new String[]{"Import PNG","Restore original"}:new String[]{"Import PNG"};
+            new android.app.AlertDialog.Builder(this).setTitle(names[slot]).setItems(actions,(menu,i)->{
+                if (i==1) status.setText(file.delete()?"Restored · restart game":"Cannot restore clothing");
+                else startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("image/png"),PNG_IMPORT+slot);
+            }).show();
+        }).show();
+    }
+
     private void textureMenu() {
-        String[] names=new String[4];
-        for (int i=0;i<names.length;i++) names[i]="Map "+(i+1)+"   ·   "+StudioHeather.WIDTH[i]+" × "+
-                StudioHeather.HEIGHT[i]+(textureFile(i).isFile()?"   ·   Custom":"");
-        new android.app.AlertDialog.Builder(this).setTitle("Original Heather · textures")
+        String[] names=new String[4+StudioHeather.OUTFITS.length];
+        for (int i=0;i<names.length;i++) names[i]=(i<4?"Map "+(i+1)+" · ":"")+StudioHeather.label(i)+
+                (textureFile(i).isFile()?" · Custom":"");
+        new android.app.AlertDialog.Builder(this).setTitle("Heather · PC textures")
                 .setItems(names,(dialog,slot)->{
                     File file=textureFile(slot);
                     String[] actions=file.isFile()?new String[]{"Export original PNG","Import PNG","Restore this map"}:
@@ -375,8 +411,8 @@ public final class ModStudioActivity extends Activity {
                         if (action==2) { status.setText(file.delete()?"Map restored · restart SH3":"Cannot restore map"); return; }
                         Intent intent=new Intent(action==0?Intent.ACTION_CREATE_DOCUMENT:Intent.ACTION_OPEN_DOCUMENT)
                                 .addCategory(Intent.CATEGORY_OPENABLE).setType("image/png");
-                        if (action==0) intent.putExtra(Intent.EXTRA_TITLE,"Heather-"+(slot+1)+".png");
-                        startActivityForResult(intent,10+slot+4*action);
+                        if (action==0) intent.putExtra(Intent.EXTRA_TITLE,"Heather-"+StudioHeather.entry(slot)+"-Map-"+(StudioHeather.map(slot)+1)+".png");
+                        startActivityForResult(intent,(action==0?PNG_EXPORT:PNG_IMPORT)+slot);
                     }).show();
                 }).show();
     }
@@ -384,12 +420,17 @@ public final class ModStudioActivity extends Activity {
     private void textureDocument(int slot,boolean importing,Uri uri) {
         controls(false); status.setText(importing?"Reading PNG…":"Exporting original map…");
         worker.execute(()->{
-            int w=StudioHeather.WIDTH[slot], h=StudioHeather.HEIGHT[slot];
+            int map=StudioHeather.map(slot);
+            int w=heather?StudioHeather.WIDTH[map]:james?512:256;
+            int h=heather?StudioHeather.HEIGHT[map]:james?512:slot==0?256:128;
             android.graphics.Bitmap bitmap=null;
             try {
-                File exe=ProjectStorage.findSh3PcExe(this);
-                if (exe==null) throw new IOException();
-                byte[] bytes=StudioHeather.original(new File(exe.getParentFile(),"data/chrpl.arc"),slot);
+                byte[] bytes;
+                if (heather) {
+                    File exe=ProjectStorage.findSh3PcExe(this);
+                    if (exe==null) throw new IOException();
+                    bytes=StudioHeather.original(new File(exe.getParentFile(),"data/chrpl.arc"),slot);
+                } else bytes=new byte[w*h*4];
                 java.nio.IntBuffer pixels=java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asIntBuffer();
                 int[] colors=new int[w*h];
                 if (importing) {
@@ -409,10 +450,13 @@ public final class ModStudioActivity extends Activity {
                     pixels.put(colors);
                     File tmp=File.createTempFile("map-",".tmp",getFilesDir());
                     try {
-                        try (FileOutputStream out=new FileOutputStream(tmp)) { out.write(bytes); }
+                        try (FileOutputStream out=new FileOutputStream(tmp)) {
+                            if (heather || james) out.write(bytes);
+                            else StudioClothing.writeShirt(colors,h,out);
+                        }
                         if (!tmp.renameTo(textureFile(slot))) throw new IOException();
                     } finally { tmp.delete(); }
-                    done(cache.exists()?"Map saved · Restore Original to use it instead of GLB":"Map installed · restart SH3");
+                    done(heather && slot>=4?"Restart SH3 and equip the matching costume":cache.exists()?"Map saved · Restore original to use it instead of a model":"Map installed · restart game");
                 } else {
                     pixels.get(colors);
                     bitmap=android.graphics.Bitmap.createBitmap(colors,w,h,android.graphics.Bitmap.Config.ARGB_8888);
@@ -421,7 +465,7 @@ public final class ModStudioActivity extends Activity {
                     }
                     done("Original map exported · "+w+" × "+h);
                 }
-            } catch (IOException | RuntimeException e) { done("Check the SH3 archive and PNG file"); }
+            } catch (IOException | RuntimeException e) { done(heather?"Check the SH3 archive and PNG file":"Check the PNG file"); }
             finally { if (bitmap!=null) bitmap.recycle(); }
         });
     }
@@ -512,7 +556,22 @@ public final class ModStudioActivity extends Activity {
         super.onActivityResult(code,result,data);
         if (result!=RESULT_OK || data==null || data.getData()==null) return;
         Uri uri=data.getData();
-        if (heather && code>=10 && code<18) textureDocument((code-10)%4,code>=14,uri);
+        if (heather && code==PC_ARCHIVE) {
+            controls(false); status.setText("Checking PC archive…");
+            worker.execute(()->{
+                try (InputStream in=getContentResolver().openInputStream(uri)) {
+                    File exe=ProjectStorage.findSh3PcExe(this);
+                    if (in==null || exe==null) throw new IOException();
+                    StudioHeather.installArchive(new File(exe.getParentFile(),"data/chrpl.arc"),in,pcArchive);
+                    runOnUiThread(()->{ preview.model=null; brush.edit=null; refresh(); });
+                    done("PC mod installed · restart SH3");
+                } catch (IOException | RuntimeException e) { done("Check chrpl.arc layout and free storage"); }
+            });
+        }
+        else if (code>=PNG_IMPORT && code<PNG_IMPORT+(heather?4+StudioHeather.OUTFITS.length:james?1:2))
+            textureDocument(code-PNG_IMPORT,true,uri);
+        else if (heather && code>=PNG_EXPORT && code<PNG_EXPORT+4+StudioHeather.OUTFITS.length)
+            textureDocument(code-PNG_EXPORT,false,uri);
         else if (code==1) load(uri);
         else if (code==2) {
             controls(false);
