@@ -14,6 +14,9 @@ final class StudioPreview implements GLSurfaceView.Renderer {
     volatile int pose, material;
     private int stage, stageSize, finish, tint, surfaceProps, projection;
     volatile boolean skeleton;
+    volatile int selected=-1, revision;
+    private int uploadedRevision, highlight;
+    private ByteBuffer editBuffer;
     private StudioRig uploaded;
     private final int[] buffers=new int[4];
     private final int[] textures=new int[8];
@@ -58,15 +61,16 @@ final class StudioPreview implements GLSurfaceView.Renderer {
         if (stage!=0) stageSize=glGetUniformLocation(stage,"size");
         String modelVS="#version 300 es\n"+
                 "layout(location=0) in vec3 pos; layout(location=1) in vec3 skin; layout(location=2) in vec2 tex;"+
-                "out vec2 uv; uniform mat4 view,bones[15]; uniform vec3 projection; out vec3 p; void main(){"+
-                "vec4 v=vec4(pos,1.); p=(view*mix(bones[int(skin.y)]*v,bones[int(skin.x)]*v,skin.z)).xyz;"+
+                "out float influence; uniform int selected; out vec2 uv; uniform mat4 view,bones[15]; uniform vec3 projection; out vec3 p; void main(){"+
+                "influence=selected<0?-1.:(int(skin.x)==selected?skin.z:0.)+(int(skin.y)==selected?1.-skin.z:0.);vec4 v=vec4(pos,1.); p=(view*mix(bones[int(skin.y)]*v,bones[int(skin.x)]*v,skin.z)).xyz;"+
                 "gl_Position=vec4(p*projection,1.);uv=tex;gl_PointSize=7.;}";
         String modelFS="#version 300 es\nprecision highp float;"+
-                "in vec2 uv; uniform sampler2D albedo; uniform bool textured; in vec3 p; uniform bool overlay;"+
+                "in float influence; in vec2 uv; uniform sampler2D albedo; uniform bool textured; in vec3 p; uniform bool overlay;"+
                 "uniform int finish; uniform vec4 tint; uniform vec2 props; out vec4 color; void main(){"+
                 "if(overlay){color=vec4(1.,.66,.25,1.);return;}"+
                 "vec3 n=normalize(cross(dFdx(p),dFdy(p))); if(n.z<0.) n=-n;"+
                 "vec4 base=tint; if(textured) base*=texture(albedo,uv); if(base.a<.4) discard;"+
+                "if(influence>=0.){color=vec4(mix(base.rgb*.35,vec3(1.,.35,.12),influence),1.);return;}"+
                 "if(finish==3){color=vec4(base.rgb,1.);return;}"+
                 "float metal=props.x,rough=props.y;"+
                 "if(finish==1){base.rgb=vec3(.95,.58,.42);metal=0.;rough=.88;}"+
@@ -81,6 +85,7 @@ final class StudioPreview implements GLSurfaceView.Renderer {
                 "lit+=edge*rim*rim*.52+gloss*(.08+.58*metal)*(1.-rough*.75);color=vec4(lit,1.);}";
         program=link(modelVS,modelFS);
         if (program==0) return;
+        highlight=glGetUniformLocation(program,"selected");
         finish=glGetUniformLocation(program,"finish");
         projection=glGetUniformLocation(program,"projection");
         tint=glGetUniformLocation(program,"tint");
@@ -103,20 +108,10 @@ final class StudioPreview implements GLSurfaceView.Renderer {
         // Reuse the staging allocation for both buffers. No per-frame mesh uploads.
         ByteBuffer tmp=ByteBuffer.allocateDirect(Math.max(168,Math.max(r.vertices.length,r.indices.length))*4)
                 .order(ByteOrder.nativeOrder());
-        glBindBuffer(GL_ARRAY_BUFFER,buffers[0]);
-        tmp.asFloatBuffer().put(r.vertices);
-        glBufferData(GL_ARRAY_BUFFER,r.vertices.length*4,tmp,GL_STATIC_DRAW);
+        uploadRig(r,tmp);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,buffers[1]);
         tmp.asIntBuffer().put(r.indices);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER,r.indices.length*4,tmp,GL_STATIC_DRAW);
-        FloatBuffer f=tmp.asFloatBuffer();
-        for (int i=1;i<15;i++) {
-            int parent=StudioRig.PARENT[i];
-            f.put(r.joints,parent*3,3).put(parent).put(parent).put(1);
-            f.put(r.joints,i*3,3).put(i).put(i).put(1);
-        }
-        glBindBuffer(GL_ARRAY_BUFFER,buffers[2]);
-        glBufferData(GL_ARRAY_BUFFER,168*4,tmp,GL_STATIC_DRAW);
         glDeleteTextures(textures.length,textures,0);
         java.util.Arrays.fill(textures,0);
         if (r.uv!=null) {
@@ -127,6 +122,20 @@ final class StudioPreview implements GLSurfaceView.Renderer {
             for (int i=0;i<r.images.size();i++) uploadTexture(i,r.images.get(i));
         }
         uploaded=r;
+    }
+
+    private void uploadRig(StudioRig r,ByteBuffer tmp) {
+        glBindBuffer(GL_ARRAY_BUFFER,buffers[0]);
+        tmp.asFloatBuffer().put(r.vertices);
+        glBufferData(GL_ARRAY_BUFFER,r.vertices.length*4,tmp,GL_STATIC_DRAW);
+        FloatBuffer f=tmp.asFloatBuffer();
+        for (int i=1;i<15;i++) {
+            int parent=StudioRig.PARENT[i];
+            f.put(r.joints,parent*3,3).put(parent).put(parent).put(1);
+            f.put(r.joints,i*3,3).put(i).put(i).put(1);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER,buffers[2]);
+        glBufferData(GL_ARRAY_BUFFER,168*4,tmp,GL_STATIC_DRAW);
     }
 
     private void uploadTexture(int slot,byte[] data) {
@@ -164,14 +173,14 @@ final class StudioPreview implements GLSurfaceView.Renderer {
             int o=i*16;
             System.arraycopy(bones,StudioRig.PARENT[i]*16,bones,o,16);
             if (mode==0) continue;
-            float x=r.joints[i*3],y=r.joints[i*3+1],side=x>=0?1:-1;
-            Matrix.translateM(bones,o,x,y,0);
+            float x=r.joints[i*3],y=r.joints[i*3+1],z=r.joints[i*3+2],side=x>=0?1:-1;
+            Matrix.translateM(bones,o,x,y,z);
             if (i==3 || i==6) {
                 Matrix.rotateM(bones,o,side*wave*stride,1,0,0);
                 Matrix.rotateM(bones,o,-side*(77+wave*2),0,0,1);
             } else if (i>=9 && mode>=2) Matrix.rotateM(bones,o,gait[i-9],1,0,0);
             else if (i==1) Matrix.rotateM(bones,o,wave*4,0,1,0);
-            Matrix.translateM(bones,o,-x,-y,0);
+            Matrix.translateM(bones,o,-x,-y,-z);
         }
     }
 
@@ -191,8 +200,19 @@ final class StudioPreview implements GLSurfaceView.Renderer {
         StudioRig r=model;
         if (r==null || program==0) return;
         glUseProgram(program);
-        if (uploaded!=r) upload(r);
-        animate(r,pose);
+        synchronized (r) {
+            if (uploaded!=r) {
+                editBuffer=null;
+                upload(r);
+            } else if (uploadedRevision!=revision) {
+                int bytes=Math.max(168,r.vertices.length)*4;
+                if (editBuffer==null) editBuffer=ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder());
+                uploadRig(r,editBuffer);
+            }
+            uploadedRevision=revision;
+            animate(r,pose);
+        }
+        glUniform1i(highlight,selected);
         glUniform3f(projection,z/aspect,z,-.85f);
         glUniform1i(finish,material);
         glUniform4f(tint,.78f,.84f,.94f,1);

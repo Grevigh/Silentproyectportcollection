@@ -48,17 +48,69 @@ final class StudioHeather {
         return n;
     }
 
-    private static void vertex(ByteBuffer out,StudioRig r,int id,ByteBuffer mdl,float[] uv,float[] normals) throws IOException {
-        int p=id*6, j=StudioRig.jointForVertex(r,p), bone=BONES[j], m=0xe0+bone*64;
+    // SH3 stores the second transform as a bind-space pair, not another raw
+    // bone. Each part has room for 15 palette entries including these pairs.
+    private static final class Palette {
+        final int[] bones=new int[15], pairs=new int[15], primary=new int[1200], secondary=new int[1200];
+        final float[] weights=new float[1200];
+        int nb,np;
+        private int find(int[] list,int count,int value) {
+            for (int i=0;i<count;i++) if (list[i]==value) return i;
+            return -1;
+        }
+        void fit(StudioRig r,ByteBuffer mdl,int[] ids,int count) {
+            nb=np=0;
+            for (int k=0;k<count;k++) {
+                int bone=BONES[StudioRig.jointForVertex(r,ids[k]*6)];
+                int slot=find(bones,nb,bone);
+                if (slot<0) { slot=nb; bones[nb++]=bone; }
+                primary[k]=slot; secondary[k]=-1; weights[k]=1;
+            }
+            for (int k=0;k<count;k++) {
+                int p=ids[k]*6;
+                float w=r.vertices[p+5];
+                if (w<=.001f || w>=.999f) continue;
+                int a=(int)r.vertices[p+3], b=(int)r.vertices[p+4];
+                if (a==b) continue;
+                if (a>b) { int tmp=a; a=b; b=tmp; w=1-w; }
+                int from=BONES[a], to=BONES[b];
+                // Native shoulders blend from the chest, not the pelvis.
+                if (a==0 && (b==3 || b==6)) from=4;
+                // Neck and knee helpers sit between the template endpoints.
+                if (a==1 && b==2) from=6;
+                if (a==9 && b==10) from=8;
+                if (a==12 && b==13) from=7;
+                int pair=-1;
+                for (int i=0;i<91;i++) {
+                    int key=mdl.getShort(0x1370+2*i)&0xffff;
+                    if (key==(from | to<<8)) { pair=i; break; }
+                }
+                if (pair<0) continue;
+                int base=find(bones,nb,from), extra=find(pairs,np,pair);
+                if (nb+np+(base<0?1:0)+(extra<0?1:0)>15) continue;
+                if (base<0) { base=nb; bones[nb++]=from; }
+                if (extra<0) { extra=np; pairs[np++]=pair; }
+                primary[k]=base; secondary[k]=extra; weights[k]=w;
+            }
+        }
+    }
+
+    private static void vertex(ByteBuffer out,StudioRig r,int id,ByteBuffer mdl,float[] uv,float[] normals,Palette pal,int k0) throws IOException {
+        int p=id*6, slot=pal.primary[k0], m=0xe0+pal.bones[slot]*64;
         float x=r.vertices[p]*840, y=-(.5f+r.vertices[p+1])*840, z=r.vertices[p+2]*840;
         float nx=normals[id*3],ny=-normals[id*3+1],nz=normals[id*3+2];
-        // Bring horizontal T-pose arms down to the native relaxed bind pose.
-        if (j>=3 && j<=8) {
-            float side=j<6?1:-1;
+        // Blend the T-pose correction too. A hard switch at 50% pulls
+        // adjacent shoulder vertices apart even before animation starts.
+        int a=(int)r.vertices[p+3], b=(int)r.vertices[p+4];
+        float arm=(a>=3 && a<=8?r.vertices[p+5]:0)+(b>=3 && b<=8?1-r.vertices[p+5]:0);
+        if (arm>0) {
+            int limb=a>=3 && a<=8?a:b;
+            float side=limb<6?1:-1;
             float along=side*x-88, down=y+680;
             float rx=.39f*nx-side*.92f*ny;
-            ny=side*.92f*nx+.39f*ny; nx=rx;
-            x=side*(77+.39f*along-.92f*down); y=-683+.92f*along+.39f*down;
+            ny+=arm*(side*.92f*nx+.39f*ny-ny); nx+=arm*(rx-nx);
+            x+=arm*(side*(77+.39f*along-.92f*down)-x);
+            y+=arm*(-683+.92f*along+.39f*down-y);
         }
         x-=mdl.getFloat(m+48); y-=mdl.getFloat(m+52); z-=mdl.getFloat(m+56);
         for (int k=0;k<3;k++) {
@@ -66,7 +118,9 @@ final class StudioHeather {
             float local=x*mdl.getFloat(row)+y*mdl.getFloat(row+4)+z*mdl.getFloat(row+8);
             check(Math.abs(local)<2500); out.putFloat(local);
         }
-        out.putFloat(1).putLong(0).putInt(j*0x01010101);
+        int second=pal.secondary[k0]<0?slot:pal.nb+pal.secondary[k0];
+        float weight=pal.weights[k0];
+        out.putFloat(weight).putFloat(1-weight).putFloat(0).putInt(slot*0x01010001 | second<<8);
         float length=(float)Math.sqrt(nx*nx+ny*ny+nz*nz);
         if (length<1e-12f) { nx=ny=0; nz=length=1; }
         for (int k=0;k<3;k++) {
@@ -76,12 +130,12 @@ final class StudioHeather {
         out.putFloat(uv[id*2]).putFloat(uv[id*2+1]);
     }
 
-    private static ByteBuffer build(StudioRig r,ByteBuffer mdl,float[] uv,float[] normals,int budget,int grid) throws IOException {
-        int[] remap=StudioRig.simplify(r,grid,true);
-        if (remap==null) return null;
-        ByteBuffer out=bytes(budget);
+    // A dry run counts the exact padded strip sizes without allocating a body
+    // or converting any vertices. Both variants share topology, not bind poses.
+    private static boolean build(StudioRig r,ByteBuffer mdl,float[] uv,float[] normals,int budget,int[] remap,ByteBuffer out) throws IOException {
         int[] local=new int[remap.length], ids=new int[1200], strip=new int[3000];
-        int parts=0;
+        Palette pal=out==null?null:new Palette();
+        int parts=0, used=0;
         for (int i=0;i<r.indices.length;) {
             int nv=0,ni=0;
             while (i<r.indices.length && nv<=1197 && ni<=2994) {
@@ -100,21 +154,30 @@ final class StudioHeather {
             }
             if ((ni&1)!=0) { strip[ni]=strip[ni-1]; ni++; }
             if (ni==0) break;
-            int start=out.position(), index=HEADER+48*nv, size=(index+4*ni+15)&~15;
-            if (size>out.remaining() || ++parts>55) return null;
+            int start=used, index=HEADER+48*nv, size=(index+4*ni+15)&~15;
+            used+=size;
+            if (used>budget || ++parts>55) return false;
+            if (out==null) {
+                for (int k=0;k<nv;k++) local[ids[k]]=0;
+                continue;
+            }
             out.put(mdl.array(),START,160);
-            int[] fields={size,0,HEADER,size/16-12,ni,0,160,15,160,0,190,840,900,1,190,192,HEADER,nv,index,ni};
+            pal.fit(r,mdl,ids,nv);
+            int[] fields={size,0,HEADER,size/16-12,ni,0,160,pal.nb,160,pal.np,160+2*pal.nb,840,900,1,190,192,HEADER,nv,index,ni};
             for (int k=0;k<fields.length;k++) out.putInt(start+k*4,fields[k]);
-            for (int bone:BONES) out.putShort((short)bone);
+            for (int k=0;k<pal.nb;k++) out.putShort((short)pal.bones[k]);
+            for (int k=0;k<pal.np;k++) out.putShort((short)pal.pairs[k]);
+            out.position(start+190);
             out.putShort((short)0); out.put(mdl.array(),START+0xb0,16);
-            for (int k=0;k<nv;k++) { vertex(out,r,ids[k],mdl,uv,normals); local[ids[k]]=0; }
+            for (int k=0;k<nv;k++) { vertex(out,r,ids[k],mdl,uv,normals,pal,k); local[ids[k]]=0; }
             for (int k=0;k<ni;k++) out.putInt(strip[k]);
             out.position(start+size);
         }
-        if (parts==0) return null;
+        if (parts==0) return false;
+        if (out==null) return true;
         out.limit(out.position()); out.position(0);
         mdl.putInt(0x80,parts); mdl.putInt(0x88,0);
-        return out;
+        return true;
     }
 
     static void write(File archive,StudioRig r,float[] uv,int[] pixels,OutputStream stream) throws IOException {
@@ -124,22 +187,25 @@ final class StudioHeather {
             DataOutputStream out=new DataOutputStream(stream);
             out.writeInt(0x53484d31);
             float[] normals=normals(r);
-            int best=160;
+            int budget=0x501d50-0x440200-START;
+            int[] remap=null;
+            for (int grid:new int[]{160,144,128,120,112,108,104,100,96,92,88,84,82,80,78,76,74,72,70,68,66,64,62,60,58,56,54,52,48,44,40,36,32,24,16}) {
+                int[] candidate=StudioRig.simplify(r,grid,true);
+                if (candidate!=null && build(r,null,uv,normals,budget,candidate,null)) { remap=candidate; break; }
+            }
+            check(remap!=null);
+            ByteBuffer body=bytes(budget);
             for (int entry:new int[]{47,51}) {
                 int at=dir.getInt(16+entry*16), size=dir.getInt(24+entry*16);
                 ByteBuffer mdl=read(f,at,START+HEADER);
                 int tex=mdl.getInt(12);
-                check(mdl.getInt(0x60)==0xffff0003 && mdl.getInt(0x6c)==73 && mdl.getInt(0x80)==55 &&
+                check(mdl.getInt(0x60)==0xffff0003 && mdl.getInt(0x6c)==73 && mdl.getInt(0x74)==91 && mdl.getInt(0x78)==0x1310 && mdl.getInt(0x80)==55 &&
                       mdl.getInt(0x84)==START-96 && tex==size-0x440200 && mdl.getInt(START+16*4)==192);
                 ByteBuffer image=read(f,at+tex+32,96);
                 check(image.getInt(8)==0x02000200 && image.getInt(16)==1048576);
-                ByteBuffer body=null;
-                for (int grid:new int[]{160,144,128,120,112,108,104,100,96,92,88,84,82,80,78,76,74,72,70,68,66,64,62,60,58,56,54,52,48,44,40,36,32,24,16}) {
-                    if (grid>best) continue;
-                    body=build(r,mdl,uv,normals,tex-START,grid);
-                    if (body!=null) { best=grid; break; }
-                }
-                check(body!=null);
+                check(at==(entry==47?0xf9299c:0x239520c) && size==(entry==47?0x502070:0x501d50));
+                body.clear();
+                check(build(r,mdl,uv,normals,budget,remap,body));
                 out.writeInt(at); out.writeInt(size); out.writeInt(mdl.getInt(0x80)); out.writeInt(body.limit());
                 out.write(body.array(),0,body.limit());
             }

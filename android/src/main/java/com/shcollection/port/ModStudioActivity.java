@@ -22,6 +22,14 @@ public final class ModStudioActivity extends Activity {
     private File cache, source;
     private boolean heather, james;
     private TextView apply, export, reset, textures;
+    private StudioBrush brush;
+    private LinearLayout advanced, editor, main, paintTools;
+    private TextView rigButton, editButton, finishRig;
+    private int savedPose;
+    private boolean savedSkeleton;
+    private File weightFile(long key) { return new File(getFilesDir(),"sh3-"+Long.toHexString(key)+".weights"); }
+    private long fingerprint, pendingFingerprint;
+    private boolean ready;
     private float lastX;
     private boolean active;
     private final Runnable tick=new Runnable() {
@@ -104,7 +112,9 @@ public final class ModStudioActivity extends Activity {
         LinearLayout root=new LinearLayout(this); root.setBackground(glass(0,0,0xff112835,0xff41316c,0xff772f60));
         surface=new GLSurfaceView(this); surface.setEGLContextClientVersion(3);
         surface.setRenderer(preview); surface.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
-        root.addView(surface,new LinearLayout.LayoutParams(0,-1,1));
+        FrameLayout stage=new FrameLayout(this);
+        stage.addView(surface); brush=new StudioBrush(surface,preview); stage.addView(brush);
+        root.addView(stage,new LinearLayout.LayoutParams(0,-1,1));
         ScaleGestureDetector pinch=new ScaleGestureDetector(this,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
             public boolean onScale(ScaleGestureDetector d) {
                 preview.zoom=Math.max(.4f,Math.min(4,preview.zoom*d.getScaleFactor()));
@@ -131,13 +141,28 @@ public final class ModStudioActivity extends Activity {
         heading.setTextSize(16); heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         status=label(box,"Y-up T-pose  ·  GLB or ZIP\nSwipe to rotate  ·  Pinch to zoom",null);
         status.setTextSize(12); status.setTextColor(0xffcbeaff);
-        picker=label(box,"Import GLB / ZIP",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+        main=column(box);
+        picker=label(main,"Import GLB / ZIP",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1));
         style(picker,0xff88f4eb);
-        if (heather) textures=label(box,"Heather · PNG textures",v->textureMenu());
-        choices(box,true,"Studio","Clay","Metal","Unlit");
-        choices(box,false,"T-Pose","Idle","Walk","Run");
-        LinearLayout tools=row(box);
+        apply=label(main,(heather || james)?"Apply "+target:"Enable in-game mesh test",v->saveRig());
+        style(apply,0xffffaedd);
+        reset=label(main,(heather || james)?"Restore Original":"Disable mesh test",v->{
+            status.setText(!cache.exists() || cache.delete()?"Original mesh · next launch":"Cannot disable test");
+            controls(true);
+        });
+        editButton=label(box,"Edit  ▾",v->{
+            boolean show=advanced.getVisibility()!=View.VISIBLE;
+            advanced.setVisibility(show?View.VISIBLE:View.GONE);
+            main.setVisibility(show?View.GONE:View.VISIBLE);
+            editButton.setText(show?"‹  Main":"Edit  ▾"); scroll.scrollTo(0,0);
+        });
+        advanced=column(box); advanced.setVisibility(View.GONE);
+        if (heather) rigButton=label(advanced,"Edit rig · joints & weights",v->openRig());
+        if (heather) textures=label(advanced,"Heather · PNG textures",v->textureMenu());
+        choices(advanced,true,"Studio","Clay","Metal","Unlit");
+        choices(advanced,false,"T-Pose","Idle","Walk","Run");
+        LinearLayout tools=row(advanced);
         label(tools,"Skeleton · Off",v->{
             preview.skeleton=!preview.skeleton;
             v.setSelected(preview.skeleton);
@@ -145,21 +170,106 @@ public final class ModStudioActivity extends Activity {
             ((TextView)v).setText(preview.skeleton?"Skeleton · On":"Skeleton · Off"); surface.requestRender();
         });
         label(tools,"Reset view",v->{ preview.zoom=1; preview.yaw=0; surface.requestRender(); });
-        apply=label(box,(heather || james)?"Apply "+target+" · Experimental":"Enable in-game mesh test",v->saveRig());
-        style(apply,0xffffaedd);
-        reset=label(box,(heather || james)?"Restore Original":"Disable mesh test",v->{
-            status.setText(!cache.exists() || cache.delete()?"Original model · next launch":"Cannot disable test");
-            controls(true);
-        });
-        export=label(box,"Export original GLB",v->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+        export=label(advanced,"Export original GLB",v->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("model/gltf-binary")
                 .putExtra(Intent.EXTRA_TITLE,game+"-mod.glb"),2));
-        controls(true);
-        label(box,"Back",v->finish()); setContentView(root);
+        editor=column(box); editor.setVisibility(View.GONE);
+        if (heather) buildRigControls();
+        controls(true); setContentView(root);
         if (source.isFile() || (!heather && !james && cache.isFile())) load(null);
     }
 
+    private LinearLayout column(LinearLayout parent) {
+        LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
+        parent.addView(box); return box;
+    }
+
+    private void openRig() {
+        advanced.setVisibility(View.GONE); editButton.setVisibility(View.GONE);
+        editor.setVisibility(View.VISIBLE); brush.setVisibility(View.VISIBLE);
+        savedPose=preview.pose; savedSkeleton=preview.skeleton;
+        preview.pose=0; preview.zoom=1; preview.yaw=brush.angle*90;
+        preview.skeleton=false;
+        status.setText("Move joints or paint weights · orange = selected influence");
+        brush.update(); refresh();
+    }
+
+    private void slider(String name,int min,int max,int initial,java.util.function.IntConsumer update) {
+        TextView caption=label(paintTools,name+initial,null);
+        SeekBar bar=new SeekBar(this); bar.setMax(max-min); bar.setProgress(initial-min);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            public void onStartTrackingTouch(SeekBar b) {}
+            public void onStopTrackingTouch(SeekBar b) {}
+            public void onProgressChanged(SeekBar b,int value,boolean user) {
+                caption.setText(name+(min+value)); update.accept(min+value);
+            }
+        });
+        paintTools.addView(bar,new LinearLayout.LayoutParams(-1,dp(36)));
+    }
+
+    private void buildRigControls() {
+        finishRig=label(editor,"Save rig & preview",v->saveEdit()); style(finishRig,0xff87f4ec);
+        LinearLayout joint=row(editor);
+        brush.selection=label(joint,"Chest",v->new android.app.AlertDialog.Builder(this).setTitle("Select joint")
+                .setItems(StudioBrush.NAMES,(dialog,i)->{ brush.bone=i; brush.update(); }).show());
+        label(joint,"Front  ↻",v->{
+            brush.angle=(brush.angle+1)%4; preview.yaw=brush.angle*90;
+            ((TextView)v).setText(StudioBrush.VIEWS[brush.angle]+"  ↻"); brush.update();
+        });
+        LinearLayout modes=row(editor);
+        TextView move=label(modes,"Move joints",null), paint=label(modes,"Paint weights",null);
+        View.OnClickListener choose=v->{
+            brush.painting=v==paint; style(move,v==move?0xff86eaff:0); style(paint,v==paint?0xffffb181:0);
+            paintTools.setVisibility(brush.painting?View.VISIBLE:View.GONE); brush.invalidate();
+        };
+        move.setMinHeight(dp(44)); paint.setMinHeight(dp(44));
+        move.setOnClickListener(choose); paint.setOnClickListener(choose);
+        paintTools=column(editor); choose.onClick(move);
+        String[] partners=new String[StudioBrush.NAMES.length+1];
+        partners[0]="Auto · keep existing influence";
+        System.arraycopy(StudioBrush.NAMES,0,partners,1,StudioBrush.NAMES.length);
+        brush.partnerLabel=label(paintTools,"Blend with: Auto",v->new android.app.AlertDialog.Builder(this)
+                .setTitle("Second joint").setItems(partners,(dialog,i)->{ brush.partner=i-1; brush.update(); }).show());
+        slider("Weight % · ",0,100,100,n->brush.weight=n/100f);
+        slider("Brush size · ",3,56,22,n->brush.radius=n);
+        label(paintTools,"Surface only",v->{ brush.through=!brush.through;
+            ((TextView)v).setText(brush.through?"Through all layers":"Surface only"); });
+        LinearLayout actions=row(editor);
+        label(actions,"Undo",v->brush.change(brush.edit::undo));
+        label(actions,"Reset auto-rig",v->brush.change(brush.edit::reset));
+    }
+
+    private void saveEdit() {
+        if (!ready) return;
+        controls(false); status.setText("Saving rig…");
+        StudioEdit edit=brush.edit;
+        worker.execute(()->{
+            try {
+                edit.save(weightFile(fingerprint),fingerprint);
+                runOnUiThread(()->{
+                    if (isDestroyed() || isFinishing()) return;
+                    brush.setVisibility(View.GONE); preview.selected=-1; preview.yaw=0;
+                    preview.pose=savedPose; preview.skeleton=savedSkeleton;
+                    editor.setVisibility(View.GONE); advanced.setVisibility(View.VISIBLE); editButton.setVisibility(View.VISIBLE);
+                    done("Rig saved · Main → Apply Heather to install"); refresh();
+                });
+            } catch (IOException e) { done("Cannot save rig · retry"); }
+        });
+    }
+
+    @Override public void onBackPressed() {
+        if (editor!=null && editor.getVisibility()==View.VISIBLE) saveEdit();
+        else if (advanced!=null && advanced.getVisibility()==View.VISIBLE) editButton.performClick();
+        else super.onBackPressed();
+    }
+
     private void controls(boolean ready) {
+        this.ready=ready;
+        if (rigButton!=null) {
+            rigButton.setEnabled(ready && brush.edit!=null); rigButton.setAlpha(rigButton.isEnabled()?1:.45f);
+            finishRig.setEnabled(ready); brush.setEnabled(ready);
+            enableChildren(editor,ready);
+        }
         picker.setEnabled(ready);
         if (textures!=null) { textures.setEnabled(ready); textures.setAlpha(ready?1f:.45f); }
         apply.setEnabled(ready && preview.model!=null);
@@ -168,9 +278,21 @@ public final class ModStudioActivity extends Activity {
         for (TextView v:new TextView[]{picker,apply,reset,export}) v.setAlpha(v.isEnabled()?1f:.45f);
     }
 
+    private void enableChildren(ViewGroup parent,boolean enabled) {
+        for (int i=0;i<parent.getChildCount();i++) {
+            View v=parent.getChildAt(i); v.setEnabled(enabled);
+            if (v instanceof ViewGroup) enableChildren((ViewGroup)v,enabled);
+        }
+    }
+
     private StudioRig parse(File glb) throws Exception {
         try (FileInputStream file=new FileInputStream(glb)) {
-            return new StudioGlb(file.getChannel().map(FileChannel.MapMode.READ_ONLY,0,glb.length())).build();
+            java.nio.ByteBuffer bytes=file.getChannel().map(FileChannel.MapMode.READ_ONLY,0,glb.length());
+            if (heather) {
+                java.util.zip.CRC32 crc=new java.util.zip.CRC32(); crc.update(bytes.duplicate());
+                pendingFingerprint=(glb.length()<<32) | crc.getValue();
+            }
+            return new StudioGlb(bytes).build();
         }
     }
 
@@ -335,10 +457,13 @@ public final class ModStudioActivity extends Activity {
         worker.execute(()->{
             try {
                 StudioRig r=readModel(uri);
+                StudioEdit edit=heather?new StudioEdit(r):null;
+                boolean restored=edit!=null && edit.load(weightFile(pendingFingerprint),pendingFingerprint);
                 runOnUiThread(()->{
                     if (isDestroyed() || isFinishing()) return;
+                    brush.edit=edit; fingerprint=pendingFingerprint;
                     preview.model=r; preview.zoom=1; preview.yaw=0;
-                    done(r.indices.length/3+" tris · "+r.images.size()+" maps\n"+(r.mapped-r.inferred)+" named · "+r.inferred+" inferred · "+(r.vertices.length/6-r.mapped)+" auto"+
+                    done(r.indices.length/3+" tris · "+r.images.size()+" maps"+(restored?" · Edited rig":" · Auto-rig")+
                             (uri!=null && cache.exists()?"\nApply to replace previous mod":""));
                     refresh();
                 });
