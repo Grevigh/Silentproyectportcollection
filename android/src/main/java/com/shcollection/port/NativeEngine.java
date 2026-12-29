@@ -66,7 +66,7 @@ public final class NativeEngine {
             boolean showFpsHud, boolean verboseLog,
             boolean unlimitedHealth, boolean unlimitedMana);
 
-    /** Returns float[4]: { renderFps, frameMs, framesPresented, simFps } */
+    /** Returns float[5]: { renderFps, frameMs, framesPresented, simFps, rendererError } */
     public static native float[] nativeGetTelemetry();
 
     public static native String nativeGetLogPath();

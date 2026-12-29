@@ -21,6 +21,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.libsdl.app.SDLActivity;
 
@@ -478,6 +479,15 @@ public abstract class GameActivity extends SDLActivity {
                 float framesPresented = 0f;
                 try {
                     float[] t = NativeEngine.nativeGetTelemetry();
+                    if (t != null && t.length >= 5 && t[4] != 0f) {
+                        hudRunning = false;
+                        if (!isFinishing() && !isDestroyed() && hasWindowFocus()) {
+                            Toast.makeText(GameActivity.this, "Vulkan berhenti (" + (int) t[4]
+                                    + "). Buka lagi game dari launcher.", Toast.LENGTH_LONG).show();
+                            returnToLauncher();
+                        }
+                        return;
+                    }
                     if (t != null && t.length >= 3) framesPresented = t[2];
                     if (settings.showFpsHud && fpsHudPill.getVisibility() == View.VISIBLE) {
                         if (t != null && t.length >= 4) {

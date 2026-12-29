@@ -62,6 +62,7 @@ struct PerfTelemetry {
     std::atomic<float> frame_ms{0.0f};       // Last frame interval (ms)
     std::atomic<float> sim_fps{0.0f};        // Game simulation ticks/sec (60.0 = 100% full speed)
     std::atomic<uint64_t> frames_presented{0};
+    std::atomic<int> renderer_error{0};  // terminal VkResult, scoped to the game process
 };
 
 PerfTelemetry& Telemetry();

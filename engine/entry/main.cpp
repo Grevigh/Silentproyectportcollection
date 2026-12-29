@@ -40,6 +40,25 @@ inline void FlushPgoProfile() {
 #else
 inline void FlushPgoProfile() {}
 #endif
+
+// SDL3 sends mobile lifecycle events directly to watchers, not the poll queue.
+bool SDLCALL WatchLifecycle(void*, SDL_Event* event) {
+    if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+        br::host::SetForeground(false);
+        br::logger::SetForeground(false);
+        LOGI("entry: lifecycle -> background");
+        FlushPgoProfile();
+        logx::Flush();
+    } else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        br::host::BumpSurfaceEpoch();
+        br::logger::SetForeground(true);
+        br::host::SetForeground(true);
+        LOGI("entry: lifecycle -> foreground");
+    } else if (event->type == SDL_EVENT_TERMINATING) {
+        g_running.store(false);
+    }
+    return true;
+}
 }
 
 int SDL_main(int /*argc*/, char** /*argv*/) {
@@ -67,6 +86,7 @@ int SDL_main(int /*argc*/, char** /*argv*/) {
         return 1;
     }
 
+    if (!SDL_AddEventWatch(WatchLifecycle, nullptr)) LOGW("entry: lifecycle watch failed: %s", SDL_GetError());
     SDL_Window* win = SDL_CreateWindow(br::storage::kGameTitle, 1280, 720,
                                        SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE);
     if (!win) {
@@ -150,21 +170,6 @@ int SDL_main(int /*argc*/, char** /*argv*/) {
                 case SDL_EVENT_TERMINATING:
                     g_running.store(false);
                     break;
-                case SDL_EVENT_WILL_ENTER_BACKGROUND:
-                case SDL_EVENT_DID_ENTER_BACKGROUND:
-                    LOGI("entry: lifecycle -> background");
-                    FlushPgoProfile();
-                    br::host::SetForeground(false);
-                    br::logger::SetForeground(false);
-                    logx::Flush();
-                    break;
-                case SDL_EVENT_WILL_ENTER_FOREGROUND:
-                case SDL_EVENT_DID_ENTER_FOREGROUND:
-                    LOGI("entry: lifecycle -> foreground");
-                    br::host::SetForeground(true);
-                    br::logger::SetForeground(true);
-                    br::host::BumpSurfaceEpoch();
-                    break;
                 case SDL_EVENT_WINDOW_RESIZED:
                 case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                     LOGI("entry: window resized (%dx%d)", ev.window.data1, ev.window.data2);
@@ -179,6 +184,7 @@ int SDL_main(int /*argc*/, char** /*argv*/) {
     }
 
     LOGI("entry: shutting down cleanly");
+    SDL_RemoveEventWatch(WatchLifecycle, nullptr);
     FlushPgoProfile();
     logx::Flush();
     SDL_DestroyWindow(win);

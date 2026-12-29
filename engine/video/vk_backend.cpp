@@ -42,6 +42,38 @@ namespace gpu {
 namespace {
 
 constexpr int kFrames = 3;
+
+// A lost VkDevice cannot finish outstanding work. Don't return to a caller
+// that would recycle in-flight resources, copy a readback or present a bad frame.
+[[noreturn]] void StopRenderer(VkResult result, const char* operation) {
+    LOGE("vulkan: %s failed (%d); stopping game session", operation, int(result));
+    logx::Flush();
+    br::config::Telemetry().renderer_error.store(int(result), std::memory_order_relaxed);
+#ifdef __ANDROID__
+    // GameActivity checks telemetry every 350 ms, even with the HUD hidden.
+    // Bound the fallback if Android has already taken the activity away.
+    SDL_Delay(1500);
+#endif
+    kernel::Shutdown(1);
+}
+
+inline void CheckGpu(VkResult result, const char* operation) {
+    if (result != VK_SUCCESS) StopRenderer(result, operation);
+}
+
+template<class Wait>
+void WaitForGpu(const char* operation, Wait wait) {
+    // Some mobile drivers never signal a fence after a reset. Count only
+    // foreground timeouts; sleep/resume must not terminate a healthy session.
+    unsigned timeouts = 0;
+    for (;;) {
+        const VkResult r = wait(500'000'000ull);
+        if (r != VK_TIMEOUT) return CheckGpu(r, operation);
+        if (!br::host::Foreground()) timeouts = 0;
+        else if (++timeouts >= 16) StopRenderer(r, operation);
+    }
+}
+
 constexpr VkDeviceSize kUploadSize = 24ull << 20;  // per frame: vertices, indices, constants, texture bursts (building transitions)
 constexpr VkDeviceSize kUboRange = 3072;           // b0 and b1: 192 vertex constants, DrawConstants under it
 constexpr VkDeviceSize kUboAlign = 256;
@@ -123,8 +155,7 @@ float4 psmain(O i) : SV_Target {
 }
 )";
 
-// the present with the screen filter or anti-aliasing the player chose: the blit's, then post.x a filter (1 sharpen,
-// 2 vivid, 3 scanlines, 4 CRT) and post.y FXAA; src.xy a texel, src.z the frame's lines
+// post.x: 1 sharpen, 2 vivid, 3 CRT, 4 FSR (separate entry), 5 HDR. post.y: FXAA.
 const char* kPresentHlsl = R"(
 cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 src; float4 post; float4 xform; };
 Texture2D img : register(t0);
@@ -159,15 +190,6 @@ float3 Fxaa(float2 uv) {
     float3 b = a * 0.5 + 0.25 * (Tap(uv - dir * 0.5) + Tap(uv + dir * 0.5));
     float lb = Luma(b);
     return (lb < lo || lb > hi) ? a : b;
-}
-// the frame at uv: through FXAA, or the box of n x n texels a supersampled frame has per pixel
-float3 Source(float2 uv, float2 px) {
-    if (post.y > 0) return Fxaa(uv);
-    int n = max((int)opts.z, 1);
-    float3 c = 0;
-    for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) c += Tap(uv + px * ((float2(x, y) + 0.5) / n - 0.5));
-    return c / (n * n);
 }
 // AMD FidelityFX CAS-inspired contrast-adaptive sharpening: crisp dark-corridor detail with zero halos
 float3 Sharpen(float2 uv, float3 c) {
@@ -300,22 +322,33 @@ float Scan(float y, float depth) {
     float s = sin(frac(y * src.z) * 3.14159265);
     return lerp(1.0 - depth, 1.0, s * s);
 }
+float3 PresentGamma(float3 c) {
+    c = saturate(c) * opts.w;
+    if (opts.x > 0) c = float3(lut.Sample(ps, float2(c.r, 0.5)).r, lut.Sample(ps, float2(c.g, 0.5)).g, lut.Sample(ps, float2(c.b, 0.5)).b);
+    return c;
+}
+// A ternary emits both calls followed by OpSelect with our glslang settings.
+// Separate entry points keep the 12-tap FSR kernel out of every other filter.
+float4 psfsr(O i) : SV_Target {
+    return float4(PresentGamma(Fsr1(i.uv)), 1);
+}
 float4 psmain(O i) : SV_Target {
-    float2 q = (i.uv - uvrect.xy) / uvrect.zw;
-    float2 px = fwidth(i.uv);
     int mode = (int)post.x;
-    float2 uv = uvrect.xy + q * uvrect.zw;
-    float3 c = (mode == 4) ? Fsr1(uv) : Source(uv, px);
+    float2 uv = i.uv;
+    float3 c;
+    // DrawFrame always presents with one source tap unless FXAA is requested.
+    [branch] if (post.y > 0) c = Fxaa(uv);
+    else c = Tap(uv);
     if (mode == 1) c = Sharpen(uv, c);
     else if (mode == 2) c = Vivid(c);
     else if (mode == 3) {
         // CRT scanlines + soft vignette
+        float2 q = (uv - uvrect.xy) / uvrect.zw;
         c *= Scan(q.y, 0.32) * 1.12;
         float v = pow(saturate(16.0 * q.x * q.y * (1.0 - q.x) * (1.0 - q.y)), 0.14);
         c *= lerp(0.85, 1.05, v);
     }
-    c = saturate(c) * opts.w;
-    if (opts.x > 0) c = float3(lut.Sample(ps, float2(c.r, 0.5)).r, lut.Sample(ps, float2(c.g, 0.5)).g, lut.Sample(ps, float2(c.b, 0.5)).b);
+    c = PresentGamma(c);
     // after the game's gamma ramp, so a brightness set high is held back too
     if (mode == 5) c = saturate(Hdr(c));
     return float4(c, 1);
@@ -801,6 +834,9 @@ struct DrawTextures {
     bool blur[4] = {};
     bool small = false;  // a stage reads a target smaller than the frame
     bool has_fmv = false;
+#if defined(SH_GAME_SH2)
+    bool dxt3_base = false;
+#endif
     uint32_t active_mask = 0;
 };
 
@@ -1274,6 +1310,24 @@ constexpr uint32_t kTexfAnisotropic = 3;
 
 uint32_t SimpleState(const State& s, uint32_t method) { return s.simple[method >> 2]; }
 
+#if defined(SH_GAME_SH2)
+// SH2's fogged map combiners interpolate RGB with fog but pass t0.a
+// through unchanged. Empty DXT3 texels must not occlude later geometry.
+bool Sh2MapCutout(const State& s, const PixelKey& pk) {
+    if (!s.rs[kRsZEnable] || !SimpleState(s, kMZWriteEnable) || s.rs[kRsStencilEnable] ||
+        !(SimpleState(s, kMColorWriteEnable) & 0x00010101u)) return false;
+    if ((pk.tex_modes & 31u) != 1u || pk.final_efg != 0x00001880u) return false;
+    if (pk.final_abcd != 0x130C0300u && pk.final_abcd != 0x130E0300u && pk.final_abcd != 0x150C0300u)
+        return false;
+    // Respect explicit alpha comparisons, including passes selecting alpha == 0.
+    if (pk.alpha_test && !(SimpleState(s, kMAlphaFunc) == 0x206u && !(SimpleState(s, kMAlphaRef) & 255u)))
+        return false;
+    return !SimpleState(s, kMBlendEnable) ||
+           (SimpleState(s, kMSrcBlend) == 0x302u && SimpleState(s, kMDestBlend) == 0x303u &&
+            SimpleState(s, kMBlendOp) == 0x8006u);
+}
+#endif
+
 DrawShaders ClassifyShaders(const State& s, const Assembled& a) {
     DrawShaders sh;
     sh.prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
@@ -1626,7 +1680,7 @@ private:
     bool PickDevice();
     bool CreateDevice();
     bool CreateSwapchain();
-    void DestroySwapchain();
+    void DestroySwapchain();  // caller has drained the queue
     bool CreateLayouts();
     bool CreateFrames();
     bool CreateFixedImages();
@@ -1655,7 +1709,7 @@ private:
     void Submit(bool wait, bool present);
     void WaitValue(uint64_t v);
     uint64_t Completed();
-    VkFence SubmitFence(uint64_t value);
+    VkFence TakeFence();
     void PollFences();
     void ResetFrame(Frame& f);
     void Transition(Image& im, VkImageLayout to, bool discard = false);
@@ -1723,6 +1777,7 @@ private:
 
     // present
     bool AcquireImage(uint32_t& index);
+    bool TryAcquireImage(uint32_t& index);
     void CheckSurfaceTransform();
     void DrawFrame(Target* t, uint32_t index);
     void RenderUi();
@@ -2389,10 +2444,17 @@ bool VulkanBackend::CreateSwapchain() {
     ci.clipped = VK_TRUE;
     ci.oldSwapchain = swap_;
     // retiring the old chain gives its images back to the window: the GPU must be done drawing them
-    if (swap_) vkQueueWaitIdle(queue_);
+    if (swap_) CheckGpu(vkQueueWaitIdle(queue_), "idle before swapchain replacement");
     VkSwapchainKHR fresh = VK_NULL_HANDLE;
     VkResult sr = vkCreateSwapchainKHR(dev_, &ci, nullptr, &fresh);
-    if (sr != VK_SUCCESS && pre_t != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
+    if (sr == VK_ERROR_DEVICE_LOST) StopRenderer(sr, "create swapchain");
+    // Passing oldSwapchain retires it even on failure. Never pass a retired
+    // handle to the fallback or leave it available for another acquire.
+    if (swap_) {
+        DestroySwapchain();
+        ci.oldSwapchain = VK_NULL_HANDLE;
+    }
+    if (sr != VK_SUCCESS && sr != VK_ERROR_SURFACE_LOST_KHR && pre_t != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
         (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)) {
         // Fallback cleanly to IDENTITY if a quirky driver rejects pre-rotated swapchain dimensions
         pre_t = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -2401,11 +2463,11 @@ bool VulkanBackend::CreateSwapchain() {
         sr = vkCreateSwapchainKHR(dev_, &ci, nullptr, &fresh);
     }
     if (sr != VK_SUCCESS) {
+        if (sr == VK_ERROR_DEVICE_LOST) StopRenderer(sr, "create identity swapchain");
         if (sr == VK_ERROR_SURFACE_LOST_KHR || sr == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) surface_lost_ = true;
         LOGE("vulkan: swap chain %dx%d failed (%d)", int(ci.imageExtent.width), int(ci.imageExtent.height), int(sr));
         return false;
     }
-    DestroySwapchain();
     swap_ = fresh;
     swap_fmt_ = chosen.format;
     swap_extent_ = ci.imageExtent;
@@ -2413,9 +2475,9 @@ bool VulkanBackend::CreateSwapchain() {
     surface_transform_ = caps.currentTransform;
     next_transform_check_ = {};
     uint32_t count = 0;
-    vkGetSwapchainImagesKHR(dev_, swap_, &count, nullptr);
+    CheckGpu(vkGetSwapchainImagesKHR(dev_, swap_, &count, nullptr), "count swapchain images");
     swap_images_.resize(count);
-    vkGetSwapchainImagesKHR(dev_, swap_, &count, swap_images_.data());
+    CheckGpu(vkGetSwapchainImagesKHR(dev_, swap_, &count, swap_images_.data()), "get swapchain images");
     for (VkImage im : swap_images_) {
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = im;
@@ -2423,11 +2485,11 @@ bool VulkanBackend::CreateSwapchain() {
         vi.format = swap_fmt_;
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         VkImageView v = VK_NULL_HANDLE;
-        vkCreateImageView(dev_, &vi, nullptr, &v);
+        CheckGpu(vkCreateImageView(dev_, &vi, nullptr, &v), "create swapchain view");
         swap_views_.push_back(v);
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VkSemaphore s = VK_NULL_HANDLE;
-        vkCreateSemaphore(dev_, &si, nullptr, &s);
+        CheckGpu(vkCreateSemaphore(dev_, &si, nullptr, &s), "create present semaphore");
         swap_done_.push_back(s);
     }
     swap_stale_ = false;
@@ -2443,7 +2505,6 @@ bool VulkanBackend::CreateSwapchain() {
 // the old chain's views and semaphores; the chain itself when it is not being replaced
 void VulkanBackend::DestroySwapchain() {
     if (!swap_) return;
-    vkQueueWaitIdle(queue_);
     for (VkImageView v : swap_views_) {
         DropFramebuffers(v);
         vkDestroyImageView(dev_, v, nullptr);
@@ -2555,8 +2616,8 @@ bool VulkanBackend::CreateFixedImages() {
     UploadGammaRamp();
     Submit(true, false);
     // Submit(true) began the next recording; Init begins once more
-    vkEndCommandBuffer(Cb());
-    vkResetCommandPool(dev_, CurrentFrame().pool, 0);
+    CheckGpu(vkEndCommandBuffer(Cb()), "end init commands");
+    CheckGpu(vkResetCommandPool(dev_, CurrentFrame().pool, 0), "reset init commands");
     // Pre-warm all fullscreen blit/present/depth pipelines once at startup so first FMV, gamma fade,
     // post-filter, or shadow pass has zero glslang / vkCreateGraphicsPipelines stutter during gameplay!
     FullScreenPipeline(kBlitHlsl, "psmain", kBgra, VK_FORMAT_UNDEFINED, false);
@@ -2564,8 +2625,8 @@ bool VulkanBackend::CreateFixedImages() {
     FullScreenPipeline(kFastBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
     FullScreenPipeline(kFastGammaBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
     FullScreenPipeline(kBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
-    FullScreenPipeline(kFastBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
     FullScreenPipeline(kPresentHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
+    FullScreenPipeline(kPresentHlsl, "psfsr", swap_fmt_, VK_FORMAT_UNDEFINED, false);
     FullScreenPipeline(kDepthHlsl, "psmain", VK_FORMAT_UNDEFINED, depth_fmt_, false);
     return true;
 }
@@ -2706,7 +2767,7 @@ void VulkanBackend::Begin() {
     CurrentFrame().upload_begun = false;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(Cb(), &bi);
+    CheckGpu(vkBeginCommandBuffer(Cb(), &bi), "begin frame");
     if (VkQueryPool q = CurrentFrame().times) {
         vkCmdResetQueryPool(Cb(), q, 0, 2);
         vkCmdWriteTimestamp(Cb(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, 0);
@@ -2739,33 +2800,35 @@ uint64_t VulkanBackend::Completed() {
         return fenced_;
     }
     uint64_t v = 0;
-    counter_value_(dev_, timeline_, &v);
+    CheckGpu(counter_value_(dev_, timeline_, &v), "query timeline");
     return v;
 }
 
 // the signalled fences, oldest first, back to the spares; called with fence_lock_ held
 void VulkanBackend::PollFences() {
     size_t done = 0;
-    while (done < pending_.size() && vkGetFenceStatus(dev_, pending_[done].fence) == VK_SUCCESS) {
+    while (done < pending_.size()) {
+        VkResult status = vkGetFenceStatus(dev_, pending_[done].fence);
+        if (status == VK_NOT_READY) break;
+        CheckGpu(status, "query fence");
+        CheckGpu(vkResetFences(dev_, 1, &pending_[done].fence), "reset fence");
         fenced_ = pending_[done].value;
-        vkResetFences(dev_, 1, &pending_[done].fence);
         spare_fences_.push_back(pending_[done].fence);
         done++;
     }
     pending_.erase(pending_.begin(), pending_.begin() + done);
 }
 
-// the fence the submit of this value signals; called with fence_lock_ held
-VkFence VulkanBackend::SubmitFence(uint64_t value) {
+// A fence only becomes pending once vkQueueSubmit succeeds. Caller holds fence_lock_.
+VkFence VulkanBackend::TakeFence() {
     VkFence f = VK_NULL_HANDLE;
     if (!spare_fences_.empty()) {
         f = spare_fences_.back();
         spare_fences_.pop_back();
     } else {
         VkFenceCreateInfo ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (vkCreateFence(dev_, &ci, nullptr, &f) != VK_SUCCESS) return VK_NULL_HANDLE;
+        CheckGpu(vkCreateFence(dev_, &ci, nullptr, &f), "create submit fence");
     }
-    pending_.push_back({value, f});
     return f;
 }
 
@@ -2774,11 +2837,12 @@ void VulkanBackend::WaitValue(uint64_t v) {
     if (!timeline_ok_) {
         // the lock is held through the wait so no fence is reset under it; the GPU needs no thread to get there
         std::lock_guard lock(fence_lock_);
-        for (const Pending& p : pending_)
-            if (p.value >= v) {
-                vkWaitForFences(dev_, 1, &p.fence, VK_TRUE, UINT64_MAX);
-                break;
-            }
+        if (fenced_ >= v) return;  // another thread completed it since Completed()
+        const auto it = std::find_if(pending_.begin(), pending_.end(), [v](const Pending& p) { return p.value == v; });
+        if (it == pending_.end()) StopRenderer(VK_ERROR_UNKNOWN, "missing submitted fence");
+        WaitForGpu("wait for fence", [&](uint64_t timeout) {
+            return vkWaitForFences(dev_, 1, &it->fence, VK_TRUE, timeout);
+        });
         PollFences();
         return;
     }
@@ -2786,7 +2850,7 @@ void VulkanBackend::WaitValue(uint64_t v) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = &timeline_;
     wi.pValues = &v;
-    wait_semaphores_(dev_, &wi, UINT64_MAX);
+    WaitForGpu("wait for timeline", [&](uint64_t timeout) { return wait_semaphores_(dev_, &wi, timeout); });
 }
 
 // the frame's garbage freed and its pools reset, once the GPU is past it
@@ -2833,16 +2897,16 @@ void VulkanBackend::Submit(bool wait, bool present) {
         vkCmdWriteTimestamp(f.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.times, 1);
         f.timed = true;
     }
-    vkEndCommandBuffer(f.cb);
+    CheckGpu(vkEndCommandBuffer(f.cb), "end frame");
     VkCommandBuffer cbs[2];
     uint32_t cb_count = 0;
     if (f.upload_begun) {
-        vkEndCommandBuffer(f.upload_cb);
+        CheckGpu(vkEndCommandBuffer(f.upload_cb), "end uploads");
         f.upload_begun = false;
         cbs[cb_count++] = f.upload_cb;
     }
     cbs[cb_count++] = f.cb;
-    uint64_t signal = ++value_;
+    const uint64_t signal = value_ + 1;
     // without the timeline only the present semaphore is signalled, and a fence tells when the GPU is past
     VkSemaphore signals[2] = {timeline_, VK_NULL_HANDLE};
     uint64_t values[2] = {signal, 0};
@@ -2870,14 +2934,19 @@ void VulkanBackend::Submit(bool wait, bool present) {
         r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
     } else {
         std::lock_guard lock(fence_lock_);
-        r = vkQueueSubmit(queue_, 1, &si, SubmitFence(signal));
+        VkFence fence = TakeFence();
+        r = vkQueueSubmit(queue_, 1, &si, fence);
+        if (r == VK_SUCCESS) pending_.push_back({signal, fence});
     }
-    if (r != VK_SUCCESS)
+    if (r != VK_SUCCESS) {
         LOGE("vulkan: submit %llu%s failed (%d)", (unsigned long long)signal, present ? " (present)" : "", int(r));
+        StopRenderer(r, "queue submit");
+    }
+    value_ = signal;
     f.value = signal;
     if (wait) {
         ResetFrame(f);
-        vkResetCommandPool(dev_, f.pool, 0);
+        CheckGpu(vkResetCommandPool(dev_, f.pool, 0), "reset flush commands");
         Begin();
     }
 }
@@ -4030,7 +4099,7 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
         if (!f.upload_begun) {
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vkBeginCommandBuffer(f.upload_cb, &bi);
+            CheckGpu(vkBeginCommandBuffer(f.upload_cb, &bi), "begin uploads");
             f.upload_begun = true;
         }
         cmd = f.upload_cb;
@@ -4093,7 +4162,7 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
             if (use_upload_cb && !CurrentFrame().upload_begun) {
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                vkBeginCommandBuffer(CurrentFrame().upload_cb, &bi);
+                CheckGpu(vkBeginCommandBuffer(CurrentFrame().upload_cb, &bi), "resume uploads");
                 CurrentFrame().upload_begun = true;
                 cmd = CurrentFrame().upload_cb;
             }
@@ -4229,6 +4298,9 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     stages.tex_h[stage] = d.height;
     stages.has_fmv |= d.format == 0x24 || d.format == 0x25;
     const FormatInfo& fi = Format(d.format);
+#if defined(SH_GAME_SH2)
+    if (stage == 0) stages.dxt3_base = fi.host == Host::BC2 && !d.cube && d.depth == 1;
+#endif
     info.kind = TextureKind(d);
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
     // Windows PC Direct3D8 ALWAYS uses normalized [0..1] UV coordinates, even for linear surfaces!
@@ -4394,6 +4466,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     DrawTextures stages;
     if (!BindStageTextures(s, stages) || !draw_rt_ && !draw_ds_) return;
     PixelKey pk = MakePixelKey(s, stages.info);
+#if defined(SH_GAME_SH2)
+    if (stages.dxt3_base && draw_ds_ && !a.pretransformed && Sh2MapCutout(s, pk)) pk.alphakill |= 1u;
+#endif
     sh.pkey = FastKeyHash(&pk, sizeof(pk));
     EnsurePixelShader(s, pk, sh);
     if (!sh.vs || !sh.ps) return;
@@ -4970,15 +5045,31 @@ void VulkanBackend::CheckSurfaceTransform() {
     if (r == VK_SUCCESS && caps.currentTransform != surface_transform_) swap_stale_ = true;
 }
 
-// the swap chain made again when Android gave a new window, the size or vsync changed; the surface too when the
-// window is new, lost, or could not be made last time. false: nothing to show on, the frame is dropped
+// Keep the recorded frame during window replacement. A failed acquire has not
+// signalled the frame's binary semaphore, so retry it after resume.
 bool VulkanBackend::AcquireImage(uint32_t& index) {
-    if (!br::host::Foreground()) return false;
+    unsigned retries = 0;
+    for (;;) {
+        if (!br::host::Foreground()) {
+            retries = 0;
+            SDL_Delay(50);
+            continue;
+        }
+        if (TryAcquireImage(index)) return true;
+        if (!br::host::Foreground()) continue;
+        if (surface_ && swap_ && !surface_lost_ && !swap_stale_) return false;  // ordinary timeout
+        if (++retries > 250) StopRenderer(VK_ERROR_SURFACE_LOST_KHR, "restore window");
+        SDL_Delay(20);
+    }
+}
+
+bool VulkanBackend::TryAcquireImage(uint32_t& index) {
     if (!surface_ || surface_lost_ || br::host::SurfaceEpoch() != surface_epoch_) {
         if (surface_) {
             LOGI("vulkan: new surface (%s)", surface_lost_ ? "lost" : "new window");
             if (pipelines_.size() > saved_.pipelines) SavePipelineCache(true);
         }
+        if (swap_) CheckGpu(vkQueueWaitIdle(queue_), "idle before surface release");
         DestroySwapchain();
         if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
@@ -5008,7 +5099,9 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
             surface_lost_ = true;
             return false;
         }
-        if (r != VK_ERROR_OUT_OF_DATE_KHR || !CreateSwapchain()) return false;
+        if (r != VK_ERROR_OUT_OF_DATE_KHR) StopRenderer(r, "acquire image");
+        swap_stale_ = true;
+        if (!CreateSwapchain()) return false;
     }
     return false;
 }
@@ -5061,7 +5154,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     }
     Alloc cbuf = Constants(c, sizeof(c));
     const char* blit_src = post ? kPresentHlsl : (gamma_ ? kFastGammaBlitHlsl : kFastBlitHlsl);
-    VkPipeline pipe = t ? FullScreenPipeline(blit_src, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false)
+    VkPipeline pipe = t ? FullScreenPipeline(blit_src, filter == 4 ? "psfsr" : "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false)
                         : VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (pipe) {
@@ -5279,7 +5372,7 @@ void VulkanBackend::Present(const Surface& front) {
     if (ramp_dirty_) UploadGammaRamp();
     uint32_t index = 0;
     auto at0 = std::chrono::steady_clock::now();
-    bool shown = AcquireImage(index);
+    const bool shown = AcquireImage(index);
     uint64_t acq_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - at0).count());
     if (shown) {
         present_index_ = index;
@@ -5299,7 +5392,8 @@ void VulkanBackend::Present(const Surface& front) {
         if (r == VK_SUBOPTIMAL_KHR) CheckSurfaceTransform();
         acq_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pt0).count());
         if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
-        if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
+        else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
+        else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) StopRenderer(r, "present");
     }
     gpu::g_perf_acq_ns.fetch_add(acq_ns, std::memory_order_relaxed);
     presents_++;
@@ -5308,7 +5402,7 @@ void VulkanBackend::Present(const Surface& front) {
     frame_++;
     Frame& next = CurrentFrame();
     ResetFrame(next);
-    vkResetCommandPool(dev_, next.pool, 0);
+    CheckGpu(vkResetCommandPool(dev_, next.pool, 0), "reset frame commands");
     Begin();
     ReleaseOldTextures();
     fps_n_++;
