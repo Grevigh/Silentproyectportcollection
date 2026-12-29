@@ -570,8 +570,12 @@ struct TppCamState {
     float spx = 0.0f, spy = 0.0f, spz = 0.0f;
     float prev_px = 0.0f, prev_py = 0.0f, prev_pz = 0.0f;
     float smooth_side = 340.0f;
-    float smooth_lift = 0.0f;         // smooth upward lift in tight spaces so eye clears James's head/shoulders
-    float smooth_corner_keep = 1.0f;  // smooth Step 3 corner guard factor (zero abrupt jumps)
+    float smooth_lift = 0.0f;
+    float corner_keep = 1.0f;
+    float escape_x = 0.0f, escape_z = 0.0f;
+    bool escaping = false;
+    float side_speed = 0.0f, zoom_speed = 0.0f;
+    bool left_shoulder = false;
     float game_ex = 0.0f, game_ey = 0.0f, game_ez = 0.0f;
     float game_tx = 0.0f, game_ty = 0.0f, game_tz = 0.0f;
     float blend_start_ex = 0.0f, blend_start_ey = 0.0f, blend_start_ez = 0.0f;
@@ -586,6 +590,22 @@ struct TppCamState {
     std::chrono::steady_clock::time_point last_t{};
 };
 TppCamState g_tpp;
+
+// Exact critically damped response. Bound the speed of a full shoulder swap
+// and drop old momentum when an obstacle reverses the target.
+inline float Sh2CameraSpring(float x, float& speed, float goal, float rate, float limit, float dt) {
+    float delta = x - goal;
+    if (delta * speed > 0.0f) speed = 0.0f;
+    float decay = std::exp(-rate * dt);
+    float step = (speed + rate * delta) * dt;
+    speed = std::clamp((speed - rate * step) * decay, -limit, limit);
+    float next = goal + (delta + step) * decay;
+    if ((next - goal) * delta <= 0.0f) {
+        speed = 0.0f;
+        return goal;
+    }
+    return x + std::clamp(next - x, -limit * dt, limit * dt);
+}
 
 inline float ReadGuestF32(uint32_t va) {
     float v = 0.0f;
@@ -791,48 +811,40 @@ HLE_CDECL(SH2_CamCommit) {
             const float cy_p = g_tpp.spy - 640.0f;
             const float cz = g_tpp.spz;
 
-            // Step 1: Smooth shoulder-offset probe (right shoulder primary, gentle left-shoulder escape if
-            // squeezed right against a wall in narrow hallways/corners so James stays clearly visible!)
+            // Probe from the actual player. The follow anchor can lag behind a wall when backing up.
             constexpr float kWantSide = 340.0f;
             constexpr float kSidePad = 210.0f;
-            float safe_side = kWantSide;
-            {
-                float hx = 0.0f, hy = 0.0f, hz = 0.0f;
-                const float side_y = g_tpp.spy - 480.0f;
-                if (Sh2RaycastWall(ctx, cx, side_y, cz,
-                                   cx + rx_v * (kWantSide + kSidePad), side_y, cz + rz_v * (kWantSide + kSidePad),
-                                   hx, hy, hz)) {
-                    float d_hit = std::hypot(hx - cx, hz - cz);
-                    safe_side = std::clamp(d_hit - kSidePad, 0.0f, kWantSide);
-                    // If tightly pressed against a right wall (< 120mm clearance), check left shoulder room
-                    if (safe_side < 120.0f) {
-                        float lhx = 0.0f, lhy = 0.0f, lhz = 0.0f;
-                        float left_room = 240.0f;
-                        if (Sh2RaycastWall(ctx, cx, side_y, cz,
-                                           cx - rx_v * (240.0f + kSidePad), side_y, cz - rz_v * (240.0f + kSidePad),
-                                           lhx, lhy, lhz)) {
-                            left_room = std::max(0.0f, std::hypot(lhx - cx, lhz - cz) - kSidePad);
-                        }
-                        if (left_room > 150.0f) {
-                            safe_side = -std::min(left_room, 220.0f);
-                        }
-                    }
-                }
-            }
+            const float spine_y = py - 640.0f;
+            auto side_room = [&](float sign) {
+                float hx, hy, hz;
+                float reach = sign * (kWantSide + kSidePad);
+                if (!Sh2RaycastWall(ctx, px, spine_y, pz, px + rx_v * reach, spine_y, pz + rz_v * reach,
+                                    hx, hy, hz)) return kWantSide;
+                return std::clamp(std::hypot(hx - px, hz - pz) - kSidePad, 0.0f, kWantSide);
+            };
+            const float right_room = side_room(1.0f);
+            const float left_room = (right_room < 150.0f || g_tpp.left_shoulder || g_tpp.smooth_side < 0.0f)
+                                        ? side_room(-1.0f) : kWantSide;
+            const bool escape_left = right_room < 150.0f && left_room > right_room + 100.0f;
+            const bool return_right = right_room > 285.0f || (left_room < 120.0f && right_room > left_room + 80.0f);
             if (room_warp) {
-                g_tpp.smooth_side = safe_side;
-                g_tpp.side_hold = 0.0f;
-                g_tpp.smooth_lift = 0.0f;
-                g_tpp.smooth_corner_keep = 1.0f;
-            } else if (std::fabs(safe_side) < std::fabs(g_tpp.smooth_side) || (safe_side * g_tpp.smooth_side < 0.0f)) {
-                // Smooth fast slide instead of instant snap when grazing walls/doorframes
-                g_tpp.smooth_side += (safe_side - g_tpp.smooth_side) * (1.0f - std::exp(-14.0f * dt));
-                g_tpp.side_hold = 0.22f;
-            } else if (g_tpp.side_hold > 0.0f) {
-                g_tpp.side_hold = std::max(0.0f, g_tpp.side_hold - dt);
+                g_tpp.left_shoulder = escape_left;
+                g_tpp.escaping = false;
+                g_tpp.side_hold = g_tpp.side_speed = g_tpp.zoom_speed = 0.0f;
+            } else if (g_tpp.left_shoulder ? return_right : escape_left) {
+                g_tpp.side_hold += dt;
+                if (g_tpp.side_hold >= (g_tpp.left_shoulder && left_room >= 120.0f ? 0.26f : 0.09f)) {
+                    g_tpp.left_shoulder = !g_tpp.left_shoulder;
+                    g_tpp.side_hold = 0.0f;
+                }
             } else {
-                g_tpp.smooth_side += (safe_side - g_tpp.smooth_side) * (1.0f - std::exp(-5.0f * dt));
+                g_tpp.side_hold = 0.0f;
             }
+            const float safe_side = g_tpp.left_shoulder ? -left_room : right_room;
+            g_tpp.smooth_side = room_warp ? safe_side : Sh2CameraSpring(g_tpp.smooth_side, g_tpp.side_speed,
+                                                                        safe_side, 16.0f, 1900.0f, dt);
+            // Let the spring use part of the padding, but not cross the wall during a swap.
+            g_tpp.smooth_side = std::clamp(g_tpp.smooth_side, -left_room - 95.0f, right_room + 95.0f);
 
             // Step 2: Multi-height + side-whisker wall/fence/railing collision probe
             // Smoothly anticipates approaching corners/objects and keeps minimum 360mm standoff from James's body.
@@ -869,31 +881,26 @@ HLE_CDECL(SH2_CamCommit) {
             check_ray(cx, cy_p, cz, p_ex + rx_v * kWhisker, raw_ey, p_ez + rz_v * kWhisker, kWallPad * 0.88f);
             check_ray(cx, cy_p, cz, p_ex - rx_v * kWhisker, raw_ey, p_ez - rz_v * kWhisker, kWallPad * 0.88f);
 
-            // Silky exponential pull-in (no jarring snap!) + 0.24s hysteresis hold + gentle glide-out
+            // Hold the nearest obstruction briefly across gaps in a fence or a doorframe.
             if (room_warp) {
                 g_tpp.smooth_dist = safe_dist;
                 g_tpp.wall_hold = 0.0f;
-            } else if (safe_dist < g_tpp.smooth_dist - 2.0f) {
-                float a_in = 1.0f - std::exp(-20.0f * dt);
-                g_tpp.smooth_dist += (safe_dist - g_tpp.smooth_dist) * a_in;
-                g_tpp.wall_hold = 0.24f;
-            } else if (g_tpp.wall_hold > 0.0f) {
-                g_tpp.wall_hold = std::max(0.0f, g_tpp.wall_hold - dt);
             } else {
-                g_tpp.smooth_dist += (safe_dist - g_tpp.smooth_dist) * (1.0f - std::exp(-4.8f * dt));
+                bool inward = safe_dist < g_tpp.smooth_dist;
+                if (safe_dist < g_tpp.smooth_dist - 8.0f) g_tpp.wall_hold = 0.12f;
+                else g_tpp.wall_hold = std::max(0.0f, g_tpp.wall_hold - dt);
+                if (!inward && g_tpp.wall_hold > 0.0f) safe_dist = g_tpp.smooth_dist;
+                g_tpp.smooth_dist = Sh2CameraSpring(g_tpp.smooth_dist, g_tpp.zoom_speed, safe_dist,
+                                                    inward ? 24.0f : 9.0f, inward ? 3400.0f : 1500.0f, dt);
             }
 
-            // In tight spaces (< 580mm), keep enough shoulder offset so the camera stays outside James's torso,
-            // AND gently lift eye upward over James's shoulder/head (clamped safely below ceiling) so it never clips him!
-            float tight_frac = std::clamp((580.0f - g_tpp.smooth_dist) / 220.0f, 0.0f, 1.0f);
-            float tight_k = std::clamp((g_tpp.smooth_dist - 220.0f) / 360.0f, 0.55f, 1.0f);
-            float eff_side = g_tpp.smooth_side * tight_k;
-            float want_lift = tight_frac * 165.0f;
-            g_tpp.smooth_lift += (want_lift - g_tpp.smooth_lift) * (1.0f - std::exp(-12.0f * dt));
-
-            tx = cx + rx_v * eff_side;
-            ty = cy_p - g_tpp.smooth_lift * 0.45f;  // -Y is UP in SH2
-            tz = cz + rz_v * eff_side;
+            // Keep lateral separation when backing into a wall. Start rising before the
+            // eye crosses the shoulder line, especially when switching sides mid-zoom.
+            float tight = std::clamp((690.0f - std::hypot(cp * g_tpp.smooth_dist, g_tpp.smooth_side)) / 310.0f, 0.0f, 1.0f);
+            float want_lift = tight * tight * (3.0f - 2.0f * tight) * 390.0f;
+            if (room_warp) g_tpp.smooth_lift = want_lift;
+            else g_tpp.smooth_lift += (want_lift - g_tpp.smooth_lift) * (1.0f - std::exp(-14.0f * dt));
+            ty = cy_p - g_tpp.smooth_lift * 0.45f;
 
             float ex = tx - fx_v * g_tpp.smooth_dist;
             float ey = std::clamp(ty - fy_v * g_tpp.smooth_dist - g_tpp.smooth_lift * 0.55f,
@@ -903,80 +910,87 @@ HLE_CDECL(SH2_CamCommit) {
             float out_ty = ty;
             float out_tz = tz;
 
-            // Step 3: Smoothed spine-to-final-eye corner guard (eliminates abrupt jumps AND prevents body clipping!)
-            {
-                float target_keep = 1.0f;
-                float hx = 0.0f, hy = 0.0f, hz = 0.0f;
-                if (Sh2RaycastWall(ctx, cx, cy_p, cz, ex, ey, ez, hx, hy, hz)) {
-                    float vx = ex - cx, vy = ey - cy_p, vz = ez - cz;
-                    float vlen = std::sqrt(vx * vx + vy * vy + vz * vz);
-                    float hlen = std::sqrt((hx - cx) * (hx - cx) + (hy - cy_p) * (hy - cy_p) + (hz - cz) * (hz - cz));
-                    if (vlen > 1.0f && hlen < vlen) {
-                        // Never pull closer than 300mm from James's spine center (keeps near-plane out of his torso/head!)
-                        float min_keep = std::min(1.0f, 300.0f / vlen);
-                        target_keep = std::clamp((hlen - 165.0f) / vlen, min_keep, 1.0f);
-                    }
-                }
-                if (room_warp) {
-                    g_tpp.smooth_corner_keep = target_keep;
-                } else if (target_keep < g_tpp.smooth_corner_keep) {
-                    g_tpp.smooth_corner_keep += (target_keep - g_tpp.smooth_corner_keep) * (1.0f - std::exp(-24.0f * dt));
-                } else {
-                    g_tpp.smooth_corner_keep += (target_keep - g_tpp.smooth_corner_keep) * (1.0f - std::exp(-8.0f * dt));
-                }
-                if (g_tpp.smooth_corner_keep < 0.999f) {
-                    ex = cx + (ex - cx) * g_tpp.smooth_corner_keep;
-                    ey = cy_p + (ey - cy_p) * g_tpp.smooth_corner_keep;
-                    ez = cz + (ez - cz) * g_tpp.smooth_corner_keep;
-                }
-            }
-
-            // Step 4: Hard body-exclusion cylinder around James's torso & head so tight corners NEVER clip inside him!
-            {
-                constexpr float kBodyRadius = 305.0f;
-                float bdx = ex - cx;
-                float bdz = ez - cz;
-                float bdist = std::hypot(bdx, bdz);
-                if (bdist < kBodyRadius && ey > g_tpp.spy - 980.0f) {
-                    // Elevate smoothly above James's head/shoulder when horizontally squeezed inside his body radius
-                    float squeeze = 1.0f - (bdist / kBodyRadius);
-                    float safe_y = std::min(ey, g_tpp.spy - (820.0f + squeeze * 180.0f));
-                    // Verify ceiling clearance above eye so we don't poke through a low ceiling
-                    float chx = 0.0f, chy = 0.0f, chz = 0.0f;
-                    if (Sh2RaycastWall(ctx, cx, cy_p, cz, ex, safe_y - 120.0f, ez, chx, chy, chz)) {
-                        safe_y = std::max(safe_y, chy + 140.0f);
-                    }
-                    ey = safe_y;
-                }
-            }
-
-            // If resuming from a same-room door/examine/cutscene camera, smoothly ease (cubic smoothstep)
-            // over 0.38s into our TPP over-the-shoulder view with wall-collision safety!
-            if (g_tpp.blend_t < 1.0f) {
+            // Orbit the player on return from an inspect/door view. A straight lerp
+            // from the opposite side would take the eye through the player's head.
+            const bool blending = g_tpp.blend_t < 1.0f;
+            if (blending) {
                 g_tpp.blend_t = std::min(1.0f, g_tpp.blend_t + dt / 0.38f);
                 float u = g_tpp.blend_t;
                 float s = u * u * (3.0f - 2.0f * u);
-                ex = g_tpp.blend_start_ex + (ex - g_tpp.blend_start_ex) * s;
+                const float ax = g_tpp.blend_start_ex - px, az = g_tpp.blend_start_ez - pz;
+                const float start = std::atan2(ax, az);
+                const float angle = start + WrapAngle(std::atan2(ex - px, ez - pz) - start) * s;
+                const float radius = std::lerp(std::hypot(ax, az), std::hypot(ex - px, ez - pz), s);
+                ex = px + std::sin(angle) * radius;
                 ey = g_tpp.blend_start_ey + (ey - g_tpp.blend_start_ey) * s;
-                ez = g_tpp.blend_start_ez + (ez - g_tpp.blend_start_ez) * s;
+                ez = pz + std::cos(angle) * radius;
                 out_tx = g_tpp.blend_start_tx + (out_tx - g_tpp.blend_start_tx) * s;
                 out_ty = g_tpp.blend_start_ty + (out_ty - g_tpp.blend_start_ty) * s;
                 out_tz = g_tpp.blend_start_tz + (out_tz - g_tpp.blend_start_tz) * s;
+            }
 
-                // Keep blended eye clear of walls
-                float hx = 0.0f, hy = 0.0f, hz = 0.0f;
-                if (Sh2RaycastWall(ctx, cx, cy_p, cz, ex, ey, ez, hx, hy, hz)) {
-                    float vx = ex - cx, vy = ey - cy_p, vz = ez - cz;
-                    float vlen = std::sqrt(vx * vx + vy * vy + vz * vz);
-                    float hlen = std::sqrt((hx - cx) * (hx - cx) + (hy - cy_p) * (hy - cy_p) + (hz - cz) * (hz - cz));
-                    if (vlen > 1.0f && hlen < vlen) {
-                        float keep = std::max(0.15f, (hlen - 180.0f) / vlen);
-                        ex = cx + vx * keep;
-                        ey = cy_p + vy * keep;
-                        ez = cz + vz * keep;
+            // Final hard limits use the current spine, not the lagged pivot. Extend
+            // the ray so the wall pad engages continuously before reaching contact.
+            float vx = ex - px, vy = ey - spine_y, vz = ez - pz;
+            float len = std::sqrt(vx * vx + vy * vy + vz * vz);
+            float hx, hy, hz;
+            float keep = 1.0f;
+            if (len > 1.0f) {
+                const float reach = 1.0f + 100.0f / len;
+                if (Sh2RaycastWall(ctx, px, spine_y, pz, px + vx * reach, spine_y + vy * reach, pz + vz * reach,
+                                   hx, hy, hz)) {
+                    float along = ((hx - px) * vx + (hy - spine_y) * vy + (hz - pz) * vz) / len;
+                    keep = std::clamp((along - 100.0f) / len, 0.0f, 1.0f);
+                }
+            }
+            if (room_warp || keep < g_tpp.corner_keep) g_tpp.corner_keep = keep;
+            else g_tpp.corner_keep += (keep - g_tpp.corner_keep) * (1.0f - std::exp(-10.0f * dt));
+            ex = px + vx * g_tpp.corner_keep;
+            ey = spine_y + vy * g_tpp.corner_keep;
+            ez = pz + vz * g_tpp.corner_keep;
+
+            constexpr float kBodyRadius = 380.0f;
+            const float horizontal = std::hypot(ex - px, ez - pz);
+            const bool was_escaping = g_tpp.escaping;
+            g_tpp.escaping = false;
+            if (horizontal < 590.0f) {
+                float t = std::clamp((590.0f - horizontal) / (590.0f - kBodyRadius), 0.0f, 1.0f);
+                float raised = std::lerp(ey, std::min(ey, py - 1040.0f), t * t * (3.0f - 2.0f * t));
+                if (raised < ey) {
+                    if (Sh2RaycastWall(ctx, px, spine_y, pz, ex, raised - 80.0f, ez, hx, hy, hz)) {
+                        raised = std::min(ey, std::max(raised, hy + 80.0f));
+                    }
+                    ey = raised;
+                }
+                // Under a low ceiling keep the last clear direction until the normal
+                // boom has room again. Only probe alternatives if that path closes.
+                if (horizontal < kBodyRadius + (was_escaping ? 45.0f : 0.0f) && ey > py - 980.0f) {
+                    const float sign = g_tpp.left_shoulder ? -1.0f : 1.0f;
+                    auto escape = [&](float x, float z) {
+                        if (g_tpp.escaping) return;
+                        if (Sh2RaycastWall(ctx, px, spine_y, pz, px + x * 460.0f, spine_y, pz + z * 460.0f,
+                                           hx, hy, hz)) return;
+                        g_tpp.escaping = true;
+                        g_tpp.escape_x = x;
+                        g_tpp.escape_z = z;
+                        ex = px + x * kBodyRadius;
+                        ey = spine_y;
+                        ez = pz + z * kBodyRadius;
+                    };
+                    if (was_escaping) escape(g_tpp.escape_x, g_tpp.escape_z);
+                    constexpr float diag = 0.70710678f;
+                    for (float back : {1.0f, -1.0f}) {
+                        for (float side : {sign, -sign}) {
+                            escape((side * rx_v - back * sy) * diag, (side * rz_v - back * cy) * diag);
+                            if (back > 0.0f) escape(side * rx_v, side * rz_v);
+                        }
+                        escape(-back * sy, -back * cy);
+                        if (g_tpp.escaping) break;
                     }
                 }
+            }
 
+            if (blending && g_tpp.blend_t < 1.0f) {
                 // Rebuild orthonormal SH2 LH basis (right, down, forward) from (out_target - eye)
                 float dfx = out_tx - ex, dfy = out_ty - ey, dfz = out_tz - ez;
                 float flen = std::sqrt(dfx * dfx + dfy * dfy + dfz * dfz);
