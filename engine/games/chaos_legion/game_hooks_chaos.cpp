@@ -134,6 +134,15 @@ const GameInfo kGame = {
 
 }  // namespace app
 
+// The stage PAC directory has three entries per tile followed by up to eight
+// extra entries tagged with bit 31. The PC loader tests that bit *after*
+// adding the archive base, assuming a Win32 heap below 2 GiB. Our system heap
+// starts at B0000000, so that test skips normal entries and loses tile sync.
+// EDI is only a scratch value for TEST here; keep actual guest pointers intact.
+void ChaosPacOffsetTag(X86Context& ctx, uint8_t*) {
+    ctx.edi -= ctx.esi;
+}
+
 // Preflight the packed groups at 555C38 before 5559C0 relocates their
 // pointers in place. All cursor arithmetic must fit the 32-bit guest.
 namespace {

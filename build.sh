@@ -51,7 +51,9 @@ if [ -f assets/sh3_pc/sh3.exe ] && { [ ! -f "$SH3_MAP" ] || [ "$TOOLS_BUILD/xbe_
     "$TOOLS_BUILD/xbe_recomp" config/silenthill3_pc.toml
 fi
 
-if [ -f assets/chaos_legion/ChaosLegion.exe ] && [ ! -f generated/chaos_legion/x86_func_mapping.cpp ]; then
+CHAOS_MAP=generated/chaos_legion/x86_func_mapping.cpp
+if [ -f assets/chaos_legion/ChaosLegion.exe ] && { [ ! -f "$CHAOS_MAP" ] || [ "$TOOLS_BUILD/xbe_recomp" -nt "$CHAOS_MAP" ] ||
+    [ config/chaos_legion.toml -nt "$CHAOS_MAP" ] || [ assets/chaos_legion/ChaosLegion.exe -nt "$CHAOS_MAP" ]; }; then
     echo "=== Recompiling Chaos Legion (PC PE32 ChaosLegion.exe Bonus) x86 -> C++ ==="
     "$TOOLS_BUILD/xbe_recomp" config/chaos_legion.toml
 fi
