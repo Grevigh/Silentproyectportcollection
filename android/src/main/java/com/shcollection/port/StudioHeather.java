@@ -15,6 +15,23 @@ final class StudioHeather {
         ByteBuffer b=bytes(size); f.seek(at); f.readFully(b.array()); return b;
     }
 
+    static final int[] WIDTH={512,512,512,256}, HEIGHT={512,512,1024,256};
+    private static final int[] TEXTURE={0x80,0x100100,0x200180,0x400200};
+
+    static byte[] original(File archive,int slot) throws IOException {
+        try (RandomAccessFile f=new RandomAccessFile(archive,"r")) {
+            ByteBuffer dir=read(f,0,1280);
+            check(dir.getInt(0)==0x20030507 && dir.getInt(4)==77 && f.length()==164846492);
+            int w=WIDTH[slot], h=HEIGHT[slot], length=w*h*4;
+            int at=dir.getInt(16+47*16), size=dir.getInt(24+47*16);
+            check(at==0xf9299c && size==0x502070 && read(f,at+12,4).getInt()==size-0x440200);
+            int offset=at+size-0x440200+TEXTURE[slot], header=slot==0?96:128;
+            ByteBuffer info=read(f,offset-header,32);
+            check(info.getInt(8)==(w | h<<16) && info.getInt(16)==length && info.getInt(20)==length+header);
+            return read(f,offset,length).array();
+        }
+    }
+
     private static void vertex(ByteBuffer out,StudioRig r,int id,ByteBuffer mdl,float[] uv) throws IOException {
         int p=id*6, j=StudioRig.jointForVertex(r,p), bone=BONES[j], m=0xe0+bone*64;
         float x=r.vertices[p]*840, y=-(.5f+r.vertices[p+1])*840, z=r.vertices[p+2]*840;

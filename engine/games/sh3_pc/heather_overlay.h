@@ -15,10 +15,30 @@ struct Patch {
         uint32_t at, size, count;
         std::vector<uint8_t> body;
     } models[2]{};
-    std::vector<uint8_t> atlas;
+    std::vector<uint8_t> atlas, maps[4];
+    static constexpr uint32_t offsets[]={0x80,0x100100,0x200180,0x400200};
     bool ready=false;
 
     explicit Patch(const std::filesystem::path& path) {
+        loadModel(path);
+        if (ready) return; // Custom meshes have their own atlas and UV layout.
+        constexpr uint32_t sizes[]={0x100000,0x100000,0x200000,0x40000};
+        for (int i=0;i<4;i++) {
+            auto name="sh3-heather-"+std::to_string(i)+".bgra";
+            std::ifstream file(path.parent_path()/name,std::ios::binary|std::ios::ate);
+            if (!file || file.tellg()!=sizes[i]) continue;
+            file.seekg(0); maps[i].resize(sizes[i]);
+            if (!file.read(reinterpret_cast<char*>(maps[i].data()),sizes[i])) maps[i].clear();
+            else ready=true;
+        }
+        if (ready) {
+            models[0].at=0xf9299c; models[0].size=0x502070;
+            models[1].at=0x239520c; models[1].size=0x501d50;
+            atlas.clear();
+        }
+    }
+
+    void loadModel(const std::filesystem::path& path) {
         std::ifstream in(path,std::ios::binary);
         auto word=[&]() {
             uint32_t v=0;
@@ -50,6 +70,11 @@ struct Patch {
             hit=true;
         };
         for (const auto& m:models) {
+            if (atlas.empty()) {
+                for (int i=0;i<4;i++) if (!maps[i].empty())
+                    copy(m.at+m.size-0x440200+offsets[i],maps[i].data(),maps[i].size());
+                continue;
+            }
             const uint32_t zero=0;
             copy(m.at+0x80,&m.count,4);
             copy(m.at+0x88,&zero,4);

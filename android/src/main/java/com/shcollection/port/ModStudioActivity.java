@@ -21,7 +21,7 @@ public final class ModStudioActivity extends Activity {
     private TextView status, picker;
     private File cache, source;
     private boolean heather, james;
-    private TextView apply, export, reset;
+    private TextView apply, export, reset, textures;
     private float lastX;
     private boolean active;
     private final Runnable tick=new Runnable() {
@@ -134,6 +134,7 @@ public final class ModStudioActivity extends Activity {
         picker=label(box,"Import GLB / ZIP",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1));
         style(picker,0xff88f4eb);
+        if (heather) textures=label(box,"Heather · PNG textures",v->textureMenu());
         choices(box,true,"Studio","Clay","Metal","Unlit");
         choices(box,false,"T-Pose","Idle","Walk","Run");
         LinearLayout tools=row(box);
@@ -160,6 +161,7 @@ public final class ModStudioActivity extends Activity {
 
     private void controls(boolean ready) {
         picker.setEnabled(ready);
+        if (textures!=null) { textures.setEnabled(ready); textures.setAlpha(ready?1f:.45f); }
         apply.setEnabled(ready && preview.model!=null);
         reset.setEnabled(ready && cache.exists());
         export.setEnabled(ready && source.isFile());
@@ -195,6 +197,74 @@ public final class ModStudioActivity extends Activity {
         runOnUiThread(()->{
             if (isDestroyed() || isFinishing()) return;
             controls(true); status.setText(message);
+        });
+    }
+
+    private File textureFile(int slot) {
+        return new File(getFilesDir(),"sh3-heather-"+slot+".bgra");
+    }
+
+    private void textureMenu() {
+        String[] names=new String[4];
+        for (int i=0;i<names.length;i++) names[i]="Map "+(i+1)+"   ·   "+StudioHeather.WIDTH[i]+" × "+
+                StudioHeather.HEIGHT[i]+(textureFile(i).isFile()?"   ·   Custom":"");
+        new android.app.AlertDialog.Builder(this).setTitle("Original Heather · textures")
+                .setItems(names,(dialog,slot)->{
+                    File file=textureFile(slot);
+                    String[] actions=file.isFile()?new String[]{"Export original PNG","Import PNG","Restore this map"}:
+                            new String[]{"Export original PNG","Import PNG"};
+                    new android.app.AlertDialog.Builder(this).setTitle(names[slot]).setItems(actions,(menu,action)->{
+                        if (action==2) { status.setText(file.delete()?"Map restored · restart SH3":"Cannot restore map"); return; }
+                        Intent intent=new Intent(action==0?Intent.ACTION_CREATE_DOCUMENT:Intent.ACTION_OPEN_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE).setType("image/png");
+                        if (action==0) intent.putExtra(Intent.EXTRA_TITLE,"Heather-"+(slot+1)+".png");
+                        startActivityForResult(intent,10+slot+4*action);
+                    }).show();
+                }).show();
+    }
+
+    private void textureDocument(int slot,boolean importing,Uri uri) {
+        controls(false); status.setText(importing?"Reading PNG…":"Exporting original map…");
+        worker.execute(()->{
+            int w=StudioHeather.WIDTH[slot], h=StudioHeather.HEIGHT[slot];
+            android.graphics.Bitmap bitmap=null;
+            try {
+                File exe=ProjectStorage.findSh3PcExe(this);
+                if (exe==null) throw new IOException();
+                byte[] bytes=StudioHeather.original(new File(exe.getParentFile(),"data/chrpl.arc"),slot);
+                java.nio.IntBuffer pixels=java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+                int[] colors=new int[w*h];
+                if (importing) {
+                    android.graphics.BitmapFactory.Options options=new android.graphics.BitmapFactory.Options();
+                    options.inJustDecodeBounds=true;
+                    try (InputStream in=getContentResolver().openInputStream(uri)) {
+                        android.graphics.BitmapFactory.decodeStream(in,null,options);
+                    }
+                    if (options.outWidth!=w || options.outHeight!=h || !"image/png".equals(options.outMimeType)) {
+                        done("Expected a "+w+" × "+h+" PNG"); return;
+                    }
+                    try (InputStream in=getContentResolver().openInputStream(uri)) {
+                        bitmap=android.graphics.BitmapFactory.decodeStream(in);
+                    }
+                    if (bitmap==null || bitmap.getWidth()!=w || bitmap.getHeight()!=h) throw new IOException();
+                    bitmap.getPixels(colors,0,w,0,0,w,h);
+                    pixels.put(colors);
+                    File tmp=File.createTempFile("map-",".tmp",getFilesDir());
+                    try {
+                        try (FileOutputStream out=new FileOutputStream(tmp)) { out.write(bytes); }
+                        if (!tmp.renameTo(textureFile(slot))) throw new IOException();
+                    } finally { tmp.delete(); }
+                    done(cache.exists()?"Map saved · Restore Original to use it instead of GLB":"Map installed · restart SH3");
+                } else {
+                    pixels.get(colors);
+                    bitmap=android.graphics.Bitmap.createBitmap(colors,w,h,android.graphics.Bitmap.Config.ARGB_8888);
+                    try (OutputStream out=getContentResolver().openOutputStream(uri,"wt")) {
+                        if (out==null || !bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out)) throw new IOException();
+                    }
+                    done("Original map exported · "+w+" × "+h);
+                }
+            } catch (IOException | RuntimeException e) { done("Check the SH3 archive and PNG file"); }
+            finally { if (bitmap!=null) bitmap.recycle(); }
         });
     }
 
@@ -280,7 +350,8 @@ public final class ModStudioActivity extends Activity {
         super.onActivityResult(code,result,data);
         if (result!=RESULT_OK || data==null || data.getData()==null) return;
         Uri uri=data.getData();
-        if (code==1) load(uri);
+        if (heather && code>=10 && code<18) textureDocument((code-10)%4,code>=14,uri);
+        else if (code==1) load(uri);
         else if (code==2) {
             controls(false);
             worker.execute(()->{
