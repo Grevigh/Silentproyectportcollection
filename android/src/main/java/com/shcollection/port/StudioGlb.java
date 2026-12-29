@@ -9,6 +9,7 @@ final class StudioGlb {
     private final JSONObject root;
     private final ByteBuffer bin;
     private final JSONArray nodes;
+    private final Map<Integer,Integer> humanoid=new HashMap<>();
     private final Set<Integer> visited=new HashSet<>();
     private interface Part { void write(StudioRig rig) throws Exception; }
     private final List<Part> parts=new ArrayList<>();
@@ -31,6 +32,17 @@ final class StudioGlb {
         bin=data.slice().order(ByteOrder.LITTLE_ENDIAN);
         bin.limit(buf.getInt("byteLength"));
         nodes=root.getJSONArray("nodes");
+        JSONObject ext=root.optJSONObject("extensions");
+        if (ext!=null) {
+            JSONObject vrm=ext.optJSONObject("VRMC_vrm");
+            JSONObject body=vrm==null?null:vrm.optJSONObject("humanoid");
+            JSONObject roles=body==null?null:body.optJSONObject("humanBones");
+            if (roles!=null) for (Iterator<String> it=roles.keys();it.hasNext();) {
+                String role=it.next();
+                int joint=StudioRig.bone(role);
+                if (joint>=0) humanoid.put(roles.getJSONObject(role).getInt("node"),joint);
+            }
+        }
         JSONArray roots=root.getJSONArray("scenes").getJSONObject(root.optInt("scene",0)).getJSONArray("nodes");
         for (int i=0;i<roots.length();i++) visit(roots.getInt(i),new float[]{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1},0);
     }
@@ -84,7 +96,11 @@ final class StudioGlb {
                 map=skins.get(skin);
                 if (map==null) {
                     map=new int[bones.length()];
-                    for (int i=0;i<map.length;i++) map[i]=StudioRig.bone(nodes.getJSONObject(bones.getInt(i)).optString("name"));
+                    for (int i=0;i<map.length;i++) {
+                        int nodeId=bones.getInt(i);
+                        Integer role=humanoid.get(nodeId);
+                        map[i]=role!=null?role:StudioRig.bone(nodes.getJSONObject(nodeId).optString("name"));
+                    }
                     skins.put(skin,map);
                 }
             }

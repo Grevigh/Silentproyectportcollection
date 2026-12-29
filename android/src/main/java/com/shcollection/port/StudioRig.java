@@ -81,7 +81,8 @@ final class StudioRig {
         joint(1,0,shoulder); joint(2,0,.43f);
         for (int side=0;side<2;side++) {
             int s=side==0?1:-1, a=3+side*3, leg=a+6;
-            joint(a,s*.105f,shoulder); joint(a+1,s*(reach+.105f)*.5f,shoulder); joint(a+2,s*reach,shoulder);
+            joint(a,s*.105f,shoulder); joint(a+1,s*(.105f+.43f*(reach-.105f)),shoulder);
+            joint(a+2,s*(.105f+.79f*(reach-.105f)),shoulder);
             joint(leg,s*.055f,-.015f); joint(leg+1,s*.058f,-.245f); joint(leg+2,s*.06f,-.46f);
         }
         for (int i=0;i<vertices.length;i+=6) {
@@ -91,11 +92,13 @@ final class StudioRig {
             if (y<.035f) {
                 if (y>-.065f) blend(i,0,leg,(y+.065f)*10);
                 else blend(i,leg,leg+1,(y+.29f)/.09f);
-            } else if (longSkirt && y>shoulder+.06f) {
+            } else if (y>shoulder+.06f && (x<.105f || longSkirt || y>shoulder+.11f)) {
                 // Keep wide headwear off the shoulder and elbow joints.
                 blend(i,2,1,(y-shoulder-.06f)/.035f);
             } else if (x>.075f && Math.abs(y-shoulder)<.11f) {
                 if (x<.15f) blend(i,arm,0,(x-.075f)/.075f);
+                else if (x>Math.abs(joints[(arm+2)*3])-.025f)
+                    blend(i,arm+1,arm+2,(Math.abs(joints[(arm+2)*3])+.025f-x)/.05f);
                 else blend(i,arm,arm+1,(Math.abs(joints[(arm+1)*3])+.04f-x)/.08f);
             } else blend(i,0,1,1-y/shoulder);
         }
@@ -196,7 +199,11 @@ final class StudioRig {
         for (int i=0;i<remap.length;i++) {
             int p=i*6;
             int key=jointForVertex(r,p);
-            for (int k=0;k<3;k++) key=key*512+Math.round(r.vertices[p+k]*grid);
+            // Spend more of the Heather budget on faces and fingers. Keep the
+            // scale tied to the joint already encoded in the cell key.
+            boolean detail=preserveUV && (key==2 || key==5 || key==8);
+            int resolution=detail?grid*5/4:grid;
+            for (int k=0;k<3;k++) key=key*512+Math.round(r.vertices[p+k]*resolution);
             int slot=(key*0x9e3779b9)>>>16;
             while (cells[slot]!=0 && keys[slot]!=key) slot=(slot+1)&65535;
             int match=cells[slot]-1;
@@ -222,16 +229,19 @@ final class StudioRig {
 
     static int bone(String name) {
         String n=name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]","").replace("mixamorig","");
+        // VRoid J_Bip_L_*, Blender .L/.R, Mixamo and VRM humanoid names.
+        if (n.startsWith("jbipl")) n="left"+n.substring(5);
+        if (n.startsWith("jbipr")) n="right"+n.substring(5);
         if (n.endsWith("hips") || n.equals("pelvis")) return 0;
-        if (n.contains("spine") || n.endsWith("chest")) return 1;
+        if (n.contains("spine") || n.contains("chest") || n.contains("shoulder")) return 1;
         if (n.endsWith("head") || n.endsWith("neck")) return 2;
         int a=n.contains("left") || n.endsWith("l")?3:n.contains("right") || n.endsWith("r")?6:-1;
         if (a<0) return -1;
-        if (n.contains("hand")) return a+2;
+        if (n.contains("hand") || n.contains("thumb") || n.contains("index") || n.contains("little") || n.contains("ringproximal") || n.contains("ringintermediate") || n.contains("ringdistal") || n.contains("middle")) return a+2;
         if (n.contains("forearm") || n.contains("lowerarm")) return a+1;
         if (n.contains("arm")) return a;
-        if (n.contains("foot")) return a+8;
+        if (n.contains("foot") || n.contains("toe")) return a+8;
         if (n.contains("upleg") || n.contains("upperleg") || n.contains("thigh")) return a+6;
-        return n.contains("leg") || n.contains("shin")?a+7:-1;
+        return n.contains("leg") || n.contains("shin") || n.contains("calf")?a+7:-1;
     }
 }

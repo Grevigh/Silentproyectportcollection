@@ -32,13 +32,32 @@ final class StudioHeather {
         }
     }
 
-    private static void vertex(ByteBuffer out,StudioRig r,int id,ByteBuffer mdl,float[] uv) throws IOException {
+    // Area-weighted surface normals in GLB space. Accumulate before reducing
+    // the mesh so fine features still influence the lighting of retained points.
+    private static float[] normals(StudioRig r) {
+        float[] n=new float[r.vertices.length/2], v=r.vertices;
+        for (int i=0;i<r.indices.length;i+=3) {
+            int a=r.indices[i]*6,b=r.indices[i+1]*6,c=r.indices[i+2]*6;
+            float x=v[b]-v[a],y=v[b+1]-v[a+1],z=v[b+2]-v[a+2];
+            float u=v[c]-v[a],w=v[c+1]-v[a+1],t=v[c+2]-v[a+2];
+            for (int k=i;k<i+3;k++) {
+                int p=r.indices[k]*3;
+                n[p]+=y*t-z*w; n[p+1]+=z*u-x*t; n[p+2]+=x*w-y*u;
+            }
+        }
+        return n;
+    }
+
+    private static void vertex(ByteBuffer out,StudioRig r,int id,ByteBuffer mdl,float[] uv,float[] normals) throws IOException {
         int p=id*6, j=StudioRig.jointForVertex(r,p), bone=BONES[j], m=0xe0+bone*64;
         float x=r.vertices[p]*840, y=-(.5f+r.vertices[p+1])*840, z=r.vertices[p+2]*840;
+        float nx=normals[id*3],ny=-normals[id*3+1],nz=normals[id*3+2];
         // Bring horizontal T-pose arms down to the native relaxed bind pose.
         if (j>=3 && j<=8) {
             float side=j<6?1:-1;
             float along=side*x-88, down=y+680;
+            float rx=.39f*nx-side*.92f*ny;
+            ny=side*.92f*nx+.39f*ny; nx=rx;
             x=side*(77+.39f*along-.92f*down); y=-683+.92f*along+.39f*down;
         }
         x-=mdl.getFloat(m+48); y-=mdl.getFloat(m+52); z-=mdl.getFloat(m+56);
@@ -48,11 +67,16 @@ final class StudioHeather {
             check(Math.abs(local)<2500); out.putFloat(local);
         }
         out.putFloat(1).putLong(0).putInt(j*0x01010101);
-        out.putFloat(0).putFloat(0).putFloat(1);
+        float length=(float)Math.sqrt(nx*nx+ny*ny+nz*nz);
+        if (length<1e-12f) { nx=ny=0; nz=length=1; }
+        for (int k=0;k<3;k++) {
+            int row=m+k*16;
+            out.putFloat((nx*mdl.getFloat(row)+ny*mdl.getFloat(row+4)+nz*mdl.getFloat(row+8))/length);
+        }
         out.putFloat(uv[id*2]).putFloat(uv[id*2+1]);
     }
 
-    private static ByteBuffer build(StudioRig r,ByteBuffer mdl,float[] uv,int budget,int grid) throws IOException {
+    private static ByteBuffer build(StudioRig r,ByteBuffer mdl,float[] uv,float[] normals,int budget,int grid) throws IOException {
         int[] remap=StudioRig.simplify(r,grid,true);
         if (remap==null) return null;
         ByteBuffer out=bytes(budget);
@@ -66,10 +90,15 @@ final class StudioHeather {
                 if (local[a]==0) { ids[nv]=a; local[a]=++nv; }
                 if (local[b]==0) { ids[nv]=b; local[b]=++nv; }
                 if (local[c]==0) { ids[nv]=c; local[c]=++nv; }
-                // Degenerate ends isolate triangles without changing strip parity.
-                strip[ni++]=local[a]-1; strip[ni++]=local[a]-1; strip[ni++]=local[b]-1;
-                strip[ni++]=local[c]-1; strip[ni++]=local[c]-1; strip[ni++]=local[c]-1;
+                // Repeat the previous endpoint and next start to isolate faces.
+                // Five indices per face flip parity; swap the final pair on
+                // alternating faces to keep the native strip winding stable.
+                if (ni>0) { strip[ni]=strip[ni-1]; ni++; }
+                boolean reverse=(ni&1)!=0;
+                strip[ni++]=local[a]-1; strip[ni++]=local[a]-1;
+                strip[ni++]=local[reverse?c:b]-1; strip[ni++]=local[reverse?b:c]-1;
             }
+            if ((ni&1)!=0) { strip[ni]=strip[ni-1]; ni++; }
             if (ni==0) break;
             int start=out.position(), index=HEADER+48*nv, size=(index+4*ni+15)&~15;
             if (size>out.remaining() || ++parts>55) return null;
@@ -78,7 +107,7 @@ final class StudioHeather {
             for (int k=0;k<fields.length;k++) out.putInt(start+k*4,fields[k]);
             for (int bone:BONES) out.putShort((short)bone);
             out.putShort((short)0); out.put(mdl.array(),START+0xb0,16);
-            for (int k=0;k<nv;k++) { vertex(out,r,ids[k],mdl,uv); local[ids[k]]=0; }
+            for (int k=0;k<nv;k++) { vertex(out,r,ids[k],mdl,uv,normals); local[ids[k]]=0; }
             for (int k=0;k<ni;k++) out.putInt(strip[k]);
             out.position(start+size);
         }
@@ -94,6 +123,8 @@ final class StudioHeather {
             check(dir.getInt(0)==0x20030507 && dir.getInt(4)==77 && f.length()==164846492);
             DataOutputStream out=new DataOutputStream(stream);
             out.writeInt(0x53484d31);
+            float[] normals=normals(r);
+            int best=160;
             for (int entry:new int[]{47,51}) {
                 int at=dir.getInt(16+entry*16), size=dir.getInt(24+entry*16);
                 ByteBuffer mdl=read(f,at,START+HEADER);
@@ -103,9 +134,10 @@ final class StudioHeather {
                 ByteBuffer image=read(f,at+tex+32,96);
                 check(image.getInt(8)==0x02000200 && image.getInt(16)==1048576);
                 ByteBuffer body=null;
-                for (int grid:new int[]{128,96,72,56,44,32,24,16}) {
-                    body=build(r,mdl,uv,tex-START,grid);
-                    if (body!=null) break;
+                for (int grid:new int[]{160,144,128,120,112,108,104,100,96,92,88,84,82,80,78,76,74,72,70,68,66,64,62,60,58,56,54,52,48,44,40,36,32,24,16}) {
+                    if (grid>best) continue;
+                    body=build(r,mdl,uv,normals,tex-START,grid);
+                    if (body!=null) { best=grid; break; }
                 }
                 check(body!=null);
                 out.writeInt(at); out.writeInt(size); out.writeInt(mdl.getInt(0x80)); out.writeInt(body.limit());
