@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
@@ -15,6 +16,7 @@ import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -30,13 +32,17 @@ import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.RadioButton;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.util.List;
 
 /**
  * Silent Hill Collection — Ultra-Minimalist Launcher (Silent Hill 2 · 3 · 4).
@@ -77,6 +83,7 @@ public final class LauncherActivity extends Activity {
 
     private static final int REQ_PICK_BG_IMAGE = 7711;
     private static final int REQ_PICK_BG_VIDEO = 7712;
+    private static final int REQ_PICK_SH3_MOD = 7713;
     private static final String LAUNCHER_PREFS = "shcollection_launcher_bg";
     private static final String KEY_LAYOUT_VERTICAL = "layout_vertical";
 
@@ -111,6 +118,8 @@ public final class LauncherActivity extends Activity {
     private AlertDialog helpDialog;
     private AlertDialog aboutDialog;
     private AlertDialog updateDialog;
+    private AlertDialog modsDialog;
+    private TextView modsButton;
     private TextView updateBadgeBtn;
     private UpdateChecker.ReleaseInfo availableUpdate;
     private long lastUpdateCheckMs = 0L;
@@ -213,6 +222,7 @@ public final class LauncherActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (modsDialog != null) modsDialog.dismiss();
         releaseVideoBackground();
         super.onDestroy();
     }
@@ -333,6 +343,13 @@ public final class LauncherActivity extends Activity {
         LinearLayout cornerRow = new LinearLayout(this);
         cornerRow.setOrientation(LinearLayout.HORIZONTAL);
         cornerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        modsButton = makeMinimalActionBtn("MODS", true, v -> showSh3Mods());
+        modsButton.setContentDescription("Mod Silent Hill 3");
+        modsButton.setFocusable(true);
+        LinearLayout.LayoutParams modsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
+        modsLp.rightMargin = dp(8);
+        cornerRow.addView(modsButton, modsLp);
 
         TextView bgBtn = new TextView(this);
         bgBtn.setText("BG");
@@ -676,6 +693,7 @@ public final class LauncherActivity extends Activity {
 
     private void updateSelectedViews() {
         GameEntry g = games[selectedIndex];
+        modsButton.setVisibility(ProjectStorage.GAME_SH3.equals(g.id) ? View.VISIBLE : View.GONE);
         dockTitleView.setText(g.title);
         heroTitleView.setText(g.title);
         boolean isWip = ProjectStorage.GAME_CHAOS.equals(g.id);
@@ -1297,6 +1315,153 @@ public final class LauncherActivity extends Activity {
         }
     }
 
+    private Sh3Mods sh3Mods() {
+        if (!ProjectStorage.hasAllFilesAccess(this)) {
+            showStoragePermissionDialog();
+            return null;
+        }
+        File exe = ProjectStorage.findSh3PcExe(this);
+        if (exe == null) {
+            Toast.makeText(this, "sh3.exe belum ditemukan", Toast.LENGTH_SHORT).show();
+            return null;
+        }
+        return new Sh3Mods(exe.getParentFile());
+    }
+
+    private void showModsPanel(ScrollView scroll, boolean busy) {
+        if (modsDialog != null) modsDialog.dismiss();
+        modsDialog = new AlertDialog.Builder(this).setView(scroll).setCancelable(!busy).create();
+        modsDialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        modsDialog.show();
+        int width = Math.min(dp(480), (int) (getResources().getDisplayMetrics().widthPixels * 0.90f));
+        modsDialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private void showSh3Mods() {
+        Sh3Mods mods = sh3Mods();
+        if (mods == null) return;
+        List<Sh3Mods.Pack> packs;
+        String selected;
+        try {
+            packs = mods.list();
+            selected = mods.active();
+        } catch (IOException e) {
+            Toast.makeText(this, "Gagal membaca mod: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        String active = Sh3Mods.OFF;
+        for (Sh3Mods.Pack p : packs) if (p.id.equals(selected)) active = selected;
+
+        LinearLayout box = new LinearLayout(this);
+        ScrollView scroll = makeMinimalModalShell(box);
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = makeSectionLabel("SILENT HILL 3  /  MODS");
+        title.setLetterSpacing(0);
+        title.setTextSize(13f);
+        header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView add = makeMinimalActionBtn("Impor ZIP", true, v -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
+                            "application/zip", "application/x-zip-compressed", "application/octet-stream"});
+            try {
+                startActivityForResult(pick, REQ_PICK_SH3_MOD);
+                modsDialog.dismiss();
+            } catch (android.content.ActivityNotFoundException e) {
+                Toast.makeText(this, "Pemilih file tidak ditemukan", Toast.LENGTH_SHORT).show();
+            }
+        });
+        add.setFocusable(true);
+        header.addView(add);
+        box.addView(header);
+        box.addView(makeMinimalDivider(10, 2));
+        for (Sh3Mods.Pack pack : packs) {
+            boolean checked = pack.id.equals(active);
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(52));
+            RadioButton choice = new RadioButton(this);
+            choice.setChecked(checked);
+            choice.setText(pack.title + "\n" + pack.detail);
+            choice.setTextColor(checked ? 0xFFFCA5A5 : 0xFFE2E8F0);
+            choice.setButtonTintList(android.content.res.ColorStateList.valueOf(checked ? 0xFFFB7185 : 0xFF94A3B8));
+            choice.setTextSize(12f);
+            choice.setPadding(dp(6), dp(8), dp(6), dp(8));
+            choice.setOnClickListener(v -> {
+                if (checked) return;
+                try {
+                    mods.select(pack.id);
+                    showSh3Mods();
+                } catch (IOException e) {
+                    choice.setChecked(false);
+                    Toast.makeText(this, "Gagal memilih mod: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+            row.addView(choice, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (!checked && !pack.id.equals(Sh3Mods.OFF) && !pack.id.equals(Sh3Mods.MANUAL)) {
+                ImageView remove = new ImageView(this);
+                remove.setImageResource(android.R.drawable.ic_menu_delete);
+                remove.setColorFilter(0xFF94A3B8);
+                remove.setPadding(dp(12), dp(12), dp(12), dp(12));
+                remove.setContentDescription("Hapus " + pack.title);
+                remove.setTooltipText("Hapus paket");
+                remove.setFocusable(true);
+                remove.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Hapus paket?")
+                        .setMessage(pack.title).setNegativeButton("Batal", null)
+                        .setPositiveButton("Hapus", (dialog, which) -> {
+                            try {
+                                mods.remove(pack.id);
+                                showSh3Mods();
+                            } catch (IOException e) {
+                                Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+                            }
+                        }).show());
+                row.addView(remove, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            }
+            box.addView(row);
+        }
+        box.addView(makeMinimalDivider(2, 10));
+        TextView done = makeMinimalActionBtn("Selesai", false, v -> modsDialog.dismiss());
+        done.setFocusable(true);
+        box.addView(done);
+        showModsPanel(scroll, false);
+    }
+
+    private void importSh3Mod(Uri uri) {
+        Sh3Mods mods = sh3Mods();
+        if (mods == null) return;
+        LinearLayout box = new LinearLayout(this);
+        ScrollView scroll = makeMinimalModalShell(box);
+        box.addView(makeSectionLabel("MENGIMPOR MOD SH3"));
+        box.addView(new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal));
+        ((ProgressBar) box.getChildAt(1)).setIndeterminate(true);
+        showModsPanel(scroll, true);
+        new Thread(() -> {
+            String result;
+            try {
+                String name = "Mod SH3";
+                try (Cursor c = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                    if (c != null && c.moveToFirst() && !c.isNull(0)) name = c.getString(0);
+                }
+                try (InputStream input = getContentResolver().openInputStream(uri)) {
+                    if (input == null) throw new IOException("ZIP tidak bisa dibuka");
+                    result = "Berhasil diimpor: " + mods.importZip(input, name, getCacheDir());
+                }
+            } catch (java.util.zip.ZipException e) {
+                result = "ZIP rusak atau tidak didukung";
+            } catch (IOException | RuntimeException e) {
+                result = "Gagal impor: " + e.getMessage();
+            }
+            String message = result;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                modsDialog.dismiss();
+                showSh3Mods();
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            });
+        }, "sh3-mod-import").start();
+    }
+
     private void showBackgroundPickerMenu() {
         String[] items = new String[] {"Pilih Gambar (JPG/PNG)", "Pilih Video (MP4)", "Reset Default"};
         new AlertDialog.Builder(this)
@@ -1409,6 +1574,14 @@ public final class LauncherActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_SH3_MOD) {
+            for (int i = 0; i < games.length; i++) {
+                if (ProjectStorage.GAME_SH3.equals(games[i].id)) selectGame(i, false);
+            }
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) importSh3Mod(data.getData());
+            else showSh3Mods();
+            return;
+        }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         if (requestCode == REQ_PICK_BG_IMAGE) {

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +29,22 @@ namespace {
 
 std::string g_game_dir;
 std::string g_save_dir;
+#if defined(SH_GAME_SH3_PC)
+fs::path g_mod_root;
+
+fs::path SelectedModRoot(const fs::path& game) {
+    const auto mods = game / "mods";
+    std::ifstream selection(mods / "active.txt", std::ios::binary);
+    if (!selection) return mods;  // existing manual installs
+    char id[33]{};
+    selection.read(id, sizeof(id));
+    const std::string value(id, size_t(selection.gcount()));
+    if (value == "manual") return mods;
+    if (value.size() == 32 && value.find_first_not_of("0123456789abcdef") == std::string::npos)
+        return mods / "packs" / value;
+    return {};  // off, malformed, or incomplete selection
+}
+#endif
 #ifdef SH_GAME_CHAOS
 std::string g_cur_dir = "C:\\Chaos Legion";
 #else
@@ -345,10 +362,10 @@ std::string ResolveWinPath(const std::string& win_path, bool for_write) {
 #if defined(SH_GAME_SH3_PC)
     // SH3 PC replacement archives mirror data/ under mods/ next to sh3.exe.
     // Only probe on a path-cache miss; saves, configs and writes never use this layer.
-    if (!for_write && low.ends_with(".arc")) {
+    if (!for_write && !g_mod_root.empty() && low.ends_with(".arc")) {
         const std::string rel = fs::path(low).lexically_normal().generic_string();
         if (rel.starts_with("data/") && rel.find_first_of("*?") == std::string::npos) {
-            auto mod = ResolveCaseInsensitive(fs::path(g_game_dir) / "mods", rel);
+            auto mod = ResolveCaseInsensitive(g_mod_root, rel);
             std::error_code ec;
             if (fs::is_regular_file(mod, ec) && fs::file_size(mod, ec) > 0 && !ec) {
                 resolved = std::move(mod);
@@ -1852,6 +1869,9 @@ void ResolvePeImports(const xbe::Image& img, const std::string& game_dir, const 
     s_defaultGuestStack = std::max(0x40000u, img.DefaultStackSize());
     g_game_dir = game_dir;
     g_save_dir = data_dir;
+#if defined(SH_GAME_SH3_PC)
+    g_mod_root = SelectedModRoot(game_dir);
+#endif
     {
         std::lock_guard<std::mutex> lk(g_path_cache_lock);
         g_path_cache.clear();
