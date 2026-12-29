@@ -17,7 +17,6 @@
 #include "core/storage.h"
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
 #include "core/save_anywhere.h"
-#include "video/studio_mesh.h"
 #endif
 #include "input/pad_hub.h"
 
@@ -74,43 +73,6 @@ static std::string FromJString(JNIEnv* env, jstring js) {
 }
 
 extern "C" {
-
-JNIEXPORT jstring JNICALL Java_com_shcollection_port_NativeEngine_nativeStudioMesh(
-    JNIEnv* env, jclass, jint action) {
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-    using namespace br::studio;
-    if (!loaded) return env->NewStringUTF("");
-    int n = available.load();
-    if (action == 1) { available = 0; result = Idle; mode = Scan; }
-    else if (action == 4) { mode = Off; result = Idle; }
-    else if (n > 0 && (action == 2 || action == -2)) {
-        const int next = mode == Hide ? (selected + (action > 0 ? 1 : n - 1)) % n : selected.load();
-        selected = next;
-        result = Idle;
-        mode = Hide;
-    } else if (action == 3 && n > 0 && mode != Scan) {
-        if (mode == Replace) return env->NewStringUTF("Already testing. RESET to restore.");
-        if (mode != Hide) return env->NewStringUTF("Pick a mesh with < > first");
-        if (result != Hidden) return env->NewStringUTF("Resume until the selected mesh disappears");
-        result = Idle;
-        mode = Replace;
-    }
-    const int state = mode.load(), status = result.load();
-    if (state == Scan) return env->NewStringUTF("Resume to scan");
-    if (status == Empty) return env->NewStringUTF("No mesh. Rescan with MC visible");
-    if (!n) return env->NewStringUTF("SCAN first, then RESUME");
-    if (status == Rejected) return env->NewStringUTF("Swap failed. Try another mesh");
-    const char* label = state == Off ? "Pick" : status == Missing ? "Not visible" :
-        state == Hide ? (status == Hidden ? "Hidden" : "Resume to hide") :
-        (status == Applied ? "Swapped" : "Resume to swap");
-    char text[64];
-    std::snprintf(text, sizeof(text), "%s %d/%d", label, selected.load()+1, n);
-    return env->NewStringUTF(text);
-#else
-    return env->NewStringUTF("");
-#endif
-}
-
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     g_vm = vm;

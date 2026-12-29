@@ -41,9 +41,6 @@
 #include "video/etc2_transcode.h"
 #include "video/gpu_profile.h"
 #include "video/shader_compiler.h"
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-#include "video/studio_mesh.h"
-#endif
 
 namespace gpu {
 
@@ -2055,9 +2052,6 @@ private:
     uint32_t guest_w_ = 640, guest_h_ = 480;
     float scale_ = 1.0f;
     Assembled asm_;
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-    br::studio::Adapter studio_;
-#endif
     OverlayTracker overlays_;
     std::vector<uint8_t> tex_px_;
 #if defined(SH_GAME_SH3_PC)
@@ -2100,15 +2094,6 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
         return true;
     }
     br::shader::Init(br::storage::Paths().shader_cache);
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-    studio_.init(br::storage::Paths().internal_dir,
-#ifdef SH_GAME_SH3_PC
-                 "sh3"
-#else
-                 br::storage::kGameId
-#endif
-    );
-#endif
     if (!CreateInstance() || !CreateSurface() || !PickDevice() || !CreateDevice()) return false;
     alloc_.Init(pd_, dev_);
     if (!CreateLayouts() || !CreateFrames() || !CreateSwapchain() || !CreateFixedImages()) return false;
@@ -4471,9 +4456,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (DepthCopy(s)) return;
     Assembled& a = asm_;
     if (!Assemble(s, prim, start, count, indices, a)) return;
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-    if (s.rs[kRsZEnable] && studio_.draw(a)) return;
-#endif
 
     // the targets, CPU writes to them first
     Target* rt = EnsureTarget(s.rt, false);
@@ -4647,9 +4629,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         bool is_temp = !a.vertices.empty() || (!a.gathered[i].empty() && b.src == a.gathered[i].data());
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-        is_temp |= studio_.transient(b.src);
-#endif
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
         if (!is_temp && LookupOrCacheStaticGeo(b.src, b.bytes, vbufs[i], voffs[i])) {
             continue;
@@ -5450,9 +5429,6 @@ void VulkanBackend::Present(const Surface& front) {
     }
     gpu::g_perf_acq_ns.fetch_add(acq_ns, std::memory_order_relaxed);
     presents_++;
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH3_PC) || defined(SH_GAME_SH4)
-    studio_.frame();
-#endif
     overlays_.NextFrame(presents_, float(guest_w_), float(guest_h_));
     presents_seen_.store(presents_);
     frame_++;

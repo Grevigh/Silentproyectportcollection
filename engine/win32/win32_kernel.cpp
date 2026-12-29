@@ -17,10 +17,6 @@
 #include <vector>
 
 #include "core/log.h"
-#ifdef SH_GAME_SH3_PC
-#include "core/storage.h"
-#include "games/sh3_pc/heather_overlay.h"
-#endif
 #include "kernel/memory.h"
 
 namespace fs = std::filesystem;
@@ -680,20 +676,7 @@ WIN32_STDCALL(CreateFileA, 7) {
             mode = "rb+";
         }
     }
-    FILE* fp = nullptr;
-#ifdef SH_GAME_SH3_PC
-    // Keep the resolved path on the handle so mapped reads use the same
-    // archive and skip the stock-layout mesh and PNG overlays.
-    if (!write && host.ends_with("/chrpl.arc")) {
-        auto mod = br::storage::Paths().internal_dir / "sh3-player.arc";
-        std::error_code ec;
-        if (fs::file_size(mod, ec) == 164846492 && (fp = std::fopen(mod.c_str(), "rb"))) {
-            host = mod.string();
-            LOG_FIRST(1, "studio: SH3 PC chrpl.arc mod active");
-        }
-    }
-#endif
-    if (!fp) fp = std::fopen(host.c_str(), mode);
+    FILE* fp = std::fopen(host.c_str(), mode);
     if (!fp) {
         tl_last_err = 2u;  // ERROR_FILE_NOT_FOUND
         if (g_file_open_logs.fetch_add(1, std::memory_order_relaxed) < 64u) {
@@ -734,10 +717,6 @@ WIN32_STDCALL(ReadFile, 5) {
         std::fseek(h->fp, long(off), SEEK_SET);
     }
     size_t got = std::fread(HostPtr(buf), 1, n, h->fp);
-#ifdef SH_GAME_SH3_PC
-    if (got && h->path.ends_with("/chrpl.arc"))
-        br::heather::Overlay(h->fp, HostPtr(buf), got);
-#endif
     if (n && h->path.find("/savedata/data.") != std::string::npos)
         LOG_FIRST(32, "win32: save read %s %zu/%u", h->path.c_str(), got, n);
     if (out_read && mem::IsCommitted(out_read)) W32(out_read, uint32_t(got));
@@ -929,10 +908,7 @@ WIN32_STDCALL(MapViewOfFile, 5) {
     if (!h->path.empty()) {
         if (FILE* fp = std::fopen(h->path.c_str(), "rb")) {
             std::fseek(fp, long(a[3]), SEEK_SET);
-            [[maybe_unused]] size_t got = std::fread(HostPtr(va), 1, sz, fp);
-#ifdef SH_GAME_SH3_PC
-            if (got && h->path.ends_with("/chrpl.arc")) br::heather::Overlay(fp, HostPtr(va), got);
-#endif
+            std::fread(HostPtr(va), 1, sz, fp);
             std::fclose(fp);
         }
     }

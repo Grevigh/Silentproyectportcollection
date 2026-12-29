@@ -442,14 +442,6 @@ public class ConsoleOverlayMenu extends FrameLayout {
             addInfoRow("Load Game", "Unsaved progress may be lost");
 
         } else if (currentTab == TAB_SYSTEM) {
-            if (inGame && !ProjectStorage.GAME_CHAOS.equals(ProjectStorage.getActiveGame())
-                    && !NativeEngine.nativeStudioMesh(0).isEmpty()) {
-                addActionRow("Mod Studio · Session test", "SCAN", () -> studioAction(1));
-                addOptionRow("Hide mesh to identify MC", () -> NativeEngine.nativeStudioMesh(0),
-                        dir -> studioAction(dir < 0 ? -2 : 2));
-                addActionRow("Swap hidden mesh", "TRY", () -> studioAction(3));
-                addActionRow("Restore original mesh", "RESET", () -> studioAction(4));
-            }
             addToggleRow("FPS & Speed HUD", () -> settings.showFpsHud, v -> settings.showFpsHud = v);
             final String[] langs = {"", "English", "Japanese", "German", "French", "Spanish", "Italian"};
             addOptionRow("Console Language", () -> langs[Math.max(1, Math.min(6, settings.consoleLanguage))], dir -> {
@@ -658,14 +650,6 @@ public class ConsoleOverlayMenu extends FrameLayout {
             updateRowFocusVisuals();
         });
         listContainer.addView(row);
-    }
-
-    private void studioAction(int action) {
-        String result = NativeEngine.nativeStudioMesh(action);
-        if (action != 2 && action != -2) {
-            for (RowItem row : rows) if (row.refresh != null) row.refresh.run();
-        }
-        android.widget.Toast.makeText(getContext(), result, android.widget.Toast.LENGTH_SHORT).show();
     }
 
     private void addActionRow(String label, String btnText, Runnable onRun) {
