@@ -16,6 +16,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <mutex>
 #include <pthread.h>
@@ -1746,18 +1747,22 @@ private:
 
     // present
     bool AcquireImage(uint32_t& index);
+    void CheckSurfaceTransform();
     void DrawFrame(Target* t, uint32_t index);
     void RenderUi();
     void UploadGammaRamp();
     void ReleaseOldTextures();
     void ApplySettings();
-    void SavePipelineCache();
+    void SavePipelineCache(bool force = false);
     void WarmGuestPipelines();
     VkShaderModule CachedModule(uint64_t hash);
     std::filesystem::path HistoryPath() const;
     static constexpr size_t kHistoryLimit = 2048;
     std::vector<PsoKey> history_;
-    size_t history_saved_ = 0;
+    struct CacheProgress {
+        size_t recipes = 0, bytes = 0, pipelines = 0;
+    } saved_;
+    std::future<CacheProgress> cache_write_;
     uint64_t draw_hits_ = 0, draw_misses_ = 0, compile_us_ = 0;
 
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -1821,6 +1826,8 @@ private:
     bool vsync_ = true;
     bool memory_budget_ = false;
     bool swap_stale_ = false;
+    VkSurfaceTransformFlagBitsKHR surface_transform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    std::chrono::steady_clock::time_point next_transform_check_{};
     bool surface_lost_ = false;  // the driver said the window is gone: the surface is made again too
     uint32_t surface_failures_ = 0;  // presents in a row without a surface, for the log
     uint32_t present_index_ = 0;  // the image the frame's submit signals the present of
@@ -1829,8 +1836,6 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipelineCache cache_ = VK_NULL_HANDLE;
     VkPipelineCache async_cache_ = VK_NULL_HANDLE;
-    size_t cache_saved_ = 0;
-    size_t cache_pipes_saved_ = 0;
     struct AsyncPsoJob {
         uint64_t h = 0;
         PsoKey k{};
@@ -2442,6 +2447,8 @@ bool VulkanBackend::CreateSwapchain() {
     swap_fmt_ = chosen.format;
     swap_extent_ = ci.imageExtent;
     swap_transform_ = pre_t;
+    surface_transform_ = caps.currentTransform;
+    next_transform_check_ = {};
     uint32_t count = 0;
     vkGetSwapchainImagesKHR(dev_, swap_, &count, nullptr);
     swap_images_.resize(count);
@@ -2506,8 +2513,13 @@ bool VulkanBackend::CreateLayouts() {
     VK_CHECK(vkCreatePipelineLayout(dev_, &pi, nullptr, &layout_));
     // pipelines from earlier runs: building them is what stutters on a phone
     std::vector<char> blob;
-    std::ifstream f(br::storage::Paths().shader_cache / "pipelines.bin", std::ios::binary);
-    if (f) blob.assign(std::istreambuf_iterator<char>(f), {});
+    std::ifstream f(br::storage::Paths().shader_cache / "pipelines.bin", std::ios::binary | std::ios::ate);
+    const std::streamoff bytes = f.tellg();
+    if (bytes > 0) {
+        blob.resize(size_t(bytes));
+        f.seekg(0);
+        if (!f.read(blob.data(), blob.size())) blob.clear();
+    }
     VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     ci.initialDataSize = blob.size();
     ci.pInitialData = blob.data();
@@ -2515,7 +2527,7 @@ bool VulkanBackend::CreateLayouts() {
         ci.initialDataSize = 0;
         VK_CHECK(vkCreatePipelineCache(dev_, &ci, nullptr, &cache_));
     }
-    cache_saved_ = blob.size();
+    saved_.bytes = ci.initialDataSize;
     return true;
 }
 
@@ -3626,8 +3638,8 @@ void VulkanBackend::WarmGuestPipelines() {
             history_.push_back(k);
         }
     }
-    history_saved_ = history_.size();
-    cache_pipes_saved_ = pipelines_.size();
+    saved_.recipes = history_.size();
+    saved_.pipelines = pipelines_.size();
     LOGR("vulkan: startup warmup %zu/%zu guest pipelines in %.1f ms", history_.size(), keys.size(),
          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 }
@@ -5091,6 +5103,19 @@ void VulkanBackend::RecordLate(uint32_t data) {
 
 // ---- present
 
+// SUBOPTIMAL still owns a usable image. Android may keep returning it when
+// the driver only accepts identity pre-rotation. Compare physical transforms,
+// not the fallback we requested, and bound synchronous surface queries.
+void VulkanBackend::CheckSurfaceTransform() {
+    const auto now = std::chrono::steady_clock::now();
+    if (swap_stale_ || now < next_transform_check_) return;
+    next_transform_check_ = now + std::chrono::milliseconds(250);
+    VkSurfaceCapabilitiesKHR caps{};
+    const auto r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
+    if (r == VK_SUCCESS && caps.currentTransform != surface_transform_) swap_stale_ = true;
+}
+
 // the swap chain made again when Android gave a new window, the size or vsync changed; the surface too when the
 // window is new, lost, or could not be made last time. false: nothing to show on, the frame is dropped
 bool VulkanBackend::AcquireImage(uint32_t& index) {
@@ -5098,10 +5123,7 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
     if (!surface_ || surface_lost_ || br::host::SurfaceEpoch() != surface_epoch_) {
         if (surface_) {
             LOGI("vulkan: new surface (%s)", surface_lost_ ? "lost" : "new window");
-            if (pipelines_.size() > cache_pipes_saved_) {
-                SavePipelineCache();
-                cache_pipes_saved_ = pipelines_.size();
-            }
+            if (pipelines_.size() > saved_.pipelines) SavePipelineCache(true);
         }
         DestroySwapchain();
         if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
@@ -5124,12 +5146,7 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
         VkResult r = vkAcquireNextImageKHR(dev_, swap_, kAcquireTimeout, CurrentFrame().acquire, VK_NULL_HANDLE, &index);
         if (r == VK_SUCCESS) return true;
         if (r == VK_SUBOPTIMAL_KHR) {
-            // Only recreate on SUBOPTIMAL when the physical rotation actually changed (e.g., phone flipped 180 deg)
-            VkSurfaceCapabilitiesKHR caps{};
-            if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps) == VK_SUCCESS &&
-                caps.currentTransform != swap_transform_) {
-                swap_stale_ = true;
-            }
+            CheckSurfaceTransform();
             return true;
         }
         if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
@@ -5351,52 +5368,59 @@ void VulkanBackend::ApplySettings() {
     LOGI("vulkan: settings applied (scale=%.3f)", scale_);
 }
 
-void VulkanBackend::SavePipelineCache() {
-    // Persist recipes independently: the driver blob may stay the same size.
-    if (history_.size() != history_saved_ && !br::storage::Paths().shader_cache.empty()) {
-        const auto path = HistoryPath();
-        auto tmp = path;
-        tmp += ".tmp";
-        const auto bytes = history_.size() * sizeof(PsoKey);
-        const uint64_t checksum = FastKeyHash(history_.data(), bytes);
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
-        out.write(reinterpret_cast<const char*>(history_.data()), bytes);
-        out.close();
-        std::error_code ec;
-        if (out) std::filesystem::rename(tmp, path, ec);
-        if (out && !ec) history_saved_ = history_.size();
+void VulkanBackend::SavePipelineCache(bool force) {
+    const auto& dir = br::storage::Paths().shader_cache;
+    if (dir.empty()) return;
+    if (cache_write_.valid()) {
+        if (cache_write_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        saved_ = cache_write_.get();
     }
-    static std::atomic<bool> s_saving{false};
-    if (s_saving.exchange(true)) return;
+    const bool dirty = history_.size() != saved_.recipes;
+    if (!force && !dirty && pipelines_.size() < saved_.pipelines + 8) return;
+
+    // Vulkan cache access stays on the owning thread. Only immutable copies
+    // go to the single file writer; it never touches the device or backend.
     if (async_cache_ != VK_NULL_HANDLE && async_cache_dirty_.exchange(false, std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> clk(async_cache_mtx_);
         vkMergePipelineCaches(dev_, cache_, 1, &async_cache_);
     }
     size_t size = 0;
-    if (vkGetPipelineCacheData(dev_, cache_, &size, nullptr) != VK_SUCCESS || size == cache_saved_) {
-        s_saving.store(false);
+    std::vector<char> blob;
+    bool queried = vkGetPipelineCacheData(dev_, cache_, &size, nullptr) == VK_SUCCESS;
+    if (queried && size && size != saved_.bytes) {
+        blob.resize(size);
+        queried = vkGetPipelineCacheData(dev_, cache_, &size, blob.data()) == VK_SUCCESS;
+        blob.resize(queried ? size : 0);
+    }
+    if (!dirty && blob.empty()) {
+        if (queried) saved_.pipelines = pipelines_.size();
         return;
     }
-    std::vector<char> blob(size);
-    if (vkGetPipelineCacheData(dev_, cache_, &size, blob.data()) != VK_SUCCESS) {
-        s_saving.store(false);
-        return;
-    }
-    cache_saved_ = size;
-    std::filesystem::path p = br::storage::Paths().shader_cache / "pipelines.bin";
-    // Write pipeline cache asynchronously so building transitions never stall on Android flash I/O
-    std::thread([p = std::move(p), blob = std::move(blob)]() mutable {
-        std::filesystem::path tmp = p;
-        tmp += ".tmp";
-        {
-            std::ofstream f(tmp, std::ios::binary);
-            f.write(blob.data(), std::streamsize(blob.size()));
+    cache_write_ = std::async(std::launch::async, [path = HistoryPath(), driver = dir / "pipelines.bin",
+            keys = dirty ? history_ : std::vector<PsoKey>{}, blob = std::move(blob),
+            count = pipelines_.size(), queried, progress = saved_]() mutable {
+        auto write = [](const std::filesystem::path& dest, const void* data, size_t bytes, bool checksum) {
+            auto tmp = dest;
+            tmp += ".tmp";
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (checksum) {
+                const uint64_t hash = FastKeyHash(data, bytes);
+                out.write(reinterpret_cast<const char*>(&hash), sizeof(hash));
+            }
+            out.write(static_cast<const char*>(data), std::streamsize(bytes));
+            out.close();
+            std::error_code ec;
+            if (out) std::filesystem::rename(tmp, dest, ec);
+            return out && !ec;
+        };
+        if (!keys.empty() && write(path, keys.data(), keys.size() * sizeof(PsoKey), true))
+            progress.recipes = keys.size();
+        if (queried && (blob.empty() || write(driver, blob.data(), blob.size(), false))) {
+            if (!blob.empty()) progress.bytes = blob.size();
+            progress.pipelines = count;
         }
-        std::error_code ec;
-        std::filesystem::rename(tmp, p, ec);
-        s_saving.store(false);
-    }).detach();
+        return progress;
+    });
 }
 
 void VulkanBackend::Present(const Surface& front) {
@@ -5423,6 +5447,7 @@ void VulkanBackend::Present(const Surface& front) {
         pi.pSwapchains = &swap_;
         pi.pImageIndices = &index;
         VkResult r = vkQueuePresentKHR(queue_, &pi);
+        if (r == VK_SUBOPTIMAL_KHR) CheckSurfaceTransform();
         acq_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pt0).count());
         if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
         if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
@@ -5454,11 +5479,7 @@ void VulkanBackend::Present(const Surface& front) {
              (unsigned long long)draw_hits_, (unsigned long long)draw_misses_, compile_us_ / 1000.0);
         draw_hits_ = draw_misses_ = compile_us_ = 0;
     }
-    if (presents_ == 300 || (presents_ % 600 == 0 &&
-        (history_.size() != history_saved_ || pipelines_.size() >= cache_pipes_saved_ + 8))) {
-        SavePipelineCache();
-        cache_pipes_saved_ = pipelines_.size();
-    }
+    if (presents_ == 300 || presents_ % 600 == 0) SavePipelineCache(presents_ == 300);
     ApplySettings();
 }
 
