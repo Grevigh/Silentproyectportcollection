@@ -736,8 +736,8 @@ std::string PcVsSrc(uint32_t tok, uint16_t regs) {
         case 1:  // INPUT
             base = ((rnum < 16) && ((regs >> rnum) & 1u)) ? F("i.v%u", rnum) : F("vattr[%u]", rnum & 15u);
             break;
-        case 2:  // CONST (mapped to c[96 + reg])
-            base = rel ? F("c[clamp(a0 + %u, 0, 191)]", 96u + rnum) : F("c[%u]", std::min(191u, 96u + rnum));
+        case 2:  // CONST
+            base = rel ? F("c[clamp(a0 + %u, 0, 191)]", kPcVsBase + rnum) : F("c[%u]", std::min(191u, kPcVsBase + rnum));
             break;
         case 3: base = "float4(a0, a0, a0, a0)"; break;  // ADDR
         default: base = "float4(0,0,0,1)"; break;
@@ -835,8 +835,8 @@ std::string PcVsHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t 
                 const char* xyzw = "xyzw";
                 for (int r = 0; r < rows; ++r) {
                     if (!(wm & (1u << r))) continue;
-                    std::string row_c = brel ? F("c[clamp(a0 + %u, 0, 191)]", 96u + breg + r)
-                                             : F("c[%u]", std::min(191u, 96u + breg + r));
+                    std::string row_c = brel ? F("c[clamp(a0 + %u, 0, 191)]", kPcVsBase + breg + r)
+                                             : F("c[%u]", std::min(191u, kPcVsBase + breg + r));
                     if (d4) s += F("    %s.%c = dot(%s, %s);\n", dst.c_str(), xyzw[r], a.c_str(), row_c.c_str());
                     else s += F("    %s.%c = dot((%s).xyz, (%s).xyz);\n", dst.c_str(), xyzw[r], a.c_str(), row_c.c_str());
                 }
@@ -1352,6 +1352,17 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     return s;
 }
 
+#ifdef SH_GAME_SH2
+static std::string Sh2Coverage(const PixelKey& k, int i) {
+    if (!(k.tex[i].flags & kTexCutoutTiles)) return F("if (t%d.a < bumplum[%d].z) discard;\n", i, i);
+    const bool project = k.programmable || ((k.proj >> i) & 1u);
+    const auto uv = TexUv(k.tex[i], i, project ? F("tc%d.xy / tc%d.w", i, i) : F("tc%d.xy", i));
+    return F("{ uint2 tile = uint2(frac(%s) * 4.0);\n"
+             "if (t%d.a < bumplum[%d].z && (uint(bumplum[%d].w) & (1u << (tile.y * 4u + tile.x))) != 0u) discard; }\n",
+             uv.c_str(), i, i, i);
+}
+#endif
+
 std::string PixelHlsl(const PixelKey& k) {
     std::string s = Common();
     s += PsHelpers(k.alpha_test != 0);
@@ -1386,7 +1397,7 @@ std::string PixelHlsl(const PixelKey& k) {
 #ifdef SH_GAME_SH2
             // All samples precede discard so later stages have valid UV derivatives.
             if (m == 1 && k.tex[i].kind == kTex2D && !k.tex[i].rect && !k.tex[i].shadow)
-                body += F("if (t%d.a < bumplum[%d].z) discard;\n", i, i);
+                body += Sh2Coverage(k, i);
 #endif
             if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
         }
@@ -1465,7 +1476,7 @@ std::string PixelHlsl(const PixelKey& k) {
         for (int i = 0; i < 4 && k.ff[i][0] > 1; ++i) {
             const auto& t = k.tex[i];
             if (t.kind == kTex2D && !t.rect && !t.shadow)
-                body += F("if (t%d.a < bumplum[%d].z) discard;\n", i, i);
+                body += Sh2Coverage(k, i);
         }
 #endif
         body += "cur.rgb = saturate(cur.rgb + v1.rgb);\n";

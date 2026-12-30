@@ -2,6 +2,7 @@
 #include "win32/win32_bridge.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -690,6 +691,16 @@ enum DiDevKind : uint32_t {
     kDiGamepad = 3,
 };
 
+#ifdef SH_GAME_CHAOS
+struct BufferedKeys {
+    // DIDEVICEOBJECTDATA on 32-bit Windows, including uAppData.
+    struct Event { uint32_t scan, data, time, sequence, app_data; };
+    std::array<uint8_t, 256> last{};
+    std::vector<Event> pending;
+    uint32_t sequence = 0;
+};
+#endif
+
 struct DiDevice {
     uint32_t id = 0;
     DiDevKind kind = kDiKeyboard;
@@ -699,6 +710,9 @@ struct DiDevice {
     int32_t range_max = 65535;
     uint32_t data_format_size = 256;
     bool acquired = false;
+#ifdef SH_GAME_CHAOS
+    std::shared_ptr<BufferedKeys> keys;
+#endif
 };
 
 std::mutex g_di_mutex;
@@ -724,10 +738,33 @@ input::Pad PollPadCached() {
     return s_pad;
 }
 
-// Keep keyboard cleanly empty so gamepad inputs never collide with SH3's default keyboard bindings
-// (where DIK_A/D are Strafe instead of Turn, and arrows/Enter/Esc would double-step menus).
-void FillKeyboardFromPad(uint8_t* keys, const input::Pad&) {
+void FillKeyboardFromPad(uint8_t* keys, const input::Pad& pad) {
     std::memset(keys, 0, 256);
+#ifdef SH_GAME_CHAOS
+    // Chaos Legion's Keyboard 1 layout (CL_UDCONF2.DAT). DirectInput uses
+    // scan codes, not virtual keys. Keep diagonals and simultaneous actions.
+    auto press = [&](unsigned scan, bool down) { if (down) keys[scan] = 0x80; };
+    constexpr int threshold = 7000;
+    press(0xC8, (pad.buttons & 1) || pad.ly > threshold);
+    press(0xD0, (pad.buttons & 2) || pad.ly < -threshold);
+    press(0xCB, (pad.buttons & 4) || pad.lx < -threshold);
+    press(0xCD, (pad.buttons & 8) || pad.lx > threshold);
+    press(0x21, pad.analog[0] > 40);  // F: attack / accept
+    press(0x1F, pad.analog[1] > 40);  // S: jump / dodge
+    press(0x39, pad.analog[2] > 40);  // Space: summon / dismiss
+    press(0x20, pad.analog[3] > 40);  // D: assist / force attack
+    press(0xD3, pad.analog[4] > 40);  // Delete: force style
+    press(0x12, pad.analog[5] > 40);  // E: lock / cancel
+    press(0xD1, pad.analog[6] > 40);  // Page Down: change crest
+    press(0x2A, pad.analog[7] > 40);  // Left Shift: strafe
+    press(0x1C, pad.buttons & 0x10);  // Enter: pause
+    press(0xCF, pad.buttons & 0x20);  // End: map
+    press(0x11, (pad.buttons & 0x80) || std::abs(int(pad.rx)) > threshold ||
+                std::abs(int(pad.ry)) > threshold);  // W: camera view
+#else
+    // SH3 uses the joystick directly; keyboard emulation would double-step menus.
+    (void)pad;
+#endif
 }
 
 int32_t ScaleAxis(int16_t v, int32_t rmin, int32_t rmax, bool invert = false) {
@@ -897,7 +934,11 @@ WIN32_STDCALL(DID_GetDeviceState, 3) {
     if (dev_copy.kind == kDiGamepad) {
         FillJoyStateFromPad(dst, cb, PollPadCached(), dev_copy);
     } else if (dev_copy.kind == kDiKeyboard && cb >= 256) {
+#ifdef SH_GAME_CHAOS
+        FillKeyboardFromPad(dst, PollPadCached());
+#else
         FillKeyboardFromPad(dst, input::Pad{});
+#endif
     } else {
         std::memset(dst, 0, cb);
     }
@@ -932,7 +973,41 @@ WIN32_STDCALL(DID_GetObjectInfo, 4) {
 }
 
 WIN32_STDCALL(DID_GetDeviceData, 5) {
-    // Immediate-mode works; return 0 buffered events cleanly
+#ifdef SH_GAME_CHAOS
+    // Chaos Legion 004303E8 peeks the count with a null destination, then
+    // 00430445 consumes that many 20-byte events. The guest tracks holds.
+    if (!a[3]) return DSERR_INVALIDPARAM;
+    const auto pad = PollPadCached();
+    std::lock_guard<std::mutex> lk(g_di_mutex);
+    auto* d = GetDiDev(a[0]);
+    if (!d) return DSERR_INVALIDPARAM;
+    if (d->kind == kDiKeyboard) {
+        const uint32_t stride = a[1];
+        if (stride != 16 && stride != sizeof(BufferedKeys::Event)) return DSERR_INVALIDPARAM;
+        if (!d->keys) d->keys = std::make_shared<BufferedKeys>();
+        auto& keys = *d->keys;
+        std::array<uint8_t, 256> now;
+        FillKeyboardFromPad(now.data(), pad);
+        if (now != keys.last) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            for (uint32_t scan = 0; scan < now.size(); ++scan) {
+                if (now[scan] == keys.last[scan]) continue;
+                if (keys.pending.size() == 255) keys.pending.erase(keys.pending.begin());
+                keys.pending.push_back({scan, now[scan], uint32_t(ms), ++keys.sequence, 0});
+            }
+            keys.last = now;
+        }
+        const uint32_t n = std::min(R32(a[3]), uint32_t(keys.pending.size()));
+        if (a[2]) {
+            for (uint32_t i = 0; i < n; ++i)
+                std::memcpy(kernel::HostPtr(a[2] + i * stride), &keys.pending[i], stride);
+        }
+        if (!(a[4] & 1u)) keys.pending.erase(keys.pending.begin(), keys.pending.begin() + n);
+        W32(a[3], n);
+        return DS_OK;
+    }
+#endif
     if (a[3]) W32(a[3], 0);
     return DS_OK;
 }
@@ -941,7 +1016,7 @@ WIN32_STDCALL(DID_SetDataFormat, 2) {
     uint32_t fmt_va = a[1];
     std::lock_guard<std::mutex> lk(g_di_mutex);
     if (auto* d = GetDiDev(a[0]); d && fmt_va) {
-        d->data_format_size = R32(fmt_va + 16);  // dwDataSize
+        d->data_format_size = R32(fmt_va + 12);  // DIDATAFORMAT::dwDataSize (16 is dwNumObjs)
     }
     return DS_OK;
 }

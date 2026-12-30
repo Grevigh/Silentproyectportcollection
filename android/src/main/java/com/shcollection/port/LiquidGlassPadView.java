@@ -182,9 +182,9 @@ public class LiquidGlassPadView extends View {
         //   SH2 (Xbox):   L2 Search (LT), L1 Step L (X), R1 Step R (B), R2 Ready/Aim (RT)
         //   SH3 (PC):     L2 Search (LT), L1 Step L (White), R1 Step R (Black), R2 Ready/Aim (RT)
         //   SH4 (Xbox):   L2 Look (LT), L1 Step L (White), R1 Step R (Black), R2 Charge (RT)
-        //   Chaos Legion: L2 Order (LT), L1 Lock (White), R1 Force (Black), R2 Dash (RT)
+        //   Chaos Legion: L2 Crest (LT), L1 Lock (White), R1 Force (Black), R2 Strafe (RT)
         controls.add(new Control("LT", "L2", LiquidGlassTheme.ICON_EYE, LiquidGlassTheme.PS_NONE,
-                isChaos ? "Order" : (isSh4 ? "Look" : "Search"), 0, 0, AN_LT,
+                isChaos ? "Crest" : (isSh4 ? "Look" : "Search"), 0, 0, AN_LT,
                 0.088f, 0.125f, 0.044f, true, true, false, false, false));
         controls.add(new Control("LB", "L1",
                 isChaos ? LiquidGlassTheme.ICON_SHIELD : LiquidGlassTheme.ICON_STEP_L,
@@ -195,7 +195,7 @@ public class LiquidGlassPadView extends View {
         controls.add(new Control("RT", "R2",
                 isChaos ? LiquidGlassTheme.ICON_SPRINT : LiquidGlassTheme.ICON_CROSSHAIR,
                 LiquidGlassTheme.PS_NONE,
-                isChaos ? "Dash" : (isSh4 ? "Charge" : "Ready"), 0, 0, AN_RT,
+                isChaos ? "Strafe" : (isSh4 ? "Charge" : "Ready"), 0, 0, AN_RT,
                 0.912f, 0.125f, 0.044f, true, true, true, false, false));
         controls.add(new Control("RB", "R1",
                 isChaos ? LiquidGlassTheme.ICON_BEAST : LiquidGlassTheme.ICON_STEP_R,

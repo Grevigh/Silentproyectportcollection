@@ -17,6 +17,7 @@ struct TexInfo {
     uint8_t flags = 0;   // texture sampling flags, included in the shader cache key
 };
 enum : uint8_t {
+    kTexCutoutTiles = 1,   // SH2 mixed atlas, apply coverage only to selected UV regions
     kTexWide = 4,          // an upscaled target shrunk by the pass: each tap averaged over console texels
     kTexTarget = 8,        // a render target, read where the console's pixel offset puts it (DrawConstants::rtshift)
     kTexBorderU = 16,      // D3DTADDRESS_BORDER on U (shader-emulated so Adreno 5xx/Vulkan 1.1 never wraps/tiles)
@@ -96,7 +97,7 @@ struct DrawConstants {
     float tfactor[4];
     float texsize[4][4];  // width, height, then a uv shift only renderer copies from before rtshift set
     float bump[4][4];   // 00 01 10 11
-    float bumpl[4][4];  // scale, offset, SH2 coverage threshold, unused
+    float bumpl[4][4];  // scale, offset, SH2 coverage threshold and tile mask
     float wvp[16];      // fixed function
     float ext[4];       // a backend extension's, declared by ShaderHooks::Constants
     float spread[4][4]; // kTexWide: tap step in uv, taps per axis

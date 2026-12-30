@@ -94,8 +94,7 @@ std::vector<Range> CommonStateRanges() {
 Range VscStateRange() {
     static const State s;
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
-    // PC Direct3D 8 vs_1_1 only uses c[0..95] mapped to s.vsc[96..191]: halves per-draw NEON state diff!
-    return {At(s, &s.vsc[96]), 96 * sizeof(s.vsc[0])};
+    return {At(s, &s.vsc[kPcVsBase]), kPcVsCount * sizeof(s.vsc[0])};
 #else
     return {At(s, &s.vsc), sizeof(s.vsc)};
 #endif
@@ -221,6 +220,10 @@ public:
                     std::memcpy(kernel::HostPtr(snap_va), kernel::HostPtr(src_va + byte_off), byte_len);
                     uint8_t hdr[12] = {};
                     std::memcpy(hdr, kernel::HostPtr(st.vb), 12);
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
+                    // The snapshot address is recycled independently of the source VB.
+                    std::memset(hdr + 8, 0, 4);
+#endif
                     uint32_t fake_pa = mem::PhysicalFromVirtual(snap_va - byte_off);
                     std::memcpy(hdr + 4, &fake_pa, 4);
                     snap_streams[i].vb = Scratch(hdr, 12);
@@ -415,21 +418,19 @@ private:
     }
 
     uint32_t AllocVbSnap(uint32_t n) {
-        if (!vb_ring_ || n > kVbRingSize / 2) return 0;
-        uint32_t size = (n + 63u) & ~63u;
-        uint64_t off = vb_ring_pos_ % kVbRingSize;
-        if (off + size > kVbRingSize) {
-            vb_ring_pos_ += kVbRingSize - off;
-            off = 0;
-        }
-        uint64_t half_before = vb_ring_pos_ / (kVbRingSize / 2);
-        uint32_t at = vb_ring_ + uint32_t(off);
-        vb_ring_pos_ += size;
-        uint64_t half_after = vb_ring_pos_ / (kVbRingSize / 2);
-        if (half_after != half_before) {
-            if (vb_half_id_) Wait(vb_half_id_, WaitFor::Frame, nullptr);
+        constexpr uint32_t half = kVbRingSize / 2;
+        if (!vb_ring_ || !n || n > half) return 0;
+        const uint32_t size = (n + 63u) & ~63u;
+        // Never straddle a half. Check the fence before recycling its first
+        // byte, including an exact fit and a wrap that skips end padding.
+        if (vb_half_used_ + size > half) {
+            Wait(vb_half_id_, WaitFor::Frame, nullptr);
             vb_half_id_ = cur_->id;
+            vb_half_start_ ^= half;
+            vb_half_used_ = 0;
         }
+        const uint32_t at = vb_ring_ + vb_half_start_ + vb_half_used_;
+        vb_half_used_ += size;
         return at;
     }
 
@@ -652,7 +653,7 @@ private:
     uint32_t ring_ = 0;
     uint64_t ring_pos_ = 0;
     uint32_t vb_ring_ = 0;
-    uint64_t vb_ring_pos_ = 0;
+    uint32_t vb_half_start_ = 0, vb_half_used_ = 0;
     uint64_t vb_half_id_ = 0;
     std::unordered_set<uint32_t> dynamic_vbs_;
     Batch* cur_ = nullptr;

@@ -23,6 +23,9 @@ enum VertexDecode : uint8_t {
 struct VertexBuffer {
     const uint8_t* src = nullptr;
     uint32_t bytes = 0, stride = 0;
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
+    uint32_t revision = 0;
+#endif
 };
 
 // where input register r comes from: host vertex format (a DXGI_FORMAT), buffer, byte offset in the vertex

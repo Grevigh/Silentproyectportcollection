@@ -320,6 +320,9 @@ int AddRawBuffer(const State& s, const VertexShader& layout, const VertexShader:
     int slot = int(out.buffer_count);
     if (dense) {
         out.buffers[out.buffer_count++] = {data + size_t(d.first_vertex) * stride, d.span * stride, stride};
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
+        out.buffers[slot].revision = R32(st.vb + 8);
+#endif
     } else {
         auto& g = out.gathered[out.buffer_count];
         GatherVertices(s, d, data, stride, g);

@@ -706,8 +706,8 @@ HLE_STDCALL(D3DDevice_BlockUntilVerticalBlank, 0) {
     if (kVBlank) {
         std::unique_lock<std::mutex> lk(g_vblank_mtx);
         uint32_t start = g_vblank_seq;
-        g_vblank_cv.wait_for(lk, std::chrono::milliseconds(40), [&] { return g_vblank_seq != start; });
-        app::NotifyVBlankWait();
+        if (g_vblank_cv.wait_for(lk, std::chrono::milliseconds(40), [&] { return g_vblank_seq != start; }))
+            app::NotifyVBlankWait();
     } else {
         const uint32_t hz = VBlankTargetHz();
         std::this_thread::sleep_for(std::chrono::microseconds(1000000u / hz));

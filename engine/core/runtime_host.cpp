@@ -34,7 +34,9 @@ uint32_t g_sim_counter = 0;
 auto g_next_pace = std::chrono::steady_clock::now();
 bool g_pace_init = false;
 std::atomic<bool> g_skip_render{false};
-std::atomic<bool> g_vblank_paced{false};
+// Audio and worker threads can also block on VBlank. Only a wait by the
+// presenting thread can stand in for that thread's frame limiter.
+thread_local bool g_vblank_paced = false;
 uint32_t g_consec_skips = 0;
 uint64_t g_tick_index = 0;
 }  // namespace
@@ -156,7 +158,7 @@ bool SkipRenderFrame() {
 }
 
 void NotifyVBlankWait() {
-    br::host::g_vblank_paced.store(true, std::memory_order_relaxed);
+    br::host::g_vblank_paced = true;
 }
 
 void Pace() {
@@ -188,7 +190,8 @@ void Pace() {
     const auto& cfg = br::config::Current();
     const uint32_t cap = cfg.fps_limit;
     const bool use_skip = cfg.frame_skip;
-    const bool vblank_paced = br::host::g_vblank_paced.exchange(false, std::memory_order_relaxed);
+    const bool vblank_paced = br::host::g_vblank_paced;
+    br::host::g_vblank_paced = false;
     br::host::g_tick_index++;
 
     double sleep_ms = 0;
@@ -201,15 +204,18 @@ void Pace() {
                                             : (use_skip ? 60u : std::clamp(cap, 15u, 60u));
         const auto sim_period = std::chrono::nanoseconds(1000000000ll / sim_hz);
         auto now = clock::now();
-        if (vblank_paced && cap >= 60u && !use_skip) {
+        if (vblank_paced && sim_hz >= 60u) {
             // Title already paced itself cleanly via BlockUntilVerticalBlank at target Hz:
             // do NOT sleep a second time or the two 60Hz clocks beat against each other into 33.3ms/50ms spikes!
             br::host::g_next_pace = now;
             br::host::g_pace_init = true;
-            br::host::g_consec_skips = 0;
-            if (std::chrono::duration<double, std::milli>(now - s_prev).count() > (1000.0 / double(sim_hz)) + 2.5) {
-                overran = true;
-            }
+            const auto elapsed = now - s_prev;
+            overran = elapsed > sim_period + std::chrono::microseconds(2500);
+            // A native 30 Hz movie deliberately spends two blanks per frame.
+            // Only drop a draw for a longer stall, never two in a row.
+            skip_next = use_skip && cap == 60 && !was_skipped &&
+                        elapsed > 2 * sim_period + std::chrono::microseconds(2500);
+            br::host::g_consec_skips = skip_next;
         } else {
             if (!br::host::g_pace_init) {
                 br::host::g_next_pace = now;
@@ -236,7 +242,13 @@ void Pace() {
                     // Re-anchor deadline smoothly when a real spike occurs so Pace() never phase-fights
                     // into repeated 33.3ms double-waits!
                     overran = true;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+                    // Recover small scheduling slips over the next tick. Bound
+                    // catch-up after a shader compile or a surface transition.
+                    br::host::g_next_pace = std::max(br::host::g_next_pace, now - sim_period / 4);
+#else
                     br::host::g_next_pace = now;
+#endif
                 }
                 // Smart Auto Frame Skip: only skip 1 frame when genuinely behind by >= 1 full frame period
                 if (use_skip && cap > 30 && cap <= 60 && lag_us >= std::chrono::duration_cast<std::chrono::microseconds>(sim_period).count() && br::host::g_consec_skips == 0) {

@@ -8,6 +8,16 @@
 // this to D3D12; nothing here models the console's GPU.
 namespace gpu {
 
+// SH3 writes three rows per bone starting at c48 (0045F3FD/0045F45F).
+// Character mods use up to c188, so map PC registers directly for SH3.
+// Chaos keeps the upper-half mapping and the 96-register upload path.
+#ifdef SH_GAME_SH3_PC
+inline constexpr uint32_t kPcVsBase = 0;
+#else
+inline constexpr uint32_t kPcVsBase = 96;
+#endif
+inline constexpr uint32_t kPcVsCount = 192 - kPcVsBase;
+
 // D3DRS indices of the XDK 5849 build this title links, taken from its own tables
 enum : uint32_t {
     kRsDeferredFirst = 92,
@@ -176,7 +186,7 @@ struct State {
     uint32_t vs_handle = 0;  // programmable when bit 0 set, otherwise an FVF
     std::shared_ptr<VertexShader> vs;
     std::shared_ptr<PixelShader> ps;
-    std::array<std::array<float, 4>, 192> vsc{};  // hardware order: D3D register + 96
+    std::array<std::array<float, 4>, 192> vsc{};  // Xbox register + 96, PC register + kPcVsBase
     std::array<std::array<float, 4>, 16> psc{};
     // D3DDevice_SetVertexData*: what a vertex shader reads for an input no stream gives, diffuse white else 0,0,0,1
     std::array<std::array<float, 4>, 16> vattr = {{{0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {1, 1, 1, 1},

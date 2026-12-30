@@ -279,10 +279,14 @@ struct PcBuffer {
     static constexpr uint32_t kDynSlices = 6;
     uint32_t id = 0;
     uint32_t com_va = 0;
-    uint32_t hdr_va = 0;   // 8-byte header with PhysicalFromVirtual(data_va) at +4 (kResData)
+    uint32_t hdr_va = 0;   // PC VB header: data at +4, immutable content revision at +8
     uint32_t data_va = 0;
     std::array<uint32_t, kDynSlices> slice_vas{};  // rotating backing slices for D3DUSAGE_DYNAMIC / D3DLOCK_DISCARD
     uint32_t cur_slice = 0;
+    // The queue tracks outstanding draws by header address. Give each VB
+    // slice its own identity so DISCARD waits only on the slice being reused.
+    uint32_t Header() const { return hdr_va + (is_index ? 0u : 16u * cur_slice); }
+    bool writable = false;
     uint32_t length = 0;
     uint32_t usage = 0;
     uint32_t fvf_or_fmt = 0;
@@ -310,6 +314,9 @@ std::array<std::array<uint32_t, 32>, 8> g_pc_tss{};
 std::array<std::array<uint8_t, 32>, 8> g_pc_tss_set{};
 std::array<uint32_t, 8> g_bound_tex_com{};
 std::array<uint32_t, 16> g_bound_vb_com{};
+// Header copies in the render queue retain this revision even after another
+// lock. Zero denotes transient geometry (UP draws and streaming buffers).
+uint32_t g_vb_revision = 0;
 uint32_t g_bound_ib_com = 0;
 uint32_t g_bound_rt_com = 0;
 uint32_t g_bound_zs_com = 0;
@@ -330,6 +337,7 @@ constexpr uint32_t kUpVbRingSize = 8u << 20;  // 8 MB ring for heavy 3D particle
 constexpr uint32_t kUpHdrSlots = 2048u;
 uint32_t g_up_vb_data = 0;
 uint32_t g_up_vb_head = 0;
+uint32_t g_up_vb_fence[2] = {};
 uint32_t g_up_hdr_ring = 0;
 uint32_t g_up_hdr_idx = 0;
 
@@ -813,7 +821,7 @@ void FillDeviceCaps(uint32_t caps_va) {
     W32(caps_va + 188, 16);           // MaxStreams
     W32(caps_va + 192, 256);          // MaxStreamStride
     W32(caps_va + 196, 0xFFFE0101u);  // VertexShaderVersion = vs_1_1
-    W32(caps_va + 200, 96);           // MaxVertexShaderConst
+    W32(caps_va + 200, gpu::kPcVsCount);  // MaxVertexShaderConst
     W32(caps_va + 204, 0xFFFF0104u);  // PixelShaderVersion = ps_1_4
     float max_ps_val = 8.0f;
     std::memcpy(kernel::HostPtr(caps_va + 208), &max_ps_val, 4);  // MaxPixelShaderValue
@@ -1184,13 +1192,16 @@ WIN32_STDCALL(Buf_GetType, 1) {
 WIN32_STDCALL(Buf_Lock, 5) {
     auto b = FindBuffer(a[0]);
     uint32_t off = a[1], out_pp = a[3], flags = a[4];
-    if (!b || !out_pp) return D3DERR_INVALIDCALL;
+    if (!b || !out_pp || off > b->length || a[2] > b->length - off) return D3DERR_INVALIDCALL;
     // Rotate across 6 backing slices on D3DLOCK_DISCARD (0x2000) or full dynamic lock so async Vulkan
     // draws in flight (up to 3 frames behind) never read partially overwritten hair/cloth/particle VBs!
     constexpr uint32_t kLockNoOverwrite = 0x1000u;
     constexpr uint32_t kLockDiscard = 0x2000u;
     constexpr uint32_t kUsageDynamic = 0x0200u;
-    if ((flags & kLockDiscard) || ((b->usage & kUsageDynamic) && off == 0 && !(flags & kLockNoOverwrite))) {
+    b->writable = !(flags & 0x10u);  // D3DLOCK_READONLY
+    const bool rotate = b->writable && ((flags & kLockDiscard) ||
+        ((b->usage & kUsageDynamic) && off == 0 && (a[2] == 0 || a[2] == b->length) && !(flags & kLockNoOverwrite)));
+    if (rotate) {
         uint32_t next = (b->cur_slice + 1u) % PcBuffer::kDynSlices;
         if (!b->slice_vas[next]) {
             uint32_t sva = AllocContigSmart(b->length, 0x100u, b->is_index ? "DynIB" : "DynVB", b->length, 1);
@@ -1199,18 +1210,30 @@ WIN32_STDCALL(Buf_Lock, 5) {
         if (b->slice_vas[next]) {
             b->cur_slice = next;
             b->data_va = b->slice_vas[next];
-            W32(b->hdr_va + 4, mem::PhysicalFromVirtual(b->data_va));
+            W32(b->Header() + 4, mem::PhysicalFromVirtual(b->data_va));
+            if (!b->is_index) {
+                for (size_t i = 0; i < g_bound_vb_com.size(); ++i)
+                    if (g_bound_vb_com[i] == b->com_va) g_state.streams[i].vb = b->Header();
+            }
             if (b->is_index && g_bound_ib_com == b->com_va) {
                 g_state.index_data = b->data_va;
             }
         }
     }
+    // A partial write must preserve the rest of the buffer and cannot race
+    // the render thread's preceding draw. Indices are already copied at draw.
+    if (b->writable && !b->is_index && !(flags & kLockNoOverwrite) && g_backend &&
+        g_backend->Busy(b->Header()))
+        g_backend->WaitResource(b->Header());
     W32(out_pp, b->data_va + off);
     return D3D_OK;
 }
 WIN32_STDCALL(Buf_Unlock, 1) {
     if (auto* b = FindBuffer(a[0])) {
-        if (!(b->usage & 0x0200u) && b->hdr_va) gpu::MarkDirty(b->hdr_va);
+        if (b->writable && b->hdr_va && !b->is_index) {
+            W32(b->Header() + 8, (b->usage & 0x0200u) ? 0u : ++g_vb_revision);
+        }
+        b->writable = false;
     }
     return D3D_OK;
 }
@@ -1642,8 +1665,15 @@ WIN32_STDCALL(Dev_CreateVertexBuffer, 6) {
     uint32_t data_va = AllocContigSmart(len, 0x100u, "VB", len, 1);
     if (!data_va) return D3DERR_OUTOFVIDEOMEMORY;
     std::memset(kernel::HostPtr(data_va), 0, len);
-    uint32_t hdr = mem::AllocSystem(16);
-    W32(hdr + 0, 0x00010001u);
+    uint32_t hdr = mem::AllocSystem(16 * PcBuffer::kDynSlices);
+    if (!hdr) {
+        QueueContigFree(data_va);
+        return D3DERR_OUTOFVIDEOMEMORY;
+    }
+    for (uint32_t i = 0; i < PcBuffer::kDynSlices; ++i) {
+        W32(hdr + i * 16, 1u);  // vertex buffer
+        W32(hdr + i * 16 + 8, 0);
+    }
     W32(hdr + 4, mem::PhysicalFromVirtual(data_va));  // kResData == 4
 
     auto b = std::make_unique<PcBuffer>();
@@ -2028,7 +2058,7 @@ WIN32_STDCALL(Dev_ApplyStateBlock, 2) {
                 g_state.vs = (vit != g_vshaders.end()) ? vit->second : nullptr;
                 if (g_state.vs) {
                     for (const auto& c : g_state.vs->constants) {
-                        if (c.first < 96) g_state.vsc[c.first + 96] = c.second;
+                        if (c.first < gpu::kPcVsCount) g_state.vsc[c.first + gpu::kPcVsBase] = c.second;
                     }
                 }
             } else {
@@ -2168,7 +2198,8 @@ WIN32_STDCALL(Dev_DrawIndexedPrimitive, 6) {
     return D3D_OK;
 }
 
-void AllocUpVb(uint32_t bytes, uint32_t& out_data_va, uint32_t& out_hdr_va) {
+bool AllocUpVb(uint64_t bytes, uint32_t& out_data_va, uint32_t& out_hdr_va) {
+    if (!bytes || bytes > kUpVbRingSize) return false;
     if (!g_up_vb_data) {
         g_up_vb_data = AllocContigSmart(kUpVbRingSize, 0x1000u, "UpVbRing", kUpVbRingSize, 1);
         g_up_vb_head = 0;
@@ -2177,18 +2208,27 @@ void AllocUpVb(uint32_t bytes, uint32_t& out_data_va, uint32_t& out_hdr_va) {
         g_up_hdr_ring = mem::AllocSystem(kUpHdrSlots * 16u, 16u);
         g_up_hdr_idx = 0;
     }
-    uint32_t aligned = (bytes + 63u) & ~63u;
-    if (aligned > kUpVbRingSize) aligned = kUpVbRingSize;
-    if (g_up_vb_head + aligned > kUpVbRingSize) {
-        g_up_vb_head = 0;
-    }
+    if (!g_up_vb_data || !g_up_hdr_ring) return false;
+    const uint32_t aligned = (uint32_t(bytes) + 63u) & ~63u;
+    // On wrap, retire only the batches that used the range about to be
+    // overwritten. The queue already copies the small headers at Draw().
+    constexpr uint32_t half = kUpVbRingSize / 2;
+    if (g_up_vb_head + aligned > kUpVbRingSize) g_up_vb_head = 0;
+    const uint32_t end = g_up_vb_head + aligned;
+    if (!g_up_vb_head && g_up_vb_fence[0]) g_backend->WaitFence(g_up_vb_fence[0]);
+    if (g_up_vb_head <= half && end > half && g_up_vb_fence[1]) g_backend->WaitFence(g_up_vb_fence[1]);
+    const uint32_t fence = g_backend->Fence();
+    if (g_up_vb_head < half) g_up_vb_fence[0] = fence;
+    if (end > half) g_up_vb_fence[1] = fence;
     out_data_va = g_up_vb_data + g_up_vb_head;
     g_up_vb_head += aligned;
 
     out_hdr_va = g_up_hdr_ring + (g_up_hdr_idx % kUpHdrSlots) * 16u;
     g_up_hdr_idx++;
-    W32(out_hdr_va + 0, 0x00010001u);
+    W32(out_hdr_va + 0, 1u);
     W32(out_hdr_va + 4, mem::PhysicalFromVirtual(out_data_va));
+    W32(out_hdr_va + 8, 0);
+    return true;
 }
 
 WIN32_STDCALL(Dev_DrawPrimitiveUP, 5) {
@@ -2196,9 +2236,9 @@ WIN32_STDCALL(Dev_DrawPrimitiveUP, 5) {
     uint32_t pc_pt = a[1], prim_cnt = a[2], vdata_va = a[3], stride = a[4];
     if (!g_backend || !prim_cnt || !vdata_va || !stride) return D3D_OK;
     uint32_t vcnt = PrimVertexCount(pc_pt, prim_cnt);
-    uint32_t bytes = vcnt * stride;
+    uint64_t bytes = uint64_t(vcnt) * stride;
     uint32_t dst_va = 0, hdr_va = 0;
-    AllocUpVb(bytes, dst_va, hdr_va);
+    if (!AllocUpVb(bytes, dst_va, hdr_va)) return D3DERR_OUTOFVIDEOMEMORY;
     std::memcpy(kernel::HostPtr(dst_va), kernel::HostPtr(vdata_va), bytes);
     auto saved_stream = g_state.streams[0];
     g_state.streams[0] = {hdr_va, stride};
@@ -2252,9 +2292,10 @@ WIN32_STDCALL(Dev_DrawIndexedPrimitiveUP, 9) {
     uint32_t idata_va = a[5], vdata_va = a[7], stride = a[8];
     if (!g_backend || !prim_cnt || !idata_va || !vdata_va || !stride) return D3D_OK;
     uint32_t icnt = PrimVertexCount(pc_pt, prim_cnt);
-    uint32_t vbytes = (min_v + num_v) * stride;
+    if (min_v > UINT32_MAX - num_v) return D3DERR_INVALIDCALL;
+    uint64_t vbytes = uint64_t(min_v + num_v) * stride;
     uint32_t dst_va = 0, hdr_va = 0;
-    AllocUpVb(vbytes, dst_va, hdr_va);
+    if (!AllocUpVb(vbytes, dst_va, hdr_va)) return D3DERR_OUTOFVIDEOMEMORY;
     std::memcpy(kernel::HostPtr(dst_va), kernel::HostPtr(vdata_va), vbytes);
     auto saved_stream = g_state.streams[0];
     uint32_t saved_base = g_state.base_vertex;
@@ -2311,7 +2352,7 @@ WIN32_STDCALL(Dev_SetVertexShader, 2) {
         g_state.vs = (it != g_vshaders.end()) ? it->second : nullptr;
         if (g_state.vs) {
             for (const auto& c : g_state.vs->constants) {
-                if (c.first < 96) g_state.vsc[c.first + 96] = c.second;
+                if (c.first < gpu::kPcVsCount) g_state.vsc[c.first + gpu::kPcVsBase] = c.second;
             }
         }
     } else {
@@ -2333,17 +2374,17 @@ WIN32_STDCALL(Dev_DeleteVertexShader, 2) {
 
 WIN32_STDCALL(Dev_SetVertexShaderConstant, 4) {
     uint32_t reg = a[1], data_va = a[2], cnt = a[3];
-    if (!data_va || reg >= 96) return D3D_OK;
-    uint32_t n = std::min<uint32_t>(cnt, 96u - reg);
-    std::memcpy(g_state.vsc[reg + 96].data(), kernel::HostPtr(data_va), size_t(n) * 16u);
+    if (!data_va || reg >= gpu::kPcVsCount) return D3D_OK;
+    uint32_t n = std::min(cnt, gpu::kPcVsCount - reg);
+    std::memcpy(g_state.vsc[reg + gpu::kPcVsBase].data(), kernel::HostPtr(data_va), size_t(n) * 16u);
     return D3D_OK;
 }
 
 WIN32_STDCALL(Dev_GetVertexShaderConstant, 4) {
     uint32_t reg = a[1], data_va = a[2], cnt = a[3];
-    if (!data_va || reg >= 96) return D3D_OK;
-    uint32_t n = std::min<uint32_t>(cnt, 96u - reg);
-    std::memcpy(kernel::HostPtr(data_va), g_state.vsc[reg + 96].data(), size_t(n) * 16u);
+    if (!data_va || reg >= gpu::kPcVsCount) return D3D_OK;
+    uint32_t n = std::min(cnt, gpu::kPcVsCount - reg);
+    std::memcpy(kernel::HostPtr(data_va), g_state.vsc[reg + gpu::kPcVsBase].data(), size_t(n) * 16u);
     return D3D_OK;
 }
 
@@ -2353,7 +2394,7 @@ WIN32_STDCALL(Dev_SetStreamSource, 4) {
         if (g_bound_vb_com[idx] == vb_com && g_state.streams[idx].stride == stride) return D3D_OK;
         g_bound_vb_com[idx] = vb_com;
         auto* b = FindBuffer(vb_com);
-        g_state.streams[idx] = {b ? b->hdr_va : 0u, stride};
+        g_state.streams[idx] = {b ? b->Header() : 0u, stride};
     }
     return D3D_OK;
 }

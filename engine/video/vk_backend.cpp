@@ -791,7 +791,7 @@ struct Tex {
     bool decode_565 = false;      // all-opaque DXT1 decoded directly to 16-bit R5G6B5
     bool transcode_etc2 = false;  // DXT1/2/3/4/5 transcoded O(1) to mobile hardware ETC2/EAC
 #if defined(SH_GAME_SH2)
-    bool cutout_atlas = false;
+    uint16_t cutout_atlas = 0;
     uint32_t logged_cutout_passes = 0;
 #endif
     uint32_t levels = 1;
@@ -845,7 +845,7 @@ struct DrawTextures {
     bool small = false;  // a stage reads a target smaller than the frame
     bool has_fmv = false;
 #if defined(SH_GAME_SH2)
-    bool cutout[4] = {};
+    uint16_t cutout[4] = {};
     uint32_t log_cutout[4] = {};
 #endif
     uint32_t active_mask = 0;
@@ -1325,14 +1325,16 @@ uint32_t SimpleState(const State& s, uint32_t method) { return s.simple[method >
 // SH2 outdoor DXT3 atlases combine opaque surfaces with foliage cards. Look
 // for empty blocks AND lots of hard edges, not a soft smoke/light mask.
 // Sample the source once per upload, before lossy EAC conversion.
-bool Sh2CutoutAtlas(const uint8_t* data, uint32_t width, uint32_t height) {
-    if (height != 512 || (width != 512 && width != 1024)) return false;
+uint16_t Sh2CutoutAtlas(const uint8_t* data, uint32_t width, uint32_t height) {
+    if (height != 512 || (width != 512 && width != 1024)) return 0;
     constexpr unsigned samples = 1024;
     const unsigned stride = (width / 4) * (height / 4) / samples;
     unsigned empty = 0, edges = 0, soft = 0;
+    unsigned tile_edges[16] = {};
     for (unsigned i = 0; i < samples; ++i) {
         uint64_t a;
-        std::memcpy(&a, data + (i * stride + (i * 17) % stride) * 16, sizeof(a));
+        const unsigned block = i * stride + (i * 17) % stride;
+        std::memcpy(&a, data + block * 16, sizeof(a));
         if (!a) { ++empty; continue; }
         if (a == UINT64_MAX) continue;
         // A DXT3 block stores sixteen four-bit alpha values, low nibble first.
@@ -1340,10 +1342,26 @@ bool Sh2CutoutAtlas(const uint8_t* data, uint32_t width, uint32_t height) {
             x |= x >> 2;
             return (~(x | (x >> 1)) & 0x1111111111111111ull) != 0;
         };
-        if (has_zero(a) && has_zero(~a)) ++edges;
-        else ++soft;
+        if (has_zero(a) && has_zero(~a)) {
+            ++edges;
+            const unsigned x = block % (width / 4), y = block / (width / 4);
+            ++tile_edges[(y / 32) * 4 + x / (width / 16)];
+        } else ++soft;
     }
-    return empty >= samples / 32 && edges >= samples / 16 && edges > soft;
+    if (empty < samples / 32) return 0;
+    // The path tiles also have binary alpha, but it is a continuous
+    // dithered seam down one side, not holes in the underlying terrain.
+    const unsigned seam = tile_edges[3] + tile_edges[7] + tile_edges[11] + tile_edges[15];
+    if (seam * 10 >= edges * 9 && tile_edges[3] >= 16 && tile_edges[7] >= 16 &&
+        tile_edges[11] >= 16 && tile_edges[15] >= 16) return 0;
+    if (edges >= samples / 16 && edges > soft) return 0xFFFF;
+    // Some forest banks share an atlas with soft ground blends. Each of
+    // the 4x4 regions has 64 samples. Restrict discard to leafy regions.
+    if (edges < samples / 16 && (edges <= soft || edges < 20)) return 0;
+    uint16_t mask = 0;
+    for (unsigned i = 0; i < 16; ++i)
+        if (tile_edges[i] >= (edges > soft ? 6u : 10u)) mask |= uint16_t(1u << i);
+    return mask;
 }
 
 bool Sh2MapCutout(const State& s, const PixelKey& pk, int stage) {
@@ -1819,14 +1837,14 @@ private:
     void UploadGammaRamp();
     void ReleaseOldTextures();
     void ApplySettings();
-    void SavePipelineCache(bool force = false);
+    void SavePipelineCache(bool force = false, bool recipes_only = false);
     void WarmGuestPipelines();
     VkShaderModule CachedModule(uint64_t hash);
     std::filesystem::path HistoryPath() const;
     static constexpr size_t kHistoryLimit = 2048;
     std::vector<PsoKey> history_;
     struct CacheProgress {
-        size_t recipes = 0, bytes = 0, pipelines = 0;
+        size_t recipes = 0, pipelines = 0;
     } saved_;
     std::future<CacheProgress> cache_write_;
     uint64_t draw_hits_ = 0, draw_misses_ = 0, compile_us_ = 0;
@@ -1857,6 +1875,7 @@ private:
     PFN_vkGetSemaphoreCounterValueKHR counter_value_ = nullptr;
     // Vulkan 1.3 core extended dynamic state 1 & 2 (eliminates 75-85% of VkPipeline PSO compile stutters!)
     PFN_vkCmdSetCullMode cmd_set_cull_mode_ = nullptr;
+    PFN_vkCmdSetPrimitiveTopology cmd_set_topology_ = nullptr;
     PFN_vkCmdSetFrontFace cmd_set_front_face_ = nullptr;
     PFN_vkCmdSetDepthTestEnable cmd_set_depth_test_enable_ = nullptr;
     PFN_vkCmdSetDepthWriteEnable cmd_set_depth_write_enable_ = nullptr;
@@ -1919,7 +1938,7 @@ private:
     bool bound_blend_valid_ = false;
     bool bound_stencil_valid_ = false;
     bool bound_dyn_valid_ = false;
-    uint32_t bound_cull_ = 0, bound_ccw_ = 0;
+    uint32_t bound_cull_ = 0, bound_ccw_ = 0, bound_topology_ = 0;
     uint32_t bound_zen_ = 0, bound_zwrite_ = 0, bound_zfunc_ = 0;
     uint32_t bound_sten_ = 0, bound_sfunc_ = 0, bound_smask_ = 0, bound_swmask_ = 0;
     uint32_t bound_sfail_ = 0, bound_szfail_ = 0, bound_spass_ = 0;
@@ -1959,6 +1978,9 @@ private:
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceSize off = 0;
         uint32_t gen = 0;
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
+        uint32_t revision = 0;
+#endif
     };
     std::array<VbCacheSlot, 256> vb_cache_{};
     uint32_t vb_cache_gen_ = 1;
@@ -1967,7 +1989,7 @@ private:
     // promotes unchanged static room/character geometry after 2 frames so Draw() binds directly with zero memcpy!
     static constexpr VkDeviceSize kStaticGeoSize = 32ull << 20;
     struct StaticGeoEntry {
-        uint64_t head = 0, mid = 0, tail = 0;
+        uint32_t revision = 0;
         uint32_t bytes = 0;
         uint32_t stable = 0;
         uint64_t last_frame = 0;
@@ -1976,7 +1998,7 @@ private:
     };
     struct StaticGeoFastSlot {
         const uint8_t* src = nullptr;
-        uint64_t head = 0, mid = 0, tail = 0;
+        uint32_t revision = 0;
         uint32_t bytes = 0;
         uint32_t gen = 0;
         VkDeviceSize off = 0;
@@ -1987,16 +2009,14 @@ private:
     std::array<StaticGeoFastSlot, 256> static_geo_fast_{};
     std::unordered_map<const uint8_t*, StaticGeoEntry> static_geo_map_;
     uint64_t static_geo_pruned_frame_ = 0;
-    bool LookupOrCacheStaticGeo(const uint8_t* src, uint32_t bytes, VkBuffer& out_buf, VkDeviceSize& out_off) {
-        if (!src || bytes < 256u || bytes > (4u << 20)) return false;
-        uint64_t head = 0, mid = 0, tail = 0;
-        std::memcpy(&head, src, 8);
-        std::memcpy(&mid, src + (bytes >> 1), 8);
-        std::memcpy(&tail, src + bytes - 8, 8);
+    bool LookupOrCacheStaticGeo(const VertexBuffer& b, VkBuffer& out_buf, VkDeviceSize& out_off) {
+        const auto* src = b.src;
+        const uint32_t bytes = b.bytes;
+        if (!b.revision || !src || bytes < 256u || bytes > (4u << 20)) return false;
         const size_t fidx = ((reinterpret_cast<uintptr_t>(src) >> 4) ^ (bytes >> 3)) & 255u;
         StaticGeoFastSlot& fs = static_geo_fast_[fidx];
         if (static_geo_.buf && fs.gen == static_geo_gen_ && fs.src == src && fs.bytes == bytes &&
-            fs.head == head && fs.mid == mid && fs.tail == tail) {
+            fs.revision == b.revision) {
             out_buf = static_geo_.buf;
             out_off = fs.off;
             return true;
@@ -2015,9 +2035,9 @@ private:
             }
         }
         auto& e = static_geo_map_[src];
-        if (e.bytes == bytes && e.head == head && e.mid == mid && e.tail == tail) {
+        if (e.bytes == bytes && e.revision == b.revision) {
             if (e.cached && static_geo_.buf) {
-                fs = {src, head, mid, tail, bytes, static_geo_gen_, e.off};
+                fs = {src, b.revision, bytes, static_geo_gen_, e.off};
                 out_buf = static_geo_.buf;
                 out_off = e.off;
                 return true;
@@ -2048,14 +2068,14 @@ private:
                 e.off = aligned;
                 e.cached = true;
                 static_geo_used_ = aligned + bytes;
-                fs = {src, head, mid, tail, bytes, static_geo_gen_, aligned};
+                fs = {src, b.revision, bytes, static_geo_gen_, aligned};
                 out_buf = static_geo_.buf;
                 out_off = aligned;
                 return true;
             }
             return false;
         }
-        e = {head, mid, tail, bytes, 0, presents_ + 1, 0, false};
+        e = {b.revision, bytes, 0, presents_ + 1, 0, false};
         return false;
     }
 #endif
@@ -2393,6 +2413,7 @@ bool VulkanBackend::CreateDevice() {
         vkGetDeviceProcAddr(dev_, core12 ? "vkGetSemaphoreCounterValue" : "vkGetSemaphoreCounterValueKHR"));
     if (core13) {
         cmd_set_cull_mode_ = reinterpret_cast<PFN_vkCmdSetCullMode>(vkGetDeviceProcAddr(dev_, "vkCmdSetCullMode"));
+        cmd_set_topology_ = reinterpret_cast<PFN_vkCmdSetPrimitiveTopology>(vkGetDeviceProcAddr(dev_, "vkCmdSetPrimitiveTopology"));
         cmd_set_front_face_ = reinterpret_cast<PFN_vkCmdSetFrontFace>(vkGetDeviceProcAddr(dev_, "vkCmdSetFrontFace"));
         cmd_set_depth_test_enable_ = reinterpret_cast<PFN_vkCmdSetDepthTestEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthTestEnable"));
         cmd_set_depth_write_enable_ = reinterpret_cast<PFN_vkCmdSetDepthWriteEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthWriteEnable"));
@@ -2401,7 +2422,7 @@ bool VulkanBackend::CreateDevice() {
         cmd_set_stencil_op_ = reinterpret_cast<PFN_vkCmdSetStencilOp>(vkGetDeviceProcAddr(dev_, "vkCmdSetStencilOp"));
         cmd_set_depth_bias_enable_ = reinterpret_cast<PFN_vkCmdSetDepthBiasEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthBiasEnable"));
         cmd_bind_vertex_buffers2_ = reinterpret_cast<PFN_vkCmdBindVertexBuffers2>(vkGetDeviceProcAddr(dev_, "vkCmdBindVertexBuffers2"));
-        dyn_state13_ = cmd_set_cull_mode_ && cmd_set_front_face_ && cmd_set_depth_test_enable_ &&
+        dyn_state13_ = cmd_set_topology_ && cmd_set_cull_mode_ && cmd_set_front_face_ && cmd_set_depth_test_enable_ &&
                        cmd_set_depth_write_enable_ && cmd_set_depth_compare_op_ && cmd_set_stencil_test_enable_ &&
                        cmd_set_stencil_op_ && cmd_set_depth_bias_enable_ && cmd_bind_vertex_buffers2_;
     }
@@ -2633,7 +2654,6 @@ bool VulkanBackend::CreateLayouts() {
         ci.initialDataSize = 0;
         VK_CHECK(vkCreatePipelineCache(dev_, &ci, nullptr, &cache_));
     }
-    saved_.bytes = ci.initialDataSize;
     return true;
 }
 
@@ -3532,6 +3552,14 @@ VkPipeline VulkanBackend::FullScreenPipeline(const char* hlsl, const char* ps_en
     return pipe;
 }
 
+static VkPrimitiveTopology PrimitiveTopology(uint32_t key) {
+    const auto topo = Topology(key & 0xF);
+    const bool strip = (key & 0x10) != 0;
+    if (topo == Topology::Points) return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    if (topo == Topology::Lines) return strip ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP : VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    return strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+}
+
 VkPipeline VulkanBackend::CompilePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps,
                                           VkRenderPass rp, VkPipelineCache cache) {
     VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
@@ -3558,11 +3586,7 @@ VkPipeline VulkanBackend::CompilePipeline(const PsoKey& k, VkShaderModule vs, Vk
     vi.vertexAttributeDescriptionCount = na;
     vi.pVertexAttributeDescriptions = va;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    Topology topo = Topology(k.topo & 0xF);
-    bool strip = k.topo >> 4;
-    ia.topology = topo == Topology::Points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-                  : topo == Topology::Lines ? (strip ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP : VK_PRIMITIVE_TOPOLOGY_LINE_LIST)
-                                            : (strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    ia.topology = PrimitiveTopology(k.topo);
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vp.viewportCount = vp.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
@@ -3595,7 +3619,7 @@ VkPipeline VulkanBackend::CompilePipeline(const PsoKey& k, VkShaderModule vs, Vk
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = k.has_rt ? 1 : 0;
     cb.pAttachments = &ba;
-    VkDynamicState dyn[16] = {
+    VkDynamicState dyn[] = {
         VK_DYNAMIC_STATE_VIEWPORT,
         VK_DYNAMIC_STATE_SCISSOR,
         VK_DYNAMIC_STATE_BLEND_CONSTANTS,
@@ -3612,9 +3636,10 @@ VkPipeline VulkanBackend::CompilePipeline(const PsoKey& k, VkShaderModule vs, Vk
         VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_BIAS,
         VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
+        VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
     };
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = dyn_state13_ ? 16u : 4u;
+    dy.dynamicStateCount = dyn_state13_ ? uint32_t(std::size(dyn)) : 4u;
     dy.pDynamicStates = dyn;
     VkFormat color = VkFormat(k.rtfmt);
     VkPipelineRenderingCreateInfoKHR rinfo{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
@@ -3677,8 +3702,9 @@ void VulkanBackend::WarmGuestPipelines() {
         !file.read(reinterpret_cast<char*>(keys.data()), bytes - 8) ||
         checksum != FastKeyHash(keys.data(), bytes - 8)) return;
     const auto start = std::chrono::steady_clock::now();
-    for (const auto& k : keys) {
+    for (auto& k : keys) {
         if (k.buffers > 16 || (k.regs >> 16) || k.has_ds > 1 || k.has_rt > 1) continue;
+        if (dyn_state13_) k.topo &= 0xFu;  // normalize older strip recipes too
         const auto h = FastKeyHash(&k, sizeof(k));
         if (pipelines_.count(h)) continue;
         auto vs = CachedModule(k.vs);
@@ -4244,7 +4270,7 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
                 tx.cutout_atlas = Sh2CutoutAtlas(px.data(), d.width, d.height);
                 tx.logged_cutout_passes = 0;
                 if (tx.cutout_atlas && br::logger::IsVerbose())
-                    LOGD("sh2: cutout atlas %08X %ux%u", d.data, d.width, d.height);
+                    LOGD("sh2: cutout atlas %08X %ux%u mask=%04X", d.data, d.width, d.height, tx.cutout_atlas);
             }
 #endif
             uint32_t mw = std::max(tx.img.w >> l, 1u), mh = std::max(tx.img.h >> l, 1u), md = std::max(tx.img.d >> l, 1u);
@@ -4409,7 +4435,8 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     t.sampled_frame = presents_ + 1;
 #if defined(SH_GAME_SH2)
     if (t.cutout_atlas) {
-        stages.cutout[stage] = true;
+        stages.cutout[stage] = t.cutout_atlas;
+        if (t.cutout_atlas != 0xFFFF) info.flags |= kTexCutoutTiles;
         const bool rgb = (SimpleState(s, kMColorWriteEnable) & 0x00010101u) != 0;
         const bool write_z = s.rs[kRsZEnable] && SimpleState(s, kMZWriteEnable);
         const uint32_t bit = 1u << (stage * 4 + rgb * 2 + write_z);
@@ -4614,7 +4641,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     BuildPipelineKey(s, a, sh, k);
     PsoKey pso_k = k;
     if (dyn_state13_) {
-        // Strip Vulkan 1.3 dynamic states from the PSO cache key to cut VkPipeline compiles by ~80%!
+        // Lists and strips can share a pipeline, but the topology class
+        // (point/line/triangle) must still match on Vulkan 1.3.
+        pso_k.topo &= 0xFu;
         pso_k.cull = 0;
         pso_k.ccw = 0;
         pso_k.zen = 0;
@@ -4656,12 +4685,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     FillCombinerConstants(s, c);
     FillTextureConstants(s, stages, c);
 #ifdef SH_GAME_SH2
-    // Reuse the unused z lane of each stage's bump constants. Changing atlas
-    // coverage must not change the shader or its pipeline on a room transition.
+    // Per-draw threshold and 4x4 mask; 16 bits fit exactly in float32.
     for (int i = 0; i < 4; ++i) {
         if (!stages.cutout[i]) continue;
         const bool enabled = !a.pretransformed && Sh2MapCutout(s, pk, i);
-        c.bumpl[i][2] = enabled ? 0.25f : 0.0f;
+        c.bumpl[i][2] = enabled ? 0.5f : 0.0f;
+        c.bumpl[i][3] = float(stages.cutout[i]);
         if (stages.log_cutout[i]) {
             LOGD("sh2: cutout draw tex=%08X stage=%d on=%d ps=%08X/%08X zwrite=%u color=%08X blend=%X/%X alpha=%X/%u",
                  stages.log_cutout[i], i, int(enabled), pk.final_abcd, pk.final_efg, k.zwrite, SimpleState(s, kMColorWriteEnable),
@@ -4684,12 +4713,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             dummy_vsc_valid_ = true;
         }
         vc_off = dummy_vsc_off_;
-#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
+#if defined(SH_GAME_CHAOS)
     } else if (vsc_cache_valid_ &&
                std::memcmp(&vsc_cache_[96], &s.vsc[96], 96 * sizeof(s.vsc[0])) == 0) {
         vc_off = vsc_cache_off_;
     } else {
-        // PC Direct3D 8 vs_1_1 only indexes c[96..191]: copy only the upper 1.5 KB into coherent UBO RAM!
+        // Chaos indexes only the upper half. SH3 can use all 192 registers.
         constexpr size_t kHalfVsc = 96 * sizeof(s.vsc[0]);
         Alloc vc = Upload(kUboRange, kUboAlign);
         std::memcpy(vc.cpu + kHalfVsc, &s.vsc[96], kHalfVsc);
@@ -4742,7 +4771,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         const VertexBuffer& b = a.buffers[i];
         bool is_temp = !a.vertices.empty() || (!a.gathered[i].empty() && b.src == a.gathered[i].data());
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
-        if (!is_temp && LookupOrCacheStaticGeo(b.src, b.bytes, vbufs[i], voffs[i])) {
+        is_temp |= !b.revision;
+        if (!is_temp && LookupOrCacheStaticGeo(b, vbufs[i], voffs[i])) {
             continue;
         }
 #endif
@@ -4752,6 +4782,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             std::memcpy(&tail, b.src + b.bytes - 8, 8);
             size_t slot_idx = ((reinterpret_cast<uintptr_t>(b.src) >> 4) ^ (b.bytes >> 3)) & 255u;
             VbCacheSlot& cs = vb_cache_[slot_idx];
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
+            if (cs.revision != b.revision) cs.gen = 0;
+#endif
             if (cs.gen == vb_cache_gen_ && cs.src == b.src && cs.bytes == b.bytes && cs.head == head && cs.tail == tail) {
                 vbufs[i] = cs.buf;
                 voffs[i] = cs.off;
@@ -4760,6 +4793,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             Alloc v = Upload(b.bytes, 16);
             std::memcpy(v.cpu, b.src, b.bytes);
             cs = {b.src, b.bytes, head, tail, v.buf, v.off, vb_cache_gen_};
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
+            cs.revision = b.revision;
+#endif
             vbufs[i] = v.buf;
             voffs[i] = v.off;
         } else {
@@ -4841,6 +4877,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (dyn_state13_) {
         VkCommandBuffer cb = Cb();
         const bool first = !bound_dyn_valid_;
+        if (first || k.topo != bound_topology_) {
+            cmd_set_topology_(cb, PrimitiveTopology(k.topo));
+            bound_topology_ = k.topo;
+        }
         if (first || k.cull != bound_cull_) {
             cmd_set_cull_mode_(cb, k.cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
             bound_cull_ = k.cull;
@@ -5507,7 +5547,7 @@ void VulkanBackend::ApplySettings() {
     LOGI("vulkan: settings applied (scale=%.3f)", scale_);
 }
 
-void VulkanBackend::SavePipelineCache(bool force) {
+void VulkanBackend::SavePipelineCache(bool force, bool recipes_only) {
     const auto& dir = br::storage::Paths().shader_cache;
     if (dir.empty()) return;
     if (cache_write_.valid()) {
@@ -5515,14 +5555,18 @@ void VulkanBackend::SavePipelineCache(bool force) {
         saved_ = cache_write_.get();
     }
     const bool dirty = history_.size() != saved_.recipes;
-    if (!force && !dirty && pipelines_.size() < saved_.pipelines + 8) return;
+    const bool driver_dirty = pipelines_.size() > saved_.pipelines;
+    if (!dirty && (recipes_only || !driver_dirty)) return;
 
     // Vulkan cache access stays on the owning thread. Only immutable copies
     // go to the single file writer; it never touches the device or backend.
     size_t size = 0;
     std::vector<char> blob;
-    bool queried = vkGetPipelineCacheData(dev_, cache_, &size, nullptr) == VK_SUCCESS;
-    if (queried && size && size != saved_.bytes) {
+    // A driver may replace entries without changing the blob length. Save
+    // changed content on the slower checkpoint, not on each recipe update.
+    bool queried = !recipes_only && (force || driver_dirty) &&
+                   vkGetPipelineCacheData(dev_, cache_, &size, nullptr) == VK_SUCCESS;
+    if (queried && size) {
         blob.resize(size);
         queried = vkGetPipelineCacheData(dev_, cache_, &size, blob.data()) == VK_SUCCESS;
         blob.resize(queried ? size : 0);
@@ -5551,7 +5595,6 @@ void VulkanBackend::SavePipelineCache(bool force) {
         if (!keys.empty() && write(path, keys.data(), keys.size() * sizeof(PsoKey), true))
             progress.recipes = keys.size();
         if (queried && (blob.empty() || write(driver, blob.data(), blob.size(), false))) {
-            if (!blob.empty()) progress.bytes = blob.size();
             progress.pipelines = count;
         }
         return progress;
@@ -5607,14 +5650,15 @@ void VulkanBackend::Present(const Surface& front) {
         if (time_bits_) g_gpu_load = float(std::min(100.0, gpu_ns_ / (el * 1e7)));
         gpu_ns_ = 0;
     }
-    // Persist pipeline cache asynchronously once after boot warmup (frame 300), then every 10s
-    // whenever >= 8 new pipelines were compiled so new room PSOs never recompile on future boots.
+    // Keep small startup recipes even when the game closes shortly after
+    // entering a room. Query the driver much less often on the render thread.
     if (presents_ % 600 == 0 && draw_misses_) {
         LOGR("vulkan: guest PSO hits=%llu misses=%llu synchronous creation=%.2f ms",
              (unsigned long long)draw_hits_, (unsigned long long)draw_misses_, compile_us_ / 1000.0);
         draw_hits_ = draw_misses_ = compile_us_ = 0;
     }
     if (presents_ == 300 || presents_ % 600 == 0) SavePipelineCache(presents_ == 300);
+    else if (presents_ % 60 == 0 && history_.size() != saved_.recipes) SavePipelineCache(false, true);
     ApplySettings();
 }
 
