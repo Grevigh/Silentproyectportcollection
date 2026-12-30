@@ -345,7 +345,7 @@ X86_FUNC(sub_004E43F0) {
             ChaosWriteF32(cam + 0xC0u, 0.0f);  // cancel residual RS inertia during direct touch drag
         }
         if (std::fabs(g_chaos_cam.smooth_dy) > 0.01f) {
-            cur_pitch = std::clamp(cur_pitch + g_chaos_cam.smooth_dy * kTouchPitchSens, -0.45f, 0.55f);
+            cur_pitch = std::clamp(cur_pitch - g_chaos_cam.smooth_dy * kTouchPitchSens, -0.45f, 0.55f);
             ChaosWriteF32(cam + 0x70u, cur_pitch);
         }
 
