@@ -710,9 +710,8 @@ public final class LauncherActivity extends Activity {
         gameToolsButton.setContentDescription((mods ? "Mod " : "Cek ISO ") + g.title);
         dockTitleView.setText(g.title);
         heroTitleView.setText(g.title);
-        boolean isWip = ProjectStorage.GAME_CHAOS.equals(g.id);
-        stylePlayButton(dockPlayButton, isWip);
-        stylePlayButton(heroPlayButton, isWip);
+        stylePlayButton(dockPlayButton, false);
+        stylePlayButton(heroPlayButton, false);
 
         for (int i = 0; i < games.length; i++) {
             boolean active = (i == selectedIndex);
@@ -1716,10 +1715,6 @@ public final class LauncherActivity extends Activity {
 
     private void launchSelectedGame(boolean forceWip) {
         GameEntry g = games[selectedIndex];
-        if (!forceWip && ProjectStorage.GAME_CHAOS.equals(g.id)) {
-            Toast.makeText(this, "Chaos Legion masih dalam pengembangan (tahan PLAY untuk dev test)", Toast.LENGTH_SHORT).show();
-            return;
-        }
         if (!ProjectStorage.hasAllFilesAccess(this)) {
             showStoragePermissionDialog();
             return;

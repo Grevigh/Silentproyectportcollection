@@ -219,18 +219,12 @@ jobs:
             **Silent Hill Collection ${{ inputs.release_tag || github.ref_name }}** — Native Android ARM64 Vulkan 1.1+ Multi-Game Engine & Launcher.
 
             ### What's New in ${{ inputs.release_tag || github.ref_name }}
-            - **Bonus Game: Chaos Legion (PC Native Vulkan)**: Full static x86→ARM64 recompilation (`:chaos`, `libchaosrecomp.so`) with official cover art, real D3D8 COM refcounting fix, `Hetima` DirectShow FMV auto-skip + Title Screen `TitleBG.tga` / `PRESS START` render & state hook + `SoundStream_Buffer::Open` guard, custom Action-RPG button layout, and right-screen swipe camera control.
-            - **Action-RPG Touch Controls Redesign**: New default **RPG Glass** translucent button style with ornate filigree double-rings & cardinal diamonds, ultra-translucent **RPG analog stick** with dynamic directional glow arc, and sculpted **Cross / Four-Leaf Clover D-Pad** (`Horror Steel` & `Minimalist` styles remain selectable in Controls).
-            - **Hardware BC1–BC3 → ETC2/EAC Transcoding**: O(1) block transcoder for ARM Mali, PanVK, PowerVR & non-BC Adreno GPUs — cuts texture VRAM & L2/DRAM bandwidth by **4×–8×** vs BGRA8!
-            - **Android Swapchain Pre-Rotation (`preTransform`)**: Eliminates SurfaceFlinger's per-frame GPU rotation pass and fixes widescreen aspect calculation on rotated displays.
-            - **3-Tier big.LITTLE CPU Affinity Pinning**: Pins the game & Vulkan render threads onto big performance cores and isolates background PSO compilation onto LITTLE efficiency cores.
-            - **Async Background PSO Compiler**: Compiles new 3D pipelines on a dedicated LITTLE-core worker thread (with persistent `pipelines.bin` merge) to eliminate room-transition micro-stutters while keeping 2D UI/menus instant.
-            - **AMD FidelityFX FSR 1.0 (FP16 Single-Pass EASU + RCAS)**: New `FSR 1.0` option in **Settings → Video → Filter** for crisp upscaling (ideal with 75% Render Scale for locked 60 FPS on Mali-G57).
-            - **Mobile GPU Driver Auto-Profiles**: Automatic tuning for Mali Legacy (G52/G57/G68), Mali Modern (G610+/Immortalis), PanVK, Adreno 6xx/7xx+, Turnip, and PowerVR.
-            - **CPU Recompiler & Engine Boosts**: Hidden symbol visibility (eliminates 15k+ PLT/GOT stubs per `.so`), `__restrict` guest RAM pointers, `-ffp-contract=fast` FMA, Early-Z/FPK opaque shaders, and lock-free hot paths.
-            - **SH4 Animation & Cutscene Sync Fix**: Synchronized all three SH4 timing globals (`0x00269778`, `0x0026977C`, and skeletal/cutscene step `0x00F2D600 = 30/fps`) to eliminate 60 FPS walk-sliding and real-time cutscene slow-motion/lag.
-            - **SH2 / SH3 / SH4 Mobile Shadow Gamma Lift**: Gentle zero-cost `pow(v, 0.86)` LUT lift makes dark corridors clearer on mobile IPS/OLED screens while keeping pure blacks deep and highlights unclipped.
-            - **Win32 Timer & Launcher UI Fixes**: Single-thread `timeSetEvent` dispatcher (fixes SH3 12-second stack crash), cleaner Update APK popup (horizontal buttons, scrollable notes), and fixed vertical text wrapping in Help/About/Error dialogs.
+            - **Chaos Legion Promoted to Playable (55–60 FPS!)**: Unlocked the launcher **PLAY** button; added Direct-to-Backbuffer single-pass Vulkan rendering (`rp=1`, `2–3 ms`), true 360° DualShock 2 analog movement, native wall-safe touch orbit camera (fixed up/down pitch + Auto-Follow toggle), full `zFar=1024` draw distance + 16:9/20:9 widescreen frustum culling, Ultimate white-bleach fix, and `libvorbis` OOB crash guard.
+            - **Zero-Stall Loading & Cutscenes (Win32 Android FUSE Cache)**: In-memory per-directory index cache + background pre-warm eliminates 3.5-second / 1 FPS Android FUSE directory-scan stalls during Chaos Legion Stage 1 loading, cutscenes, and boss spawns (also speeds up SH3 PC).
+            - **Silent Hill 2 & Silent Hill 4 — Mali-G57 Vulkan 1.1 Pure-GPU Compute Vertex Engine**: Runs NV2A vertex shaders natively on the GPU via Vulkan 1.1 Compute Shaders (with automatic 4-wide ARM64 NEON work-stealing fallback) to fix black screens, missing worlds, and cutscene flickering on MediaTek Helio G99 / Mali-G57 `r32p1` devices while boosting FPS.
+            - **Silent Hill 3 — Manual Mouse Cursor, Crisp Resolution Scaling & Mod Manager**: Dedicated on-screen **Mouse** toggle for point-and-click puzzles (relative touchpad cursor), sharp native resolution scaling (no full-scene blur), and built-in launcher **MODS** picker for isolated `.arc` archive mods.
+            - **Physical Gamepad Analog L2/R2 Triggers**: Full Android `AXIS_LTRIGGER`/`AXIS_BRAKE` & `AXIS_RTRIGGER`/`AXIS_GAS` + `L2`/`R2` button forwarding across all 4 games.
+            - **Launcher Xbox ISO Integrity Checker (`CEK ISO`)**: Offline SHA-256 verification for Silent Hill 2 & Silent Hill 4 ISOs directly inside the launcher.
 
             ### Included Playable Titles
             - **Silent Hill 2: Restless Dreams** (Original Xbox XDK 3925 — `:sh2`)
@@ -238,7 +232,7 @@ jobs:
             - **Silent Hill 4: The Room** (Original Xbox XDK 5849 — `:sh4`)
             - **Chaos Legion** *(Bonus Game)* (PC Windows x86 Static Recomp — `:chaos`)
 
-            Version: `${{ steps.version.outputs.name }}`
+            Full changelog: [CHANGELOG.md](https://github.com/luhaouyu/SilentHillCollection-Android/blob/main/CHANGELOG.md) · Version: `${{ steps.version.outputs.name }}`
           files: SilentHillCollection-${{ steps.version.outputs.name }}.apk
           fail_on_unmatched_files: true
           make_latest: true

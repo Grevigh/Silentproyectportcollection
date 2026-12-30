@@ -4,9 +4,9 @@
 
 **100% Native AOT x86 → ARM64 Static Recompilation of Silent Hill 2 (Xbox), Silent Hill 3 (PC), Silent Hill 4 (Xbox) & Chaos Legion (PC Bonus) for Android Vulkan**
 
-**Current release: `v1.5.1`** — Film Grain / SH3 Realtime Shadows / Verbose Logging OFF by default, native in-game saves only.
+**Current release: `v1.6.0`** — All 4 titles playable (including **Chaos Legion** at 55–60 FPS!), **Pure-GPU Vulkan 1.1 Compute VS + ARM64 NEON** dual-path for legacy Mali-G57 (Helio G99), **SH3 Manual Mouse Cursor & Archive Mod Picker**, and **Physical Gamepad Analog L2/R2** across all games.
 
-**SH2 diagnostic builds on main:** Verbose Logging starts ON for SH2. On legacy Mali Vulkan 1.1, reproduce the issue and send the latest `sh2/logs/silenthill2_NNN.log` (or `SilentHill2/logs/` on legacy installs). `gpu-diag:` records recent submissions and observed fence completions. Unconfirmed work and newly observed draw signatures are leads, not proof of the failing draw. Disable via **Logs → Verbose Logging**.
+See [CHANGELOG.md](CHANGELOG.md) for full release notes.
 
 [![Platform](https://img.shields.io/badge/Platform-Android%2010%2B%20(ARM64--v8a)-3DDC84?logo=android&logoColor=white)](https://github.com/luhaouyu/SilentHillCollection/releases)
 [![Graphics](https://img.shields.io/badge/Graphics-Vulkan%201.1%2B-AC162C?logo=vulkan&logoColor=white)](#architecture--tools)
@@ -35,10 +35,10 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 
 | Game | Source Edition | Native Engine / Process | Status | Highlights |
 | :--- | :--- | :--- | :---: | :--- |
-| **Silent Hill 2: Restless Dreams** *(USA)* | Original Xbox (`XDK 3925`) | `libsh2recomp.so` (`:sh2`) | ✅ **Playable (60/90 FPS)** | Smooth Free OTS TPP Camera + Wall & Body Collision Guard, Custom FOV, Live Cutscene 30→60/90 FPS Sync, Optional Film Grain (OFF by default) |
-| **Silent Hill 3** *(EN)* | Windows PC (`PE32 sh3.exe`) | `libsh3pcrecomp.so` (`:sh3`) | ✅ **Playable (60 FPS)** | Static x86→ARM64 Recomp (17,737 funcs), Free OTS Swipe Camera, True Hor+ Widescreen, native Realtime Shadow & Film Grain hooks (both OFF by default), 48 kHz DSound8 |
-| **Silent Hill 4: The Room** *(USA)* | Original Xbox (`XDK 5849`) | `libsh4recomp.so` (`:sh4`) | ✅ **Playable (60 FPS)** | Room 302 FPV & native Otherworld TPP with Touch-Swipe Look (Free OTS disabled), Wide Frustum Culling Fix, Hor+ Fill Screen, XMV FMV |
-| **Chaos Legion** *(EN · Bonus · WIP)* | Windows PC (`PE32 ChaosLegion.exe`) | `libchaosrecomp.so` (`:chaos`) | ⚠️ **WIP / dev-test only** | Static x86→ARM64 Recomp (7,919 funcs), Native D3D8/DSound8/DInput8 → Vulkan; known guest crash on stage load (hold PLAY to dev-test) |
+| **Silent Hill 2: Restless Dreams** *(USA)* | Original Xbox (`XDK 3925`) | `libsh2recomp.so` (`:sh2`) | ✅ **Playable (60/90 FPS)** | Smooth Free OTS TPP Camera + Wall & Body Collision Guard, Custom FOV, Pure-GPU Compute VS + ARM64 NEON fallback for legacy Mali VK 1.1, Live Cutscene 30→60/90 FPS Sync |
+| **Silent Hill 3** *(EN)* | Windows PC (`PE32 sh3.exe`) | `libsh3pcrecomp.so` (`:sh3`) | ✅ **Playable (60 FPS)** | Static x86→ARM64 Recomp (17,737 funcs), Manual Touchpad Mouse & Puzzle Cursor, Crisp Native Res Scaling, Built-in Archive Mod Manager (`MODS`), Free OTS Camera, True Hor+ Widescreen |
+| **Silent Hill 4: The Room** *(USA)* | Original Xbox (`XDK 5849`) | `libsh4recomp.so` (`:sh4`) | ✅ **Playable (60 FPS)** | Room 302 FPV & native Otherworld TPP, Pure-GPU Compute VS + ARM64 NEON fallback for legacy Mali VK 1.1, Wide Frustum Culling Fix, Hor+ Fill Screen, XMV FMV |
+| **Chaos Legion** *(EN · Bonus)* | Windows PC (`PE32 ChaosLegion.exe`) | `libchaosrecomp.so` (`:chaos`) | ✅ **Playable (55–60 FPS)** | Static x86→ARM64 Recomp (7,919 funcs), Single-Pass Direct-to-Backbuffer Vulkan (`rp=1`), True 360° Analog + Wall-Safe Touch Orbit Camera, Full Draw Distance & Widescreen Culling, Zero-Stall FUSE Dir Cache |
 
 ---
 
@@ -85,7 +85,9 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
 - **Single Shared Native Vulkan Renderer (`vk_backend.cpp`)** powering all 4 games (Adreno, Mali & PowerVR TBDR optimized):
   - **Hardware BC1–BC3 → ETC2/EAC O(1) Transcoder** on Mali, PanVK, PowerVR & non-BC Adreno GPUs (cuts texture VRAM & bandwidth **4×–8×** vs BGRA8).
   - **Android Swapchain Pre-Rotation (`preTransform`)**, **Vulkan 1.3 Extended Dynamic State**, **Early-Z/FPK Opaque Pixel Shaders**, **`STORE_OP_NONE` Read-Only Depth**, and pre-pass texture uploads (zero mid-pass TBDR tile flushes).
-  - **Pipeline warmup (main)**: replays saved pipeline recipes at startup using the Vulkan driver cache. New draws wait for an exact pipeline, including blend and color write state. A first encounter can still stutter. Disk writes run in the background.
+  - **Legacy Mali-G57 Vulkan 1.1 (`r32p1`, e.g. Helio G99) Pure-GPU Compute Vertex Engine**: Automatically runs NV2A vertex shaders for SH2 & SH4 on the GPU via Vulkan 1.1 Compute Shaders (with automatic 4-wide ARM64 NEON fallback), eliminating black screens, cutscene flicker, and CPU vertex bottlenecks.
+  - **Chaos Legion Single-Pass Vulkan Fast Path & Zero-Stall FUSE Cache**: Uses Capcom's Direct-to-Backbuffer path (`rp=1`, `2–3 ms` render time, 55–60 FPS), preserves full `zFar=1024` draw distance & 16:9/20:9 frustum culling, guards Ultimate framebuffer-feedback glow & libvorbis OOB reads, and caches Android FUSE directory listings in RAM to eliminate Stage 1 / cutscene loading stalls.
+  - **Pipeline warmup**: replays saved pipeline recipes at startup using the Vulkan driver cache. New draws wait for an exact pipeline, including blend and color write state. Disk writes run in the background.
   - **3-Tier big.LITTLE CPU Affinity** pinning game & render threads to big cores + Android ADPF hints.
   - **AMD FidelityFX FSR 1.0 (FP16 Single-Pass EASU + RCAS)** filter in Settings, alongside Sharpen, Vivid, CRT, and FXAA.
   - Translates **Xbox NV2A** vertex/pixel combiners AND **PC Direct3D 8 (`vs_1_1`, `ps_1_1`–`ps_1_4`)** bytecode natively into FP16-optimized HLSL → SPIR-V via in-process `glslang`.
@@ -105,7 +107,9 @@ Every title runs as a **100% Ahead-Of-Time (AOT) statically recompiled native AR
   - Custom weathered steel, moss & dried-blood frames with game-specific survival horror icons (`Action`, `Run`, `Light`/`Equip`, `Map`/`Cancel`, `L1/L2/R1/R2`, D-Pad, Analog Stick).
   - Full **Interactive Layout Editor**: drag, resize, adjust opacity, or reset anytime.
 - **Full Physical Gamepad Support (Bluetooth & USB)**:
-  - Works across the Launcher and all 3 games via SDL3 Gamepad API (mapped to Xbox XAPI for SH2/SH4 and exact 1:1 DirectInput8 Gamepad + analog deadzone compensation for SH3 PC).
+  - Works across the Launcher and all 4 games via SDL3 Gamepad API + Android `InputDevice` analog trigger forwarding (`AXIS_LTRIGGER`/`AXIS_BRAKE`, `AXIS_RTRIGGER`/`AXIS_GAS`, and digital `L2`/`R2` buttons), mapped to Xbox XAPI for SH2/SH4 and DirectInput8 / DualShock2 analog packets for SH3 PC & Chaos Legion.
+- **SH3 PC Manual Mouse & Puzzle Cursor**:
+  - Toggle the dedicated on-screen **Mouse** button during point-and-click puzzles (such as keypads and bookshelves) to move a smooth relative touchpad cursor and click directly.
 - **Native Low-Latency 48 kHz Audio**:
   - **SH2 / SH4**: Custom Xbox DirectSound HLE + 3D spatial rolloff + Criware ADX / XMV streaming via SDL3 AudioStream.
   - **SH3 PC**: Real-time 48 kHz stereo float DirectSound8 mixer via SDL3 AudioStream.
@@ -160,17 +164,13 @@ All three games share **one unified static-recompilation & Vulkan engine**:
      ```
 3. Launch **Silent Hill Collection**, grant **All files access**, pick your game, and tap **PLAY**.
 
-### SH3 PC archive mods (main, after v1.5.1)
+### SH3 PC Archive Mods (`MODS` Button)
 
-Close the game and extract replacement `.arc` files into `mods/data/` next to `sh3.exe`, mirroring the original `data/` paths. For example, a costume mod can replace `sh3_pc/mods/data/chrpl.arc`. Keep the original `sh3_pc/data/` intact. Only include `arc.arc` if the mod needs a different index.
+Select **Silent Hill 3** in the launcher and tap **MODS** to import `.zip` / `.arc` archive mod packs cleanly, or extract replacement `.arc` files manually into `sh3_pc/mods/data/` mirroring `sh3_pc/data/` (for example, `sh3_pc/mods/data/chrpl.arc`). Keep the original `sh3_pc/data/` intact. Switch between **Original**, imported packs, or **Manual** right from the launcher.
 
-Restart SH3 to pick up changes. To disable all overrides, rename `mods` to `mods.off` and restart. This loader handles extracted SH3 PC archives only, not RAR/ZIP files, DLL/ASI plugins, executable patches or Xbox games.
+### Check an Xbox ISO (`CEK ISO` Button)
 
-### Check an Xbox ISO (main, after v1.5.1)
-
-Select SH2 or SH4 and tap **CEK ISO**. The launcher shows the selected image path and compares nonempty game files against the project's reference copies using SHA-256. The scan is offline, read-only and cancellable (**Batal**). It runs only on request. Sector order, padding, empty placeholders and the video partition are not compared.
-
-An entry past the end of the image suggests truncation or a damaged file table. A different digest can also mean a mod or another pressing. When reporting an issue, include the result and any affected paths. The normal startup check only verifies `default.xbe`.
+Select **Silent Hill 2** or **Silent Hill 4** and tap **CEK ISO**. The launcher verifies non-empty game files offline against reference SHA-256 digests so you can spot truncated or corrupted ISOs immediately.
 
 ### Verified Executables
 | Game | Expected File | Verified SHA-1 |
@@ -186,9 +186,9 @@ An entry past the end of the image suggests truncation or a damaged file table. 
 
 | Device / SoC | GPU | Recommended Settings | Performance |
 | :--- | :--- | :--- | :--- |
-| **TECNO KN3 (UNISOC T7250)** | Mali-G57 (Vulkan 1.3) | 100% Scale · 60 FPS · Grain OFF · SH3 Shadow OFF (`v1.5.1` defaults) | **SH2:** ~54–60 FPS · **SH3 PC:** ~58–60 FPS typical, ~37–50 FPS in ~800-draw rooms · **SH4:** ~57–60 FPS |
-| **MediaTek Helio G99** | Mali-G57 MC2 | 75–100% Scale + FSR 1.0 · 60 FPS · Aniso 2x | **SH2 / SH4 / SH3 PC:** 55–60 FPS |
-| **Snapdragon 680 / 7xx / 8xx** | Adreno 6xx / 7xx | 100–200% Scale · 60/90 FPS · Aniso 4x–8x | **SH2 / SH4 / SH3 PC / Chaos:** 60–90 FPS |
+| **TECNO KN3 (UNISOC T7250)** | Mali-G57 (Vulkan 1.3) | 100% Scale · 60 FPS · Grain OFF · Shadows OFF | **SH2:** 54–60 FPS · **SH3 PC:** 58–60 FPS · **SH4:** 57–60 FPS · **Chaos Legion:** 55–60 FPS (`rp=1`, `2–3 ms`) |
+| **MediaTek Helio G99** | Mali-G57 MC2 (Vulkan 1.1) | 75–100% Scale + FSR 1.0 · 60 FPS · Aniso 2x | **SH2 / SH4 (Compute VS):** 50–60 FPS · **SH3 PC / Chaos Legion:** 55–60 FPS |
+| **Snapdragon 680 / 7xx / 8xx** | Adreno 6xx / 7xx | 100–200% Scale · 60/90 FPS · Aniso 4x–8x | **SH2 / SH4 / SH3 PC / Chaos Legion:** 60–90 FPS |
 
 ---
 
