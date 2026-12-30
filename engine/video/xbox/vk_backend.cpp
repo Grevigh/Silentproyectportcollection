@@ -844,6 +844,10 @@ std::string VertexProgram(const VertexShader& vs, uint16_t regs, uint64_t decode
     return src;
 }
 
+bool TextureModeSamples(uint32_t mode) {
+    return mode && mode != 4u && mode != 5u && mode != 0xAu && mode != 0x11u;
+}
+
 // Returns true if the current pixel pipeline actually samples a bound texture (not merely a stale
 // leftover texture still bound while fixed-function TSS selects DIFFUSE/TFACTOR for a solid fade quad).
 bool ShaderSamplesTexture(const State& s, const DrawTextures& stages) {
@@ -855,7 +859,7 @@ bool ShaderSamplesTexture(const State& s, const DrawTextures& stages) {
         uint32_t tm = s.rs[kRsPsTextureModes];
         for (int i = 0; i < 4; ++i) {
             uint32_t m = (tm >> (i * 5)) & 0x1Fu;
-            if (m && m != 4u && m != 5u && m != 0xAu && m != 0x11u && stages.info[i].kind != kTexNone) return true;
+            if (TextureModeSamples(m) && stages.info[i].kind != kTexNone) return true;
         }
         return false;
     }
@@ -1528,7 +1532,17 @@ void ReadGuestPoint(uint32_t points, uint32_t i, int32_t& x, int32_t& y) {
 }
 uint32_t ScaleUnsigned(int32_t v, float sc) { return uint32_t(uint32_t(v) * sc); }
 
-uint64_t TargetMapKey(uint32_t data, bool depth) { return uint64_t(data) << 1 | (depth ? 1 : 0); }
+// A small shadow surface may share the main Z buffer's address. Keep each
+// guest extent independent of render scale. Describe() returns 1..32768 per
+// axis (15 bits when stored minus one). Sync addresses colour by data alone.
+uint64_t ColorTargetKey(uint32_t data) { return uint64_t(data) << 1; }
+
+uint64_t TargetMapKey(uint32_t data, bool depth, uint32_t w, uint32_t h) {
+    if (!depth) return ColorTargetKey(data);
+    return ColorTargetKey(data) | 1ull | (uint64_t(w - 1) << 33) | (uint64_t(h - 1) << 48);
+}
+
+bool IsPackedVideo(uint32_t format) { return format == 0x24 || format == 0x25; }
 
 // ---- layouts: the stages and accesses an image's layout stands for
 
@@ -3527,7 +3541,7 @@ Target* VulkanBackend::FindTarget(const Surface& s, bool depth) {
     if (!s.header) return nullptr;
     uint32_t data = mem::VirtualFromPhysical(s.data), gw, gh;
     SurfaceSize(s, gw, gh);
-    auto it = targets_.find(TargetMapKey(data, depth));
+    auto it = targets_.find(TargetMapKey(data, depth, gw, gh));
     if (it == targets_.end() || it->second.gw != gw || it->second.gh != gh) return nullptr;
     return &it->second;
 }
@@ -3544,7 +3558,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     if (!s.header) return nullptr;
     uint32_t data = mem::VirtualFromPhysical(s.data), gw, gh;
     SurfaceSize(s, gw, gh);
-    uint64_t key = TargetMapKey(data, depth);
+    uint64_t key = TargetMapKey(data, depth, gw, gh);
     auto it = targets_.find(key);
     if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) return &it->second;
     if (it != targets_.end()) ReleaseTarget(it);
@@ -3572,9 +3586,13 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
         vkCmdClearColorImage(Cb(), t.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &r);
     }
     t.data = data;
-    t.bytes = depth ? gw * gh * 4 : GuestPitch(gw) * gh;
-    t.epoch = DirtyEpoch(data);
-    t.sig = MemSig(data, t.bytes);
+    // Only colour targets participate in CPU write detection. In particular,
+    // probing a D16 allocation as four bytes per pixel can read past its end.
+    if (!depth) {
+        t.bytes = GuestPitch(gw) * gh;
+        t.epoch = DirtyEpoch(data);
+        t.sig = MemSig(data, t.bytes);
+    }
     Target& ref = targets_[key];
     ref = std::move(t);
     return &ref;
@@ -3678,13 +3696,21 @@ Image* VulkanBackend::Feedback(Target& t) {
 // a depth buffer drawn as colour into another depth buffer's memory: copied as depth
 bool VulkanBackend::DepthCopy(const State& s) {
     if (!s.rt.header || !s.textures[0]) return false;
-    auto di = targets_.find(TargetMapKey(mem::VirtualFromPhysical(s.rt.data), true));
-    if (di == targets_.end()) return false;
+    // A previous texture can stay bound across a fade or subtitle draw.
+    if (s.ps ? !TextureModeSamples(s.rs[kRsPsTextureModes] & 0x1Fu) : s.tss[0][kTssColorOp] <= 1u)
+        return false;
+    Target* dest = FindTarget(s.rt, true);
+    if (!dest) return false;
     TextureDesc d;
-    if (!Describe(s.textures[0], d) || Format(d.format).depth || d.cube || d.depth != 1) return false;
-    auto si = targets_.find(TargetMapKey(d.data, true));
-    if (si == targets_.end() || di == si) return false;
-    Target& dst = di->second;
+    if (!Describe(s.textures[0], d) || d.cube || d.depth != 1) return false;
+    // This shortcut consumes the entire draw before BindTexture can reject
+    // a stale target. Video, compressed and 8-bit textures are never Z copies.
+    const auto& fi = Format(d.format);
+    if (IsPackedVideo(d.format) || fi.depth || fi.compressed || fi.bits < 16 || fi.host == Host::None)
+        return false;
+    auto si = targets_.find(TargetMapKey(d.data, true, d.width, d.height));
+    if (si == targets_.end() || &si->second == dest) return false;
+    Target& dst = *dest;
     Target& src = si->second;
     Alloc cb = Constants(nullptr, 0);
     VkPipeline pipe = FullScreenPipeline(kDepthHlsl, "psmain", VK_FORMAT_UNDEFINED, depth_fmt_, false);
@@ -3867,7 +3893,7 @@ bool VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
     // Keep streaming video copies and the consuming draw in the same command
     // buffer on affected devices. Static textures still use the pre-pass.
     const uint64_t cur_frame = presents_ + 1;
-    const bool inline_video = mali11_compat_ && (d.format == 0x24 || d.format == 0x25);
+    const bool inline_video = mali11_compat_ && IsPackedVideo(d.format);
     const bool use_upload_cb = !inline_video && tx.sampled_frame != cur_frame && tx.upload_frame != cur_frame;
     VkCommandBuffer cmd = Cb();
     if (use_upload_cb) {
@@ -3942,7 +3968,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     TexInfo& info = stages.info[stage];
     StagePalette palette;
     ReadStagePalette(s, stage, d, palette);
-    const bool video = d.format == 0x24 || d.format == 0x25;
+    const bool video = IsPackedVideo(d.format);
     // YUV has no palette. Use a distinct image per completed frame slot on
     // the affected driver so playback never overwrites an in-flight texture.
     const uint32_t slot = video && mali11_compat_ ? 1u + frame_ % kFrames : palette.va;
@@ -4005,22 +4031,19 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return VK_NULL_HANDLE;
     stages.tex_w[stage] = d.width;
     stages.tex_h[stage] = d.height;
-    if (d.format == 0x24 || d.format == 0x25) {
+    if (IsPackedVideo(d.format)) {
         stages.has_fmv = true;
         video_format_ = d.format;
     }
     const FormatInfo& fi = Format(d.format);
     info.kind = TextureKind(d);
     info.rect = d.linear;
-    auto tit = targets_.find(TargetMapKey(d.data, fi.depth));
+    auto tit = targets_.find(TargetMapKey(d.data, fi.depth, d.width, d.height));
     if (tit != targets_.end()) {
-        // YUY2/UYVY (0x24/0x25) and 8-bit formats cannot be NV2A color render targets; if a freed render
-        // target's contiguous address was reused for a Sofdec FMV YUY2 texture, evict the stale Target so
-        // UploadTarget/LatchCpuChanges never misinterprets 16bpp YUY2 as 32bpp BGRA8 (green/magenta 2x2 bug).
-        bool non_rt_fmt = (d.format == 0x24 || d.format == 0x25 || d.format == 0x0B || d.format == 0x00 ||
-                           d.format == 0x13 || d.format == 0x19 || d.format == 0x1F);
-        if (non_rt_fmt) {
-            ReleaseTarget(tit);
+        if (IsPackedVideo(d.format) || (!fi.compressed && fi.bits == 8)) {
+            // Retire stale colour targets, but never invalidate the destination
+            // of the current draw when the guest has aliased its address.
+            if (&tit->second != draw_rt_) ReleaseTarget(tit);
         } else if (!d.cube && d.depth == 1 && !fi.compressed) {
             return BindTargetTexture(s, stage, d, tit->second, true, stages);
         }
@@ -4034,7 +4057,7 @@ bool VulkanBackend::BindStageTextures(const State& s, DrawTextures& stages) {
         uint32_t modes = s.rs[kRsPsTextureModes];
         for (int i = 0; i < 4; i++) {
             uint32_t m = (modes >> (i * 5)) & 0x1Fu;
-            if (m && m != 4u && m != 5u && m != 0xAu && m != 0x11u) active |= (1u << i);
+            if (TextureModeSamples(m)) active |= (1u << i);
         }
     } else {
         for (int i = 0; i < 4; i++) {
@@ -4480,7 +4503,7 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
 // ---- read-backs
 
 void VulkanBackend::Sync(uint32_t data, uint32_t) {
-    auto it = targets_.find(TargetMapKey(data, false));
+    auto it = targets_.find(ColorTargetKey(data));
     if (it == targets_.end() || !it->second.drawn) return;
     Target& t = it->second;
     Image down;
@@ -4526,7 +4549,7 @@ bool VulkanBackend::DeliverLate(uint32_t data) {
 }
 
 void VulkanBackend::RecordLate(uint32_t data) {
-    auto it = targets_.find(TargetMapKey(data, false));
+    auto it = targets_.find(ColorTargetKey(data));
     if (it == targets_.end()) return;
     Target& t = it->second;
     t.sig = MemSig(t.data, t.bytes);
