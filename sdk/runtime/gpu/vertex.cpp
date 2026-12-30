@@ -407,9 +407,14 @@ constexpr uint64_t kRangedSpanSlack = 64;
 bool AssembleConverted(const State& s, const Inputs& inputs, const DrawRange& d, Assembled& out) {
     using namespace kernel;
     int nregs = inputs.nregs;
-    std::vector<uint32_t> seq(d.count);
-    for (uint32_t i = 0; i < d.count; i++) seq[i] = DrawVertex(s, d, i);
     bool ranged = uint64_t(d.span) <= uint64_t(d.count) * kRangedSpanPerVertex + kRangedSpanSlack;
+    // Dense streams already have a contiguous source range. Only sparse
+    // gathers need a lookup table while converting multiple attributes.
+    std::vector<uint32_t> seq;
+    if (!ranged) {
+        seq.resize(d.count);
+        for (uint32_t i = 0; i < d.count; i++) seq[i] = DrawVertex(s, d, i);
+    }
     uint32_t n = ranged ? d.span : d.count;
     out.vertex_count = n;
     out.vertices.resize(size_t(n) * nregs * 4);
@@ -428,7 +433,7 @@ bool AssembleConverted(const State& s, const Inputs& inputs, const DrawRange& d,
     out.buffer_count = 1;
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(out.vertices.data());
     out.buffers[0] = {bytes, uint32_t(out.vertices.size() * 4), uint32_t(nregs * 16)};
-    auto local = [&](uint32_t i) { return ranged ? seq[i] - d.first_vertex : i; };
+    auto local = [&](uint32_t i) { return ranged && d.ip ? DrawVertex(s, d, i) - d.first_vertex : i; };
     ListIndices(d.prim, d.count, local, out.indices, out.topology);
     return UseIndexList(out);
 }

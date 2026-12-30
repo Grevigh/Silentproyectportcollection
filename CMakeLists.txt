@@ -129,6 +129,17 @@ function(add_sh_recomp_target TARGET_NAME GAME_MACRO CONFIG_TOML GEN_DIR)
         ${RECOMP_SOURCES}
     )
 
+    # Each Xbox title owns its own CPU vertex programs. Older generated
+    # trees without them can still use the interpreter in Gradle builds.
+    set(VERTEX_AOT "${GEN_DIR}/nv2a_aot.cpp")
+    if(EXISTS "${VERTEX_AOT}")
+        target_sources(${TARGET_NAME} PRIVATE "${VERTEX_AOT}")
+        target_compile_definitions(${TARGET_NAME} PRIVATE SHC_VERTEX_AOT=1)
+        # Keep dot and MAD rounding identical in both CPU paths.
+        set_source_files_properties("${VERTEX_AOT}" PROPERTIES
+            COMPILE_OPTIONS "-O3;-ffp-contract=off;-ffunction-sections;-fdata-sections")
+    endif()
+
     target_include_directories(${TARGET_NAME} PRIVATE
         ${REPO}/engine
         ${REPO}/engine/compat
@@ -177,17 +188,6 @@ add_sh_recomp_target(sh2recomp SH_GAME_SH2 "${REPO}/config/silenthill2.toml" "${
     ${REPO}/engine/games/sh2/game_hooks_sh2.cpp
 )
 apply_shc_pgo(sh2recomp sh2)
-
-# build.sh specializes the verified CPU fallback. Keep pre-existing generated
-# trees usable without this optional file when configuring Gradle directly.
-if(EXISTS "${XBE_GENERATED_SH2}/nv2a_aot.cpp")
-    target_sources(sh2recomp PRIVATE "${XBE_GENERATED_SH2}/nv2a_aot.cpp")
-    target_compile_definitions(sh2recomp PRIVATE SHC_VERTEX_AOT=1)
-    # Keep dot and MAD rounding independent of specialization, as in the
-    # precise guest VS. This flag is local to the generated CPU evaluator.
-    set_source_files_properties("${XBE_GENERATED_SH2}/nv2a_aot.cpp" PROPERTIES
-        COMPILE_OPTIONS "-O3;-ffp-contract=off;-ffunction-sections;-fdata-sections")
-endif()
 
 # 2. Silent Hill 4: The Room (USA, XDK 5849)
 add_sh_recomp_target(sh4recomp SH_GAME_SH4 "${REPO}/config/silenthill4.toml" "${XBE_GENERATED_SH4}"
