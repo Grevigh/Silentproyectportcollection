@@ -13,7 +13,9 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -195,9 +197,42 @@ std::recursive_mutex& GetCs(uint32_t va) {
     return *p;
 }
 
+struct PathCacheEntry {
+    std::string host;
+    bool exists = false;
+};
+struct DirIndex {
+    std::unordered_map<std::string, std::string> entries;  // Lower(filename) -> exact filename
+};
 std::mutex g_path_cache_lock;
-std::unordered_map<std::string, std::string> g_path_cache;
+std::unordered_map<std::string, PathCacheEntry> g_path_cache;
+std::mutex g_dir_cache_lock;
+std::unordered_map<std::string, std::shared_ptr<DirIndex>> g_dir_cache;
+std::atomic<uint64_t> g_dir_cache_gen{1};
 std::atomic<uint32_t> g_file_open_logs{0};
+
+std::shared_ptr<DirIndex> GetDirIndex(const fs::path& dir, uint64_t expected_gen = 0) {
+    const std::string key = dir.string();
+    {
+        std::lock_guard<std::mutex> lk(g_dir_cache_lock);
+        if (expected_gen && g_dir_cache_gen.load(std::memory_order_acquire) != expected_gen) return nullptr;
+        auto it = g_dir_cache.find(key);
+        if (it != g_dir_cache.end()) return it->second;
+    }
+    auto idx = std::make_shared<DirIndex>();
+    std::error_code ec;
+    if (fs::is_directory(dir, ec)) {
+        for (auto& ent : fs::directory_iterator(dir, ec)) {
+            std::string fn = ent.path().filename().string();
+            idx->entries.emplace(Lower(fn), std::move(fn));
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_dir_cache_lock);
+    if (expected_gen && g_dir_cache_gen.load(std::memory_order_acquire) != expected_gen) return nullptr;
+    auto& slot = g_dir_cache[key];
+    if (!slot) slot = std::move(idx);
+    return slot;
+}
 
 // =============================================================================
 // MMIO handles (WINMM wav/riff reader — supports both file & FOURCC_MEM buffers)
@@ -242,10 +277,15 @@ bool MmioSeekPos(MmioFile& mf, uint32_t new_pos) {
     return true;
 }
 
-// Case-insensitive path lookup under base_dir
-std::string ResolveCaseInsensitive(const fs::path& base, const std::string& rel) {
+// Case-insensitive path lookup under base_dir.
+// When use_dir_cache is true (read-only game assets), resolves every component against the
+// in-memory per-directory index (eliminating 10-340ms Android FUSE directory_iterator stalls
+// per texture probe, e.g. Chaos Legion's 1,499-file IHT/ directory).
+std::string ResolveCaseInsensitive(const fs::path& base, const std::string& rel,
+                                   bool use_dir_cache = false, bool* out_found = nullptr) {
     fs::path cur = base;
     size_t i = 0;
+    bool all_found = true;
     while (i < rel.size()) {
         while (i < rel.size() && (rel[i] == '/' || rel[i] == '\\')) ++i;
         size_t j = i;
@@ -256,6 +296,26 @@ std::string ResolveCaseInsensitive(const fs::path& base, const std::string& rel)
         if (part == ".") continue;
         if (part == "..") {
             cur = cur.parent_path();
+            continue;
+        }
+        if (use_dir_cache) {
+            if (!all_found) {
+                cur /= part;
+                continue;
+            }
+            auto idx = GetDirIndex(cur);
+            if (idx) {
+                auto it = idx->entries.find(Lower(part));
+                if (it != idx->entries.end()) {
+                    cur /= it->second;
+                } else {
+                    cur /= part;
+                    all_found = false;
+                }
+            } else {
+                cur /= part;
+                all_found = false;
+            }
             continue;
         }
         fs::path direct = cur / part;
@@ -275,8 +335,12 @@ std::string ResolveCaseInsensitive(const fs::path& base, const std::string& rel)
                 }
             }
         }
-        if (!matched) cur /= part;
+        if (!matched) {
+            cur /= part;
+            all_found = false;
+        }
     }
+    if (out_found) *out_found = all_found;
     return cur.string();
 }
 
@@ -316,7 +380,8 @@ void SignalEventHandle(uint32_t handle) {
     if (h && h->kobj) kernel::SetEvent(*h->kobj);
 }
 
-std::string ResolveWinPath(const std::string& win_path, bool for_write) {
+std::string ResolveWinPathImpl(const std::string& win_path, bool for_write, bool* out_exists) {
+    if (out_exists) *out_exists = true;
     std::string p = win_path;
     for (char& c : p) if (c == '\\') c = '/';
     // Strip drive prefix (e.g. C:/Silent Hill 3/data/...)
@@ -334,8 +399,11 @@ std::string ResolveWinPath(const std::string& win_path, bool for_write) {
         low = Lower(p);
     }
     // Redirect saves/configs to save_dir if writing or savedata/
-    if (low.rfind("savedata", 0) == 0 || low.rfind("save", 0) == 0 || low.find(".cfg") != std::string::npos ||
-        low.find(".ini") != std::string::npos || low.find(".dat") != std::string::npos) {
+    const bool is_save_like = (low.rfind("savedata", 0) == 0 || low.rfind("save", 0) == 0 ||
+                               low.find(".cfg") != std::string::npos ||
+                               low.find(".ini") != std::string::npos ||
+                               low.find(".dat") != std::string::npos);
+    if (is_save_like) {
         if (for_write) {
             fs::path out = fs::path(g_save_dir) / p;
             std::error_code ec;
@@ -353,39 +421,59 @@ std::string ResolveWinPath(const std::string& win_path, bool for_write) {
         std::error_code ec;
         if (fs::exists(in_save, ec)) return in_save;
     }
-    if (!for_write) {
+    const bool can_cache = !for_write && !is_save_like && (p.find_first_of("*?") == std::string::npos);
+    if (can_cache) {
         std::lock_guard<std::mutex> lk(g_path_cache_lock);
         auto it = g_path_cache.find(low);
-        if (it != g_path_cache.end()) return it->second;
+        if (it != g_path_cache.end()) {
+            if (out_exists) *out_exists = it->second.exists;
+            return it->second.host;
+        }
     }
     std::string resolved;
+    bool found = false;
 #if defined(SH_GAME_SH3_PC)
     // SH3 PC replacement archives mirror data/ under mods/ next to sh3.exe.
     // Only probe on a path-cache miss; saves, configs and writes never use this layer.
     if (!for_write && !g_mod_root.empty() && low.ends_with(".arc")) {
         const std::string rel = fs::path(low).lexically_normal().generic_string();
         if (rel.starts_with("data/") && rel.find_first_of("*?") == std::string::npos) {
-            auto mod = ResolveCaseInsensitive(g_mod_root, rel);
+            bool mod_found = false;
+            auto mod = ResolveCaseInsensitive(g_mod_root, rel, /*use_dir_cache=*/true, &mod_found);
             std::error_code ec;
-            if (fs::is_regular_file(mod, ec) && fs::file_size(mod, ec) > 0 && !ec) {
+            if (mod_found && fs::is_regular_file(mod, ec) && fs::file_size(mod, ec) > 0 && !ec) {
                 resolved = std::move(mod);
+                found = true;
                 LOGI("sh3: archive override %s", resolved.c_str());
             }
         }
     }
 #endif
-    if (resolved.empty()) resolved = ResolveCaseInsensitive(g_game_dir, p);
+    if (resolved.empty()) {
+        resolved = ResolveCaseInsensitive(g_game_dir, p, /*use_dir_cache=*/!for_write, &found);
+    }
     if (for_write) {
         std::error_code ec;
-        fs::create_directories(fs::path(resolved).parent_path(), ec);
-    } else {
-        std::error_code ec;
-        if (fs::exists(resolved, ec)) {
+        fs::path parent = fs::path(resolved).parent_path();
+        fs::create_directories(parent, ec);
+        {
             std::lock_guard<std::mutex> lk(g_path_cache_lock);
-            g_path_cache[low] = resolved;
+            g_path_cache.erase(low);
         }
+        {
+            std::lock_guard<std::mutex> lk(g_dir_cache_lock);
+            g_dir_cache.erase(parent.string());
+        }
+    } else if (can_cache) {
+        std::lock_guard<std::mutex> lk(g_path_cache_lock);
+        g_path_cache[low] = {resolved, found};
     }
+    if (out_exists) *out_exists = found;
     return resolved;
+}
+
+std::string ResolveWinPath(const std::string& win_path, bool for_write) {
+    return ResolveWinPathImpl(win_path, for_write, nullptr);
 }
 
 // =============================================================================
@@ -698,7 +786,15 @@ WIN32_STDCALL(CreateFileA, 7) {
     std::string raw = ReadCString(a[0]);
     uint32_t access = a[1], disp = a[4];
     bool write = (access & 0x40000000u) != 0;
-    std::string host = ResolveWinPath(raw, write);
+    bool known_exists = true;
+    std::string host = ResolveWinPathImpl(raw, write, &known_exists);
+    if (!write && !known_exists) {
+        tl_last_err = 2u;  // ERROR_FILE_NOT_FOUND
+        if (g_file_open_logs.fetch_add(1, std::memory_order_relaxed) < 64u) {
+            LOGI("win32: CreateFileA MISS '%s' -> '%s'", raw.c_str(), host.c_str());
+        }
+        return 0xFFFFFFFFu;
+    }
     const char* mode = "rb";
     if (write) {
         if (disp == 2u || disp == 5u) mode = "wb+";       // CREATE_ALWAYS / TRUNCATE_EXISTING
@@ -828,9 +924,10 @@ WIN32_STDCALL(GetOverlappedResult, 4) {
 }
 WIN32_STDCALL(GetFileAttributesA, 1) {
     std::string raw = ReadCString(a[0]);
-    std::string host = ResolveWinPath(raw, false);
+    bool known_exists = true;
+    std::string host = ResolveWinPathImpl(raw, false, &known_exists);
     std::error_code ec;
-    if (!fs::exists(host, ec)) {
+    if (!known_exists || !fs::exists(host, ec)) {
         LOGW("win32: GetFileAttributesA('%s') -> '%s' NOT FOUND", raw.c_str(), host.c_str());
         tl_last_err = 2u;
         return 0xFFFFFFFFu;
@@ -1872,10 +1969,40 @@ void ResolvePeImports(const xbe::Image& img, const std::string& game_dir, const 
 #if defined(SH_GAME_SH3_PC)
     g_mod_root = SelectedModRoot(game_dir);
 #endif
+    const uint64_t cache_gen = g_dir_cache_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
     {
         std::lock_guard<std::mutex> lk(g_path_cache_lock);
         g_path_cache.clear();
     }
+    {
+        std::lock_guard<std::mutex> lk(g_dir_cache_lock);
+        g_dir_cache.clear();
+    }
+#ifdef SH_GAME_CHAOS
+    // Pre-warm Chaos Legion's largest Android FUSE directories (e.g. IHT/ with 1,499 files = 338ms)
+    // in the background during title boot so Stage 1 load & opening cutscene never stall to 1 FPS.
+    std::thread([root = g_game_dir, cache_gen]() {
+        const fs::path base(root);
+        auto root_idx = GetDirIndex(base, cache_gen);
+        if (!root_idx) return;
+        const char* const kHotDirs[] = {"iht", "bg", "model", "tim", "sound"};
+        for (const char* name : kHotDirs) {
+            auto it = root_idx->entries.find(name);
+            if (it == root_idx->entries.end()) continue;
+            fs::path sub = base / it->second;
+            auto sub_idx = GetDirIndex(sub, cache_gen);
+            if (!sub_idx) return;
+            if (std::strcmp(name, "model") == 0 || std::strcmp(name, "sound") == 0 || std::strcmp(name, "tim") == 0) {
+                for (const auto& kv : sub_idx->entries) {
+                    if (g_dir_cache_gen.load(std::memory_order_acquire) != cache_gen) return;
+                    fs::path child = sub / kv.second;
+                    std::error_code ec;
+                    if (fs::is_directory(child, ec)) GetDirIndex(child, cache_gen);
+                }
+            }
+        }
+    }).detach();
+#endif
     g_pe_base = img.base;
     {
         std::error_code ec;
