@@ -28,7 +28,7 @@ inline float MacMul(float a, float b) { return (a == 0 || b == 0) ? 0 : a * b; }
 inline Vec Splat(float v) { return V(v, v, v, v); }
 
 // 1 mov, 2 mul, 3 add, 4 mad, 5 dp3, 6 dph, 7 dp4, 8 dst, 9 min, 10 max, 11 slt, 12 sge, 13 arl
-inline Vec Mac(uint32_t op, const Vec& a, const Vec& b, const Vec& c) {
+[[gnu::always_inline]] inline Vec Mac(uint32_t op, const Vec& a, const Vec& b, const Vec& c) {
     Vec r;
     switch (op) {
         case 1:
@@ -49,7 +49,7 @@ inline Vec Mac(uint32_t op, const Vec& a, const Vec& b, const Vec& c) {
 }
 
 // 1 mov, 2 rcp, 3 rcc, 4 rsq, 5 exp, 6 log, 7 lit
-inline Vec Ilu(uint32_t op, const Vec& c) {
+[[gnu::always_inline]] inline Vec Ilu(uint32_t op, const Vec& c) {
     float v = c[0];
     switch (op) {
         case 1: return c;
@@ -85,7 +85,7 @@ struct VertexProgram {
     Vec& Reg(uint32_t r) { return r == 12 ? out[0] : temp[r]; }
 
     // operand A 0, B 1, C 2
-    Vec Operand(const Tok& k, int which) {
+    [[gnu::always_inline]] Vec Operand(const Tok& k, int which) {
         uint32_t neg, sw[4], reg, mux;
         if (which == 0) {
             neg = k.f(1, 8, 1);
@@ -119,43 +119,53 @@ struct VertexProgram {
         return r;
     }
 
-    static void Masked(Vec& dst, const Vec& src, uint32_t xyzw) {
+    [[gnu::always_inline]] static void Masked(Vec& dst, const Vec& src, uint32_t xyzw) {
         for (int i = 0; i < 4; i++)
             if (xyzw >> (3 - i) & 1) dst[i] = src[i];
     }
 
-    void Run(const std::vector<uint32_t>& prog) {
+    void InitOutputs() {
         out[3] = out[4] = out[7] = out[8] = out[9] = out[10] = out[11] = out[12] = V(0, 0, 0, 1);
         out[5] = V(1, 0, 0, 0);
         out[6] = V(1, 1, 1, 1);
+    }
+
+    // Constant tokens in build-time specializations fold the opcode, swizzle,
+    // register masks and destinations away. Keep one instruction definition.
+    [[gnu::always_inline]] void Step(Tok k) {
+        uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
+        if (mac || ilu) {
+            const Vec a = mac ? Operand(k, 0) : Vec{};
+            const Vec b = mac >= 2 && mac != 3 && mac != 13 ? Operand(k, 1) : Vec{};
+            const Vec c = ilu || mac == 3 || mac == 4 ? Operand(k, 2) : Vec{};
+            Vec mr = mac ? Mac(mac, a, b, c) : Vec{}, ir = ilu ? Ilu(ilu, c) : Vec{};
+            uint32_t r = k.f(3, 20, 4), omask = k.f(3, 12, 4);
+            bool use_ilu = k.f(3, 2, 1) == 1;
+            if (ilu) {
+                uint32_t dst = mac ? 1 : r;
+                if (dst <= 12) Masked(Reg(dst), ir, k.f(3, 16, 4));
+            }
+            if (mac == 13) {
+                a0 = std::isfinite(mr[0]) ? int(std::clamp(std::floor(mr[0] + 0.001f), -256.f, 192.f)) : 0;
+            } else if (mac) {
+                uint32_t m = ilu && r == 1 ? 0 : k.f(3, 24, 4);
+                if (r <= 12) Masked(Reg(r), mr, m);
+            }
+            // Match the translated shader when R12 aliases oPos.
+            if (omask && k.f(3, 11, 1) && ((use_ilu && ilu) || (!use_ilu && mac && mac != 13))) {
+                const uint32_t o = k.f(3, 3, 8) & 0xF;
+                // Fog starts at X regardless of the instruction's output mask.
+                if (o == 5) omask = (0xFu << (4 - std::popcount(omask))) & 0xFu;
+                Masked(out[o], use_ilu ? ir : mr, omask);
+            }
+        }
+    }
+
+    void Run(const std::vector<uint32_t>& prog) {
+        InitOutputs();
         for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
             Tok k{&prog[n]};
-            uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
-            if (mac || ilu) {
-                const Vec a = mac ? Operand(k, 0) : Vec{};
-                const Vec b = mac >= 2 && mac != 3 && mac != 13 ? Operand(k, 1) : Vec{};
-                const Vec c = ilu || mac == 3 || mac == 4 ? Operand(k, 2) : Vec{};
-                Vec mr = mac ? Mac(mac, a, b, c) : Vec{}, ir = ilu ? Ilu(ilu, c) : Vec{};
-                uint32_t r = k.f(3, 20, 4), omask = k.f(3, 12, 4);
-                bool use_ilu = k.f(3, 2, 1) == 1;
-                if (ilu) {
-                    uint32_t dst = mac ? 1 : r;
-                    if (dst <= 12) Masked(Reg(dst), ir, k.f(3, 16, 4));
-                }
-                if (mac == 13) {
-                    a0 = std::isfinite(mr[0]) ? int(std::clamp(std::floor(mr[0] + 0.001f), -256.f, 192.f)) : 0;
-                } else if (mac) {
-                    uint32_t m = ilu && r == 1 ? 0 : k.f(3, 24, 4);
-                    if (r <= 12) Masked(Reg(r), mr, m);
-                }
-                // Match the translated shader when R12 aliases oPos.
-                if (omask && k.f(3, 11, 1) && ((use_ilu && ilu) || (!use_ilu && mac && mac != 13))) {
-                    const uint32_t o = k.f(3, 3, 8) & 0xF;
-                    // Fog starts at X regardless of the instruction's output mask.
-                    if (o == 5) omask = (0xFu << (4 - std::popcount(omask))) & 0xFu;
-                    Masked(out[o], use_ilu ? ir : mr, omask);
-                }
-            }
+            Step(k);
             if (k.f(3, 0, 1)) break;
         }
     }

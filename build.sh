@@ -39,6 +39,8 @@ if [ ! -f generated/sh2/x86_func_mapping.cpp ]; then
     "$TOOLS_BUILD/xbe_recomp" config/silenthill2.toml --xdk sdk/xdk
 fi
 
+python3 tools/nv2a_aot.py assets/sh2/default.xbe generated/sh2/nv2a_aot.cpp
+
 if [ ! -f generated/sh4/x86_func_mapping.cpp ]; then
     echo "=== Recompiling Silent Hill 4: The Room (Xbox XDK 5849) ==="
     "$TOOLS_BUILD/xbe_recomp" config/silenthill4.toml --xdk sdk/xdk

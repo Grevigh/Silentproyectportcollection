@@ -178,6 +178,17 @@ add_sh_recomp_target(sh2recomp SH_GAME_SH2 "${REPO}/config/silenthill2.toml" "${
 )
 apply_shc_pgo(sh2recomp sh2)
 
+# build.sh specializes the verified CPU fallback. Keep pre-existing generated
+# trees usable without this optional file when configuring Gradle directly.
+if(EXISTS "${XBE_GENERATED_SH2}/nv2a_aot.cpp")
+    target_sources(sh2recomp PRIVATE "${XBE_GENERATED_SH2}/nv2a_aot.cpp")
+    target_compile_definitions(sh2recomp PRIVATE SHC_VERTEX_AOT=1)
+    # Keep dot and MAD rounding independent of specialization, as in the
+    # precise guest VS. This flag is local to the generated CPU evaluator.
+    set_source_files_properties("${XBE_GENERATED_SH2}/nv2a_aot.cpp" PROPERTIES
+        COMPILE_OPTIONS "-O3;-ffp-contract=off;-ffunction-sections;-fdata-sections")
+endif()
+
 # 2. Silent Hill 4: The Room (USA, XDK 5849)
 add_sh_recomp_target(sh4recomp SH_GAME_SH4 "${REPO}/config/silenthill4.toml" "${XBE_GENERATED_SH4}"
     ${REPO}/engine/games/sh4/sh4_ext.cpp

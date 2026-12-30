@@ -815,7 +815,7 @@ struct DrawTextures {
 };
 
 struct WorldStats {
-    uint32_t draws = 0, programs = 0, cpu = 0, vertices = 0, inside = 0, bad = 0;
+    uint32_t draws = 0, programs = 0, cpu = 0, aot = 0, vertices = 0, inside = 0, bad = 0;
 };
 
 struct DrawShaders {
@@ -2738,11 +2738,11 @@ void VulkanBackend::ResetFrame(Frame& f) {
         const auto& stats = f.probe_stats;
         CheckWorld(f, scene, target);
         LOGR("gpu-probe: frame=%llu video=%02X decoded_min=%d decoded_max=%d target_min=%u target_max=%u max_chroma=%u scene_min=%d scene_max=%d "
-             "luma_span=%u slot=%u image=%u draws=%u world_vs=%u cpu_vs=%u verts=%u inside=%u nonfinite=%u",
+             "luma_span=%u slot=%u image=%u draws=%u world_vs=%u cpu_vs=%u aot_vs=%u verts=%u inside=%u nonfinite=%u",
              (unsigned long long)f.probe_frame, f.probe_video, src.low <= src.high ? int(src.low) : -1,
              src.low <= src.high ? int(src.high) : -1, target.low, target.high, target.chroma,
              scene.low <= scene.high ? int(scene.low) : -1, scene.low <= scene.high ? int(scene.high) : -1,
-             target.bright - target.dark, f.probe_slot, f.probe_image, stats.draws, stats.programs, stats.cpu, stats.vertices,
+             target.bright - target.dark, f.probe_slot, f.probe_image, stats.draws, stats.programs, stats.cpu, stats.aot, stats.vertices,
              stats.inside, stats.bad);
         f.probe_frame = 0;
     }
@@ -4166,30 +4166,24 @@ void VulkanBackend::BuildPipelineKey(const State& s, const Assembled& a, const D
     KeyRasterizer(s, a, k);
 }
 
-// The shared NV2A interpreter produces the same screen-space outputs the
+// The shared NV2A evaluator produces the same screen-space outputs the
 // translated VS feeds to its epilogue. Vulkan still owns clipping, depth,
 // interpolation, pixel combiners and blending. Converted indices are local.
 void VulkanBackend::TransformWorld(const State& s, Assembled& a) {
     constexpr size_t lanes = std::size(kCompatOutputs);
     constexpr uint32_t stride = lanes * sizeof(nv2a::Vec);
     static_assert(sizeof(nv2a::Vec) == 16);
-    cpu_vertices_.resize(size_t(a.vertex_count) * lanes);
-    const auto fog = RadialFogCoefficients(s);
-    const float* input = a.vertices.data();
-    const bool sample = presents_ >= next_probe_;
-    for (uint32_t i = 0; i < a.vertex_count; ++i) {
-        nv2a::VertexProgram vp{s};
-        for (int reg = 0; reg < 16; ++reg) {
-            const bool supplied = (a.regs >> reg) & 1;
-            std::memcpy(vp.in[reg].c, supplied ? input : s.vattr[reg].data(), sizeof(vp.in[reg].c));
-            if (supplied) input += 4;
-        }
-        vp.Run(s.vs->program);
-        std::copy(fog.begin(), fog.end(), vp.out[5].c + 1);
-        auto* output = cpu_vertices_.data() + size_t(i) * lanes;
-        for (size_t j = 0; j < lanes; ++j) output[j] = vp.out[kCompatOutputs[j]];
-        if (sample) {
-            const auto& p = vp.out[0];
+    const size_t needed = size_t(a.vertex_count) * lanes;
+    if (cpu_vertices_.size() < needed) cpu_vertices_.resize(needed);
+    const CompatBatch batch{s, a, cpu_vertices_.data(), RadialFogCoefficients(s)};
+#ifdef SHC_VERTEX_AOT
+    if (RunCompatBatch(batch)) ++world_.aot;
+#else
+    batch.Run([&](nv2a::VertexProgram& vp) { vp.Run(s.vs->program); });
+#endif
+    if (presents_ >= next_probe_) {
+        for (size_t v = 0; v < needed; v += lanes) {
+            const auto& p = cpu_vertices_[v];
             ++world_.vertices;
             if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || !std::isfinite(p[3]))
                 ++world_.bad;
