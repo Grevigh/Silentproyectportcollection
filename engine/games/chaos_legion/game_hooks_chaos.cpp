@@ -129,11 +129,16 @@ constexpr float kChaosPi = 3.14159265358979323846f;
 struct ChaosOrbitCamera {
     float yaw_off = 0.0f;
     float pitch_off = 0.0f;
+    float smooth_dx = 0.0f;
+    float smooth_dy = 0.0f;
+    float look_hold = 0.0f;
     bool has_saved_eye = false;
     uint32_t saved_cam_va = 0;
     float saved_eye[3] = {0.0f, 0.0f, 0.0f};
     float last_at[3] = {0.0f, 0.0f, 0.0f};
     bool has_last_at = false;
+    bool has_base_yaw = false;
+    float prev_base_yaw = 0.0f;
     bool prev_reset = false;
     float recentre_time = 0.0f;
     std::chrono::steady_clock::time_point prev_tp{};
@@ -176,7 +181,11 @@ X86_FUNC(sub_004FB130) {
     if (!gameplay || !cam || !mem::IsCommitted(cam + 0x30u)) {
         g_chaos_cam.yaw_off = 0.0f;
         g_chaos_cam.pitch_off = 0.0f;
+        g_chaos_cam.smooth_dx = 0.0f;
+        g_chaos_cam.smooth_dy = 0.0f;
+        g_chaos_cam.look_hold = 0.0f;
         g_chaos_cam.has_last_at = false;
+        g_chaos_cam.has_base_yaw = false;
         g_chaos_cam.has_saved_eye = false;
         g_chaos_cam.recentre_time = 0.0f;
         __imp__sub_004FB130(ctx, base);
@@ -208,12 +217,17 @@ X86_FUNC(sub_004FB130) {
     }
 
     // Reset orbit cleanly on stage transitions / big teleports
+    float move_dist = 0.0f;
     if (g_chaos_cam.has_last_at) {
-        float jump = std::hypot(ax - g_chaos_cam.last_at[0], az - g_chaos_cam.last_at[2]);
-        if (jump > 1500.0f) {
+        move_dist = std::hypot(ax - g_chaos_cam.last_at[0], az - g_chaos_cam.last_at[2]);
+        if (move_dist > 1500.0f) {
             g_chaos_cam.yaw_off = 0.0f;
             g_chaos_cam.pitch_off = 0.0f;
+            g_chaos_cam.smooth_dx = 0.0f;
+            g_chaos_cam.smooth_dy = 0.0f;
+            g_chaos_cam.has_base_yaw = false;
             g_chaos_cam.recentre_time = 0.0f;
+            move_dist = 0.0f;
         }
     }
     g_chaos_cam.last_at[0] = ax;
@@ -221,32 +235,55 @@ X86_FUNC(sub_004FB130) {
     g_chaos_cam.last_at[2] = az;
     g_chaos_cam.has_last_at = true;
 
+    const float ox = ex - ax;
+    const float oy = ey - ay;
+    const float oz = ez - az;
+    const float dist = std::sqrt(ox * ox + oy * oy + oz * oz);
+    const float base_horiz = std::hypot(ox, oz);
+    const float base_yaw = std::atan2(ox, oz);
+
+    // Keep player-chosen world orbit angle stable even when Chaos Legion's internal follow camera drifts base_yaw!
+    if (g_chaos_cam.has_base_yaw && std::fabs(g_chaos_cam.yaw_off) > 0.002f) {
+        float base_delta = ChaosWrapAngle(base_yaw - g_chaos_cam.prev_base_yaw);
+        if (std::fabs(base_delta) < 0.8f) {
+            g_chaos_cam.yaw_off = ChaosWrapAngle(g_chaos_cam.yaw_off - base_delta);
+        }
+    }
+    g_chaos_cam.prev_base_yaw = base_yaw;
+    g_chaos_cam.has_base_yaw = true;
+
     float drag_dx = 0.0f, drag_dy = 0.0f, rx = 0.0f, ry = 0.0f;
     bool l2_held = false;
     br::pad::ConsumeCameraInput(drag_dx, drag_dy, rx, ry, l2_held);
 
+    // Light touch smoothing removes micro-jitter while staying 100% snappy
+    g_chaos_cam.smooth_dx = g_chaos_cam.smooth_dx * 0.25f + drag_dx * 0.75f;
+    g_chaos_cam.smooth_dy = g_chaos_cam.smooth_dy * 0.25f + drag_dy * 0.75f;
+    if (std::fabs(drag_dx) < 0.05f && std::fabs(g_chaos_cam.smooth_dx) < 0.15f) g_chaos_cam.smooth_dx = 0.0f;
+    if (std::fabs(drag_dy) < 0.05f && std::fabs(g_chaos_cam.smooth_dy) < 0.15f) g_chaos_cam.smooth_dy = 0.0f;
+
     const input::Pad pad = input::Poll(0);
-    const bool r3_reset = (pad.buttons & 0x80) != 0;
-    const bool manual_look = (std::hypot(drag_dx, drag_dy) > 0.5f) || (std::hypot(rx, ry) > 0.10f);
+    // Both R3 and L2 (Lock/Center) smoothly recenter behind Sieg when tapped
+    const bool reset_btn = ((pad.buttons & 0x80) != 0) || l2_held;
+    const bool manual_look = (std::hypot(drag_dx, drag_dy) > 0.4f) || (std::hypot(rx, ry) > 0.10f);
 
-    constexpr float kTouchYawSens    = 0.0052f;
-    constexpr float kTouchPitchSens  = 0.0046f;
-    constexpr float kStickYawSpeed   = 2.60f;
-    constexpr float kStickPitchSpeed = 1.85f;
-    const float sx = rx * std::fabs(rx);
-    const float sy = ry * std::fabs(ry);
+    // Normalized swipe sensitivity (1280px reference width) + smooth linear/cubic Right Stick curve
+    constexpr float kTouchYawSens    = 0.0040f;
+    constexpr float kTouchPitchSens  = 0.0032f;
+    constexpr float kStickYawSpeed   = 2.85f;
+    constexpr float kStickPitchSpeed = 1.95f;
+    const float sx = 0.55f * rx + 0.45f * rx * std::fabs(rx);
+    const float sy = 0.55f * ry + 0.45f * ry * std::fabs(ry);
 
-    // Swiping right (+drag_dx) turns camera view right (+yaw_off);
-    // swiping down (+drag_dy) tilts view down (raises eye elevation);
-    // swiping up (-drag_dy) tilts view up (lowers eye elevation).
-    g_chaos_cam.yaw_off   = ChaosWrapAngle(g_chaos_cam.yaw_off + drag_dx * kTouchYawSens + sx * kStickYawSpeed * dt);
-    g_chaos_cam.pitch_off = std::clamp(g_chaos_cam.pitch_off + drag_dy * kTouchPitchSens - sy * kStickPitchSpeed * dt,
+    g_chaos_cam.yaw_off   = ChaosWrapAngle(g_chaos_cam.yaw_off + g_chaos_cam.smooth_dx * kTouchYawSens + sx * kStickYawSpeed * dt);
+    g_chaos_cam.pitch_off = std::clamp(g_chaos_cam.pitch_off + g_chaos_cam.smooth_dy * kTouchPitchSens - sy * kStickPitchSpeed * dt,
                                        -0.75f, 0.90f);
 
-    if (r3_reset && !g_chaos_cam.prev_reset) {
+    g_chaos_cam.look_hold = manual_look ? 1.4f : std::max(0.0f, g_chaos_cam.look_hold - dt);
+    if (reset_btn && !g_chaos_cam.prev_reset) {
         g_chaos_cam.recentre_time = 0.25f;
     }
-    g_chaos_cam.prev_reset = r3_reset;
+    g_chaos_cam.prev_reset = reset_btn;
     if (manual_look) {
         g_chaos_cam.recentre_time = 0.0f;
     }
@@ -255,12 +292,13 @@ X86_FUNC(sub_004FB130) {
         g_chaos_cam.yaw_off = ChaosWrapAngle(g_chaos_cam.yaw_off * (1.0f - t));
         g_chaos_cam.pitch_off *= (1.0f - t);
         g_chaos_cam.recentre_time = std::max(0.0f, g_chaos_cam.recentre_time - dt);
+    } else if (br::config::Current().camera_follow && g_chaos_cam.look_hold <= 0.0f && move_dist > 1.5f) {
+        // Gentle auto-follow behind Sieg while running (only after 1.4s without manual camera input)
+        float ease = 1.0f - std::exp(-2.2f * dt);
+        g_chaos_cam.yaw_off = ChaosWrapAngle(g_chaos_cam.yaw_off * (1.0f - ease));
+        g_chaos_cam.pitch_off *= (1.0f - ease * 0.7f);
     }
 
-    const float ox = ex - ax;
-    const float oy = ey - ay;
-    const float oz = ez - az;
-    const float dist = std::sqrt(ox * ox + oy * oy + oz * oz);
     if (dist > 1.0f && (std::fabs(g_chaos_cam.yaw_off) > 0.0005f || std::fabs(g_chaos_cam.pitch_off) > 0.0005f)) {
         g_chaos_cam.saved_cam_va = cam;
         g_chaos_cam.saved_eye[0] = ex;
@@ -268,8 +306,6 @@ X86_FUNC(sub_004FB130) {
         g_chaos_cam.saved_eye[2] = ez;
         g_chaos_cam.has_saved_eye = true;
 
-        const float base_horiz = std::hypot(ox, oz);
-        const float base_yaw = std::atan2(ox, oz);
         const float base_pitch = std::atan2(oy, base_horiz);
         // Handle both Y-up (base_pitch >= 0) and Y-down (base_pitch < 0) without clamping pitch flat!
         const float y_sign = (base_pitch < -0.02f) ? -1.0f : 1.0f;

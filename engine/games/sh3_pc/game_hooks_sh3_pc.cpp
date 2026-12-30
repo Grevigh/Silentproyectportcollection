@@ -43,6 +43,8 @@ X86_EXTERN_FUNC(__imp__sub_00436180);  // Per-frame CPU DXT3 Film Grain texture 
 X86_EXTERN_FUNC(__imp__sub_0043AB80);  // 3D Projection ScaleX (Hor+ true widescreen, no horizontal stretching)
 X86_EXTERN_FUNC(__imp__sub_00600920);  // Mouse input poll (GetCursorPos + GetKeyState -> 0x070E63F8..6420)
 X86_EXTERN_FUNC(__imp__sub_00600B30);  // Enable clickable mouse cursor hitboxes ([0x070E641A] = 1)
+X86_EXTERN_FUNC(__imp__sub_00600BF0);  // Native SH3 2D arrow cursor renderer (loc_004DD300 -> DrawPrimitiveUP)
+X86_EXTERN_FUNC(__imp__sub_004DD2F0);  // SH3 close-up puzzle cursor controller (Keypad, Shakespeare Books, Tarot, etc.)
 
 namespace {
 bool g_sh3_custom_dt_valid = false;
@@ -728,17 +730,23 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
     g_sh3_ots.last_px = px;
     g_sh3_ots.last_pz = pz;
 
-    // Consume right-side touch swipe & gamepad right stick + L2 recenter
+    // Consume right-side touch swipe & gamepad right stick + L2 recenter (paused while manual Mouse Mode is ON)
     float drag_dx = 0.0f, drag_dy = 0.0f, rx = 0.0f, ry = 0.0f;
     bool l2_held = false;
-    br::pad::ConsumeCameraInput(drag_dx, drag_dy, rx, ry, l2_held);
+    bool vm_on = false, vm_l = false, vm_r = false;
+    float vm_x = 0.5f, vm_y = 0.5f;
+    br::pad::GetVirtualMouse(vm_on, vm_x, vm_y, vm_l, vm_r);
+    if (!vm_on) {
+        br::pad::ConsumeCameraInput(drag_dx, drag_dy, rx, ry, l2_held);
+    }
 
-    constexpr float kTouchYawSens    = 0.0048f;
-    constexpr float kTouchPitchSens  = 0.0038f;
-    constexpr float kStickYawSpeed   = 2.40f;
-    constexpr float kStickPitchSpeed = 1.75f;
-    float sx = rx * std::fabs(rx);
-    float sy = ry * std::fabs(ry);
+    // Normalized swipe deltas (1280px reference width) + responsive blended linear/cubic Right Stick curve
+    constexpr float kTouchYawSens    = 0.0042f;
+    constexpr float kTouchPitchSens  = 0.0034f;
+    constexpr float kStickYawSpeed   = 2.85f;
+    constexpr float kStickPitchSpeed = 1.95f;
+    float sx = 0.55f * rx + 0.45f * rx * std::fabs(rx);
+    float sy = 0.55f * ry + 0.45f * ry * std::fabs(ry);
 
     // SH3 convention: +yaw turns RIGHT, +pitch looks UP (because world Y points DOWN)
     g_sh3_ots.yaw   = Sh3WrapAngle(g_sh3_ots.yaw + drag_dx * kTouchYawSens + sx * kStickYawSpeed * dt);
@@ -1121,21 +1129,17 @@ X86_FUNC(sub_00436180) {
     s_noise_tex_inited = true;
 }
 
-// Virtual Mouse Cursor for SH3 PC Puzzles (Shakespeare Anthology books, Bakery/Hospital keypads,
-// Tarot cards, menus): SH3 polls GetCursorPos & GetKeyState in sub_00600920 and renders its native
-// 2D hand/arrow cursor (sub_004DD300) when mouse movement sets [0x070E6410] >= 3 and hitboxes are active.
-// By default, D-Pad / Left Stick + A/X/B run 100% natively with zero delay. The moment the player swipes
-// the right screen or moves Right Stick on any non-gameplay screen (puzzles/menus), the native cursor
-// appears immediately and tracks 1:1 with A/R1 = Left Click, X/B = Right Click; touching D-Pad/Left Stick
-// yields instantaneously back to native gamepad navigation.
+// Explicit Manual Mouse Mode for SH3 PC (toggled by on-screen [Mouse] button in LiquidGlassPadView):
+// - When Mouse Mode is OFF (default): 100% pure native D-Pad / Stick / OTS Camera with zero delay.
+// - When Mouse Mode is ON: direct-touch / drag on Android controls SH3's cursor 1:1 across BOTH
+//   menus (sub_00600920 + sub_00600BF0) AND all 10 close-up puzzles (sub_004DD2F0: Employee Room Keypad,
+//   Shakespeare Anthology books, Hospital Keypad, Tarot cards, etc.), with quick-tap or A/R1 = Left Click
+//   and B/X = Right Click.
 namespace {
 struct Sh3VirtualCursorState {
     uint64_t frame_tick = 0;
     uint64_t last_request_tick = 0;
-    bool active = false;
-    bool initialized = false;
-    float x = 320.0f;
-    float y = 240.0f;
+    bool prev_enabled = false;
 } g_sh3_cursor;
 }  // namespace
 
@@ -1147,95 +1151,90 @@ X86_FUNC(sub_00600B30) {
 X86_FUNC(sub_00600920) {
     ++g_sh3_cursor.frame_tick;
     if (g_sh3_player_idle_frames < 1000u) ++g_sh3_player_idle_frames;
-    const bool puzzle_hitbox = (g_sh3_cursor.last_request_tick > 0) &&
-                               (g_sh3_cursor.frame_tick - g_sh3_cursor.last_request_tick <= 8);
-    // Only consider SH3 to be in 3D free walking when Heather is actively ticking AND no hitbox screen is open.
-    // Close-up puzzles (Employee Room Keypad, Shakespeare Books) stop player walking or request hitboxes!
-    const bool free_walk = !puzzle_hitbox && (g_sh3_ots.active || (g_sh3_player_idle_frames <= 3u && Sh3InGameplay()));
 
-    if (free_walk) {
-        if (g_sh3_cursor.active) {
-            g_sh3_cursor.active = false;
+    bool vm_on = false, vm_l = false, vm_r = false;
+    float vm_nx = 0.5f, vm_ny = 0.5f;
+    br::pad::GetVirtualMouse(vm_on, vm_nx, vm_ny, vm_l, vm_r);
+
+    if (!vm_on) {
+        if (g_sh3_cursor.prev_enabled) {
+            g_sh3_cursor.prev_enabled = false;
             win32::SetVirtualCursorActive(false);
+            win32::SetVirtualCursorButtons(false, false, false);
         }
-        g_sh3_cursor.initialized = false;
         __imp__sub_00600920(ctx, base);
         return;
     }
 
-    // Read SH3's actual internal viewport dimensions ([0x0072C780] x [0x0072C784], e.g. 640x480 after Reset)
-    // so cursor coordinates map accurately into SH3's [0..512] virtual space without clipping off-screen!
+    g_sh3_cursor.prev_enabled = true;
+    br::pad::SetSwipeToRightStick(false);
+
+    // Map normalized [0..1] cursor into SH3's actual internal viewport ([0x0072C780] x [0x0072C784])
     uint32_t sh3_w = (mem::IsCommitted(0x0072C780u) && kernel::R32(0x0072C780u) >= 320u)
         ? kernel::R32(0x0072C780u) : std::max<uint32_t>(640u, win32::MainWindowWidth());
     uint32_t sh3_h = (mem::IsCommitted(0x0072C784u) && kernel::R32(0x0072C784u) >= 240u)
         ? kernel::R32(0x0072C784u) : std::max<uint32_t>(480u, win32::MainWindowHeight());
-    const float win_w = float(sh3_w);
-    const float win_h = float(sh3_h);
 
-    // Keep raw touch-drag deltas routed to ConsumeCameraInput whenever not in 3D gameplay
-    // so swiping on any puzzle screen immediately wakes and glides the SH3 mouse cursor.
-    br::pad::SetSwipeToRightStick(false);
-
-    const float dt = g_sh3_custom_dt_valid ? std::clamp(g_sh3_last_dt_sec, 0.004f, 0.05f) : (1.0f / 60.0f);
-
-    float drag_dx = 0.0f, drag_dy = 0.0f, rx = 0.0f, ry = 0.0f;
-    bool l2_held = false;
-    br::pad::ConsumeCameraInput(drag_dx, drag_dy, rx, ry, l2_held);
+    const int32_t cx = std::clamp(int32_t(std::lround(vm_nx * float(sh3_w - 1u))), 0, int32_t(sh3_w - 1u));
+    const int32_t cy = std::clamp(int32_t(std::lround(vm_ny * float(sh3_h - 1u))), 0, int32_t(sh3_h - 1u));
+    win32::SetVirtualCursorPos(cx, cy);
+    win32::SetVirtualCursorActive(true);
 
     const input::Pad pad = input::Poll(0);
-    const bool dpad_or_lstick = ((pad.buttons & 0x0Fu) != 0) ||
-                                (std::abs(int(pad.lx)) > 10000) ||
-                                (std::abs(int(pad.ly)) > 10000);
-    const bool moved_cursor = (std::hypot(drag_dx, drag_dy) > 0.5f) || (std::hypot(rx, ry) > 0.12f);
-
-    if (dpad_or_lstick && !moved_cursor) {
-        // Yield immediately to D-Pad / Left Stick with zero delay
-        g_sh3_cursor.active = false;
-    } else if (moved_cursor) {
-        if (!g_sh3_cursor.initialized) {
-            g_sh3_cursor.x = win_w * 0.5f;
-            g_sh3_cursor.y = win_h * 0.5f;
-            g_sh3_cursor.initialized = true;
-        }
-        g_sh3_cursor.active = true;
-        const float touch_scale = (win_w / 720.0f) * 1.15f;
-        const float sx = rx * std::fabs(rx);
-        const float sy = ry * std::fabs(ry);
-        g_sh3_cursor.x = std::clamp(g_sh3_cursor.x + drag_dx * touch_scale + sx * win_w * 0.72f * dt,
-                                    0.0f, win_w - 1.0f);
-        g_sh3_cursor.y = std::clamp(g_sh3_cursor.y + drag_dy * touch_scale - sy * win_h * 0.72f * dt,
-                                    0.0f, win_h - 1.0f);
-        win32::SetVirtualCursorPos(int32_t(std::lround(g_sh3_cursor.x)),
-                                   int32_t(std::lround(g_sh3_cursor.y)));
-    }
-
-    win32::SetVirtualCursorActive(g_sh3_cursor.active);
-    if (g_sh3_cursor.active) {
-        const bool lbtn = (pad.analog[0] > 40) || (pad.analog[4] > 40);  // A or R1 = Left Click
-        const bool rbtn = (pad.analog[2] > 40) || (pad.analog[1] > 40);  // X or B  = Right Click / Cancel
-        win32::SetVirtualCursorButtons(lbtn, rbtn, false);
-    } else {
-        win32::SetVirtualCursorButtons(false, false, false);
-    }
+    const bool lbtn = vm_l || (pad.analog[0] > 40) || (pad.analog[4] > 40);  // Tap, A, or R1 = Left Click
+    const bool rbtn = vm_r || (pad.analog[1] > 40) || (pad.analog[2] > 40);  // B or X        = Right Click
+    win32::SetVirtualCursorButtons(lbtn, rbtn, false);
 
     __imp__sub_00600920(ctx, base);
 
-    // While actively aiming with touch swipe / Right Stick, keep SH3's native 2D hand/arrow cursor
-    // (sub_004DD300) awake and unhidden so sub_00600B50() returns true and sub_00600BF0 renders it!
-    if (g_sh3_cursor.active) {
+    // Keep SH3's native mouse state awake so sub_00600B50() returns 1 and sub_00600BF0 renders cursor
+    if (mem::IsCommitted(0x070E6410u)) kernel::W32(0x070E6410u, 3u);
+    if (mem::IsCommitted(0x070E6419u)) Sh3WriteU8(0x070E6419u, 0u);
+}
+
+// Keep SH3 close-up puzzles (Employee Room Keypad, Shakespeare Books, Hospital Keypad, Tarot) synced 1:1
+// with the manual Mouse Mode cursor and unhide SH3's native cursor draw!
+X86_FUNC(sub_004DD2F0) {
+    __imp__sub_004DD2F0(ctx, base);
+    bool vm_on = false, vm_l = false, vm_r = false;
+    float vm_nx = 0.5f, vm_ny = 0.5f;
+    br::pad::GetVirtualMouse(vm_on, vm_nx, vm_ny, vm_l, vm_r);
+    if (vm_on && mem::IsCommitted(0x00BB3188u)) {
+        const float min_x = Sh3ReadF32(0x00BB3174u);
+        const float min_y = Sh3ReadF32(0x00BB3178u);
+        const float max_x = Sh3ReadF32(0x00BB317Cu);
+        const float max_y = Sh3ReadF32(0x00BB3180u);
+        const float px = std::clamp(vm_nx * 512.0f, (max_x > min_x) ? min_x : 0.0f, (max_x > min_x) ? max_x : 512.0f);
+        const float py = std::clamp(vm_ny * 512.0f, (max_y > min_y) ? min_y : 0.0f, (max_y > min_y) ? max_y : 512.0f);
+        Sh3WriteF32(0x00BB3184u, px);
+        Sh3WriteF32(0x00BB3188u, py);
+        if (mem::IsCommitted(0x070E6419u)) Sh3WriteU8(0x070E6419u, 0u);
+        if (mem::IsCommitted(0x070E641Au)) Sh3WriteU8(0x070E641Au, 1u);
+    }
+}
+
+// Always render SH3's native direct-draw cursor (loc_004DD300 -> DrawPrimitiveUP) while Mouse Mode is ON
+X86_FUNC(sub_00600BF0) {
+    bool vm_on = false, vm_l = false, vm_r = false;
+    float vm_nx = 0.5f, vm_ny = 0.5f;
+    br::pad::GetVirtualMouse(vm_on, vm_nx, vm_ny, vm_l, vm_r);
+    if (vm_on) {
         if (mem::IsCommitted(0x070E6410u)) kernel::W32(0x070E6410u, 3u);
         if (mem::IsCommitted(0x070E6419u)) Sh3WriteU8(0x070E6419u, 0u);
+        if (mem::IsCommitted(0x070E641Au)) Sh3WriteU8(0x070E641Au, 1u);
     }
+    __imp__sub_00600BF0(ctx, base);
 }
 
 // True Hor+ Widescreen for SH3 PC (sub_0043AB80 = ScaleX, modeled on SilentHill3.FusionFix Widescreen.ixx):
 // Widens horizontal 3D projection to match the active display aspect ratio (16:9 or Fill Screen) so Heather
 // and the 3D world have 100% true proportions without horizontal stretching ("gepeng"), while keeping native
-// 4:3 ScaleX for the 2D cursor/item callers (0x004DD32E, 0x004DDB98, and 0x00599C29).
+// 4:3 ScaleX for the 2D cursor/item callers.
 X86_FUNC(sub_0043AB80) {
     uint32_t ret_va = X86_MEM32(ctx.esp);
     __imp__sub_0043AB80(ctx, base);
-    if (ret_va == 0x004DD32Eu || ret_va == 0x004DDB98u || ret_va == 0x00599C29u) return;
+    if (ret_va == 0x004DD32Eu || ret_va == 0x004DDB98u || ret_va == 0x004DCE28u ||
+        ret_va == 0x004DD7AFu || ret_va == 0x00599C29u) return;
     if (br::config::Current().aspect_mode == 0u) return;  // Original 4:3
     int sw = 1280, sh = 720;
     br::host::WindowPixels(sw, sh);
@@ -1270,6 +1269,7 @@ const GameInfo kGame = {
         br::perf::JoinThread();
         // When Free TPP OTS camera is enabled, swipe drives OTS look directly; in Classic mode, swipe pans Right Stick
         br::pad::SetSwipeToRightStick(br::config::Current().camera_mode != 1u);
+        br::pad::SetVirtualMouse(false, 0.5f, 0.5f, false, false);
         LOGI("game: Silent Hill 3 (PC Native Vulkan) initialized [lang=%u, scale=%u%%, fps=%u, aspect=%u, cam=%u, fov=%u]",
              br::config::Current().console_language,
              br::config::Current().render_scale,

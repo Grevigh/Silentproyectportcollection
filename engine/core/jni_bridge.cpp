@@ -128,6 +128,12 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeAddCameraDe
     br::pad::AddTouchLookDelta(float(dx), float(dy));
 }
 
+JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeSetVirtualMouse(
+    JNIEnv*, jclass, jboolean enabled, jfloat normX, jfloat normY, jboolean lbtn, jboolean rbtn) {
+    br::pad::SetVirtualMouse(enabled == JNI_TRUE, float(normX), float(normY),
+                             lbtn == JNI_TRUE, rbtn == JNI_TRUE);
+}
+
 JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeApplyConfig(
     JNIEnv*, jclass,
     jint renderScale, jint aspectMode, jint fpsLimit, jboolean vsync, jboolean frameSkip,

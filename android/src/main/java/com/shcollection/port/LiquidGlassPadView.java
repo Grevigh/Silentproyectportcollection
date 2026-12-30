@@ -2,9 +2,14 @@ package com.shcollection.port;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
@@ -117,6 +122,26 @@ public class LiquidGlassPadView extends View {
     // Free TPP touch-drag camera look on empty right area of the screen
     private int camLookPointer = -1;
     private float camLastX = 0f, camLastY = 0f;
+
+    // SH3 explicit manual Mouse Mode toggle button + always-visible pointer cursor
+    private boolean sh3MouseMode = false;
+    private float sh3MouseNx = 0.5f, sh3MouseNy = 0.5f;
+    private int sh3MousePointer = -1;
+    private float sh3MouseDownX = 0f, sh3MouseDownY = 0f;
+    private long sh3MouseDownMs = 0L;
+    private boolean sh3MouseMoved = false;
+    private boolean sh3MouseTapClick = false;
+    private final RectF mouseBtnRect = new RectF();
+    private final RectF gameViewRect = new RectF();
+    private final Path cursorArrowPath = new Path();
+    private final Paint mouseFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint mouseStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint mouseTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Runnable clearMouseTapClick = () -> {
+        sh3MouseTapClick = false;
+        pushVirtualMouseToNative();
+        invalidate();
+    };
 
     // Minimalist PS4 Split-Petal D-Pad (cleanly positioned above-left of LS, matching reference)
     private float dpadDefX = 0.135f, dpadDefY = 0.425f, dpadDefR = 0.125f;
@@ -331,6 +356,56 @@ public class LiquidGlassPadView extends View {
         out.set(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f);
     }
 
+    private boolean isSh3Active() {
+        return ProjectStorage.GAME_SH3.equals(ProjectStorage.getActiveGame());
+    }
+
+    private void getMouseBtnBounds(RectF out) {
+        float w = Math.max(1f, getWidth());
+        float h = Math.max(1f, getHeight());
+        float bh = clamp(h * 0.068f, 34f, 64f);
+        float bw = bh * 2.75f;
+        float cx = w * 0.50f;
+        float cy = h * 0.066f;
+        out.set(cx - bw * 0.5f, cy - bh * 0.5f, cx + bw * 0.5f, cy + bh * 0.5f);
+    }
+
+    private void getGameViewportRect(RectF out) {
+        float w = Math.max(1f, getWidth());
+        float h = Math.max(1f, getHeight());
+        int am = (settings != null) ? settings.aspectMode : 1;
+        if (am == 2) {
+            out.set(0f, 0f, w, h);
+            return;
+        }
+        float targetAspect = (am == 0) ? (4f / 3f) : (16f / 9f);
+        float screenAspect = w / h;
+        if (screenAspect > targetAspect) {
+            float vw = h * targetAspect;
+            float left = (w - vw) * 0.5f;
+            out.set(left, 0f, left + vw, h);
+        } else {
+            float vh = w / targetAspect;
+            float top = (h - vh) * 0.5f;
+            out.set(0f, top, w, top + vh);
+        }
+    }
+
+    private void updateSh3MouseFromScreen(float x, float y) {
+        getGameViewportRect(gameViewRect);
+        float vw = Math.max(1f, gameViewRect.width());
+        float vh = Math.max(1f, gameViewRect.height());
+        sh3MouseNx = clamp((x - gameViewRect.left) / vw, 0f, 1f);
+        sh3MouseNy = clamp((y - gameViewRect.top) / vh, 0f, 1f);
+        pushVirtualMouseToNative();
+    }
+
+    private void pushVirtualMouseToNative() {
+        try {
+            NativeEngine.nativeSetVirtualMouse(sh3MouseMode, sh3MouseNx, sh3MouseNy, sh3MouseTapClick, false);
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
+
     // -------------------------------------------------------- Touch handling
 
     @Override
@@ -444,6 +519,25 @@ public class LiquidGlassPadView extends View {
     }
 
     private void onDown(int pid, float x, float y) {
+        // SH3 explicit top-center [Mouse] toggle pill (manual cursor mode for keypads/books/menus)
+        if (isSh3Active()) {
+            getMouseBtnBounds(mouseBtnRect);
+            if (x >= mouseBtnRect.left - 12 && x <= mouseBtnRect.right + 12
+                    && y >= mouseBtnRect.top - 12 && y <= mouseBtnRect.bottom + 12) {
+                sh3MouseMode = !sh3MouseMode;
+                sh3MousePointer = -1;
+                sh3MouseTapClick = false;
+                macroHandler.removeCallbacks(clearMouseTapClick);
+                if (sh3MouseMode) {
+                    sh3MouseNx = 0.5f;
+                    sh3MouseNy = 0.5f;
+                }
+                pushVirtualMouseToNative();
+                if (settings.hapticTouch) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                return;
+            }
+        }
+
         // Bottom-center minimalist circular icon trio: [ — Select ] [ ⚙ Menu ] [ ▸ Start ]
         getBarBounds(rect);
         if (x >= rect.left - 14 && x <= rect.right + 14 && y >= rect.top - 14 && y <= rect.bottom + 14) {
@@ -512,13 +606,26 @@ public class LiquidGlassPadView extends View {
             }
         }
 
-        // Swipe-to-look on open right screen space: SH2 Free TPP, SH3 Search/Camera, SH4 Room 302, or Chaos Legion camera
+        // When SH3 manual Mouse Mode is ON, touching anywhere on open screen directly aims & taps cursor!
+        if (isSh3Active() && sh3MouseMode) {
+            if (sh3MousePointer == -1) {
+                sh3MousePointer = pid;
+                sh3MouseDownX = x;
+                sh3MouseDownY = y;
+                sh3MouseDownMs = SystemClock.uptimeMillis();
+                sh3MouseMoved = false;
+                updateSh3MouseFromScreen(x, y);
+            }
+            return;
+        }
+
+        // Swipe-to-look on open center/right screen space: SH2 Free TPP, SH3 Camera, SH4 Room 302, or Chaos Legion camera
         String activeGame = ProjectStorage.getActiveGame();
         boolean allowSwipeLook = (settings != null && settings.cameraMode == 1)
                 || ProjectStorage.GAME_SH3.equals(activeGame)
                 || ProjectStorage.GAME_SH4.equals(activeGame)
                 || ProjectStorage.GAME_CHAOS.equals(activeGame);
-        if (allowSwipeLook && camLookPointer == -1 && x >= getWidth() * 0.35f) {
+        if (allowSwipeLook && camLookPointer == -1 && x >= getWidth() * 0.28f) {
             camLookPointer = pid;
             camLastX = x;
             camLastY = y;
@@ -526,6 +633,13 @@ public class LiquidGlassPadView extends View {
     }
 
     private void onMove(int pid, float x, float y) {
+        if (pid == sh3MousePointer) {
+            if (Math.hypot(x - sh3MouseDownX, y - sh3MouseDownY) > 16f) {
+                sh3MouseMoved = true;
+            }
+            updateSh3MouseFromScreen(x, y);
+            return;
+        }
         if (pid == stickPointer) {
             updateStickTilt(x, y);
         } else if (pid == rstickPointer) {
@@ -538,14 +652,28 @@ public class LiquidGlassPadView extends View {
             camLastX = x;
             camLastY = y;
             if (dx != 0f || dy != 0f) {
+                // Normalize swipe deltas to a 1280px reference width for consistent camera feel across all phones
+                float norm = 1280f / Math.max(320f, getWidth());
                 try {
-                    NativeEngine.nativeAddCameraDelta(dx, dy);
+                    NativeEngine.nativeAddCameraDelta(dx * norm, dy * norm);
                 } catch (UnsatisfiedLinkError ignored) {}
             }
         }
     }
 
     private void onUp(int pid) {
+        if (pid == sh3MousePointer) {
+            sh3MousePointer = -1;
+            long heldMs = SystemClock.uptimeMillis() - sh3MouseDownMs;
+            if (sh3MouseMode && !sh3MouseMoved && heldMs <= 260L) {
+                // Quick direct tap on keypad/book/menu triggers a clean 75ms Left Click!
+                sh3MouseTapClick = true;
+                pushVirtualMouseToNative();
+                macroHandler.removeCallbacks(clearMouseTapClick);
+                macroHandler.postDelayed(clearMouseTapClick, 75L);
+                if (settings.hapticTouch) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            }
+        }
         if (pid == backHalfPointer) backHalfPointer = -1;
         if (pid == menuHalfPointer) menuHalfPointer = -1;
         if (pid == startHalfPointer) startHalfPointer = -1;
@@ -584,6 +712,10 @@ public class LiquidGlassPadView extends View {
         dpadPointer = -1;
         dpadDirMask = 0;
         camLookPointer = -1;
+        sh3MousePointer = -1;
+        sh3MouseTapClick = false;
+        macroHandler.removeCallbacks(clearMouseTapClick);
+        pushVirtualMouseToNative();
         pushToNative();
     }
 
@@ -628,7 +760,7 @@ public class LiquidGlassPadView extends View {
             float pad = rect.height() * 0.25f;
             return x >= rect.left - pad && x <= rect.right + pad && y >= rect.top - pad && y <= rect.bottom + pad;
         }
-        float cx = rect.centerX(), cy = rect.centerY(), r = rect.width() * 0.5f * 1.24f;
+        float cx = rect.centerX(), cy = rect.centerY(), r = rect.width() * 0.5f * 1.08f;
         float dx = x - cx, dy = y - cy;
         return dx * dx + dy * dy <= r * r;
     }
@@ -798,6 +930,76 @@ public class LiquidGlassPadView extends View {
                     }
                 }
             }
+        }
+
+        // 6. SH3 explicit [Mouse] toggle pill & always-visible glowing pointer cursor
+        if (isSh3Active() && !editMode) {
+            drawSh3MouseOverlay(c, opacity);
+        }
+    }
+
+    private void drawSh3MouseOverlay(Canvas c, float opacity) {
+        getMouseBtnBounds(mouseBtnRect);
+        float rad = mouseBtnRect.height() * 0.5f;
+        int alpha = Math.round(opacity * (sh3MouseMode ? 240f : 175f));
+
+        // Pill glass body
+        mouseFillPaint.setStyle(Paint.Style.FILL);
+        mouseFillPaint.setColor(sh3MouseMode
+                ? Color.argb(Math.min(255, alpha), 18, 92, 118)
+                : Color.argb(Math.min(255, Math.round(alpha * 0.65f)), 16, 20, 28));
+        c.drawRoundRect(mouseBtnRect, rad, rad, mouseFillPaint);
+
+        // Pill border
+        mouseStrokePaint.setStyle(Paint.Style.STROKE);
+        mouseStrokePaint.setStrokeWidth(Math.max(2f, mouseBtnRect.height() * 0.055f));
+        mouseStrokePaint.setColor(sh3MouseMode
+                ? Color.argb(245, 110, 238, 255)
+                : Color.argb(Math.min(255, alpha), 220, 230, 242));
+        c.drawRoundRect(mouseBtnRect, rad, rad, mouseStrokePaint);
+
+        // Label
+        mouseTextPaint.setTextAlign(Paint.Align.CENTER);
+        mouseTextPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        mouseTextPaint.setTextSize(mouseBtnRect.height() * 0.40f);
+        mouseTextPaint.setColor(sh3MouseMode ? Color.WHITE : Color.argb(225, 225, 235, 245));
+        float textY = mouseBtnRect.centerY() - (mouseTextPaint.descent() + mouseTextPaint.ascent()) * 0.5f;
+        c.drawText(sh3MouseMode ? "MOUSE ON" : "MOUSE", mouseBtnRect.centerX(), textY, mouseTextPaint);
+
+        // Always-visible crisp pointer arrow when Mouse Mode is ON
+        if (sh3MouseMode) {
+            getGameViewportRect(gameViewRect);
+            float px = gameViewRect.left + sh3MouseNx * gameViewRect.width();
+            float py = gameViewRect.top + sh3MouseNy * gameViewRect.height();
+            float s = clamp(getHeight() * 0.044f, 22f, 44f);
+
+            // Subtle tap-click glow ring at tip
+            mouseStrokePaint.setStyle(Paint.Style.STROKE);
+            mouseStrokePaint.setStrokeWidth(Math.max(2f, s * 0.08f));
+            mouseStrokePaint.setColor(sh3MouseTapClick
+                    ? Color.argb(240, 255, 220, 90)
+                    : Color.argb(180, 110, 238, 255));
+            c.drawCircle(px, py, sh3MouseTapClick ? s * 0.42f : s * 0.24f, mouseStrokePaint);
+
+            // Classic crisp pointer arrow with dark outline
+            cursorArrowPath.reset();
+            cursorArrowPath.moveTo(px, py);
+            cursorArrowPath.lineTo(px, py + s);
+            cursorArrowPath.lineTo(px + s * 0.28f, py + s * 0.74f);
+            cursorArrowPath.lineTo(px + s * 0.48f, py + s * 1.08f);
+            cursorArrowPath.lineTo(px + s * 0.62f, py + s * 1.00f);
+            cursorArrowPath.lineTo(px + s * 0.42f, py + s * 0.66f);
+            cursorArrowPath.lineTo(px + s * 0.74f, py + s * 0.66f);
+            cursorArrowPath.close();
+
+            mouseFillPaint.setStyle(Paint.Style.FILL);
+            mouseFillPaint.setColor(Color.WHITE);
+            c.drawPath(cursorArrowPath, mouseFillPaint);
+
+            mouseStrokePaint.setStyle(Paint.Style.STROKE);
+            mouseStrokePaint.setStrokeWidth(Math.max(2f, s * 0.075f));
+            mouseStrokePaint.setColor(Color.argb(235, 10, 16, 24));
+            c.drawPath(cursorArrowPath, mouseStrokePaint);
         }
     }
 

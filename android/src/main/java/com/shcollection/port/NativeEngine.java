@@ -57,6 +57,8 @@ public final class NativeEngine {
 
     public static native void nativeAddCameraDelta(float dx, float dy);
 
+    public static native void nativeSetVirtualMouse(boolean enabled, float normX, float normY, boolean lbtn, boolean rbtn);
+
     public static native void nativeApplyConfig(
             int renderScale, int aspectMode, int fpsLimit, boolean vsync, boolean frameSkip,
             int anisotropy, int postFilter, boolean fxaa, int shadowQuality, int postFxQuality,

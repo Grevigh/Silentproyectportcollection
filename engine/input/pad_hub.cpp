@@ -47,6 +47,13 @@ std::atomic<int32_t> g_last_rx{0};
 std::atomic<int32_t> g_last_ry{0};
 std::atomic<bool> g_last_l2{false};
 
+// Explicit manual virtual mouse state (toggled by on-screen [Mouse] button in SH3)
+std::atomic<bool> g_vmouse_enabled{false};
+std::atomic<float> g_vmouse_nx{0.5f};
+std::atomic<float> g_vmouse_ny{0.5f};
+std::atomic<bool> g_vmouse_lbtn{false};
+std::atomic<bool> g_vmouse_rbtn{false};
+
 // Menu navigation action codes shared with ConsoleOverlayMenu.java
 constexpr int kNavUp = 1;
 constexpr int kNavDown = 2;
@@ -144,6 +151,22 @@ void ConsumeCameraInput(float& out_drag_dx, float& out_drag_dy, float& out_rx, f
     out_rx = (std::abs(rx) > 3500) ? (float(rx) / 32767.0f) : 0.0f;
     out_ry = (std::abs(ry) > 3500) ? (float(ry) / 32767.0f) : 0.0f;
     out_l2 = g_last_l2.load(std::memory_order_relaxed);
+}
+
+void SetVirtualMouse(bool enabled, float norm_x, float norm_y, bool lbtn, bool rbtn) {
+    g_vmouse_enabled.store(enabled, std::memory_order_relaxed);
+    g_vmouse_nx.store(std::clamp(norm_x, 0.0f, 1.0f), std::memory_order_relaxed);
+    g_vmouse_ny.store(std::clamp(norm_y, 0.0f, 1.0f), std::memory_order_relaxed);
+    g_vmouse_lbtn.store(lbtn, std::memory_order_relaxed);
+    g_vmouse_rbtn.store(rbtn, std::memory_order_relaxed);
+}
+
+void GetVirtualMouse(bool& enabled, float& norm_x, float& norm_y, bool& lbtn, bool& rbtn) {
+    enabled = g_vmouse_enabled.load(std::memory_order_relaxed);
+    norm_x  = g_vmouse_nx.load(std::memory_order_relaxed);
+    norm_y  = g_vmouse_ny.load(std::memory_order_relaxed);
+    lbtn    = g_vmouse_lbtn.load(std::memory_order_relaxed);
+    rbtn    = g_vmouse_rbtn.load(std::memory_order_relaxed);
 }
 
 void HandleSdlEvent(const void* raw) {

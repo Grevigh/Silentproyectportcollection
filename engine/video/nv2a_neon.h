@@ -275,6 +275,10 @@ struct DecodedOp {
 struct DecodedProgram {
     std::vector<DecodedOp> ops;
     uint16_t in_mask = 0;
+    uint16_t temp_mask = 0;
+    uint16_t out_written_mask = 0;  // bitmask over kCompatOutputs slots (0..9)
+    uint8_t active_inputs[16] = {};
+    uint8_t num_inputs = 0;
     uint32_t fog_const = 0;
     int fog_mode = 0;  // 0=none, 1=oFog.x, 2=oD1.w
 };
@@ -328,6 +332,7 @@ inline DecodedProgram DecodeProgram(const std::vector<uint32_t>& prog) {
                 }
                 if (s.mux == 1) {
                     s.reg = uint8_t(reg <= 12 ? reg : 0);
+                    if (s.reg < 12) dp.temp_mask |= uint16_t(1u << s.reg);
                 } else if (s.mux == 2) {
                     s.reg = uint8_t(in_reg & 15u);
                     dp.in_mask |= uint16_t(1u << s.reg);
@@ -372,11 +377,22 @@ inline DecodedProgram DecodeProgram(const std::vector<uint32_t>& prog) {
                     op.out_reg = uint8_t(o);
                     op.out_mask = uint8_t(o == 5 ? ((0xFu << (4 - std::popcount(omask))) & 0xFu) : omask);
                     op.use_ilu = uint8_t(use_ilu ? 1 : 0);
+                    for (uint32_t slot = 0; slot < kCompatLanes; ++slot) {
+                        if (kCompatOutputs[slot] == int(o)) {
+                            dp.out_written_mask |= uint16_t(1u << slot);
+                            break;
+                        }
+                    }
                 }
             }
+            if (op.mac_mask && op.r == 12) dp.out_written_mask |= 1u;
+            if (op.ilu_mask && op.ilu_dst == 12) dp.out_written_mask |= 1u;
             dp.ops.push_back(op);
         }
         if (fld(t, 3, 0, 1)) break;
+    }
+    for (uint8_t r = 0; r < 16; ++r) {
+        if ((dp.in_mask >> r) & 1u) dp.active_inputs[dp.num_inputs++] = r;
     }
     return dp;
 }
@@ -505,13 +521,27 @@ inline void EvalRange(const DecodedProgram& dp, const State& s, const AttrReader
     Vec4x4 out[16];
     int32_t a0[4] = {0, 0, 0, 0};
 
+    const float fog_default[4] = {1.0f, fog_coeff[0], fog_coeff[1], fog_coeff[2]};
+    static constexpr float kDefaultVec0001[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    static constexpr float kDefaultVec0000[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#if BR_HAS_NEON
+    const float32x4_t v_def0001 = vld1q_f32(kDefaultVec0001);
+    const float32x4_t v_def0000 = vld1q_f32(kDefaultVec0000);
+    const float32x4_t v_deffog = vld1q_f32(fog_default);
+#endif
+
     // Preload constant fallback attributes once per chunk
-    for (int r = 0; r < 16; ++r) {
-        if (((dp.in_mask >> r) & 1u) && !readers[r].supplied) {
+    uint8_t supplied_inputs[16];
+    uint8_t num_supplied = 0;
+    for (uint8_t ii = 0; ii < dp.num_inputs; ++ii) {
+        const uint8_t r = dp.active_inputs[ii];
+        if (!readers[r].supplied) {
             in[r].c[0] = Splat(readers[r].fallback[0]);
             in[r].c[1] = Splat(readers[r].fallback[1]);
             in[r].c[2] = Splat(readers[r].fallback[2]);
             in[r].c[3] = Splat(readers[r].fallback[3]);
+        } else {
+            supplied_inputs[num_supplied++] = r;
         }
     }
 
@@ -574,15 +604,20 @@ inline void EvalRange(const DecodedProgram& dp, const State& s, const AttrReader
         };
 
         // Unpack ONLY active supplied attributes for these 4 vertices into SOA
-        for (int r = 0; r < 16; ++r) {
-            if (!((dp.in_mask >> r) & 1u) || !readers[r].supplied) continue;
+        for (uint8_t si = 0; si < num_supplied; ++si) {
+            const uint8_t r = supplied_inputs[si];
             const AttrReader& rd = readers[r];
             float xs[4], ys[4], zs[4], ws[4];
             if (rd.fmt == DXGI_FORMAT_R32G32B32_FLOAT && rd.dec == kDecodeNone) {
                 for (int l = 0; l < 4; ++l) {
                     const float* f = reinterpret_cast<const float*>(rd.base + size_t(idx[l]) * rd.stride);
-                    xs[l] = f[0]; ys[l] = f[1]; zs[l] = f[2]; ws[l] = 1.0f;
+                    xs[l] = f[0]; ys[l] = f[1]; zs[l] = f[2];
                 }
+                in[r].c[0] = Load4(xs);
+                in[r].c[1] = Load4(ys);
+                in[r].c[2] = Load4(zs);
+                in[r].c[3] = one;
+                continue;
             } else if (rd.fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) {
                 for (int l = 0; l < 4; ++l) {
                     const float* f = reinterpret_cast<const float*>(rd.base + size_t(idx[l]) * rd.stride);
@@ -591,8 +626,13 @@ inline void EvalRange(const DecodedProgram& dp, const State& s, const AttrReader
             } else if (rd.fmt == DXGI_FORMAT_R32G32_FLOAT) {
                 for (int l = 0; l < 4; ++l) {
                     const float* f = reinterpret_cast<const float*>(rd.base + size_t(idx[l]) * rd.stride);
-                    xs[l] = f[0]; ys[l] = f[1]; zs[l] = 0.0f; ws[l] = 1.0f;
+                    xs[l] = f[0]; ys[l] = f[1];
                 }
+                in[r].c[0] = Load4(xs);
+                in[r].c[1] = Load4(ys);
+                in[r].c[2] = zero;
+                in[r].c[3] = one;
+                continue;
             } else {
                 for (int l = 0; l < 4; ++l) {
                     float tmp[4];
@@ -606,12 +646,17 @@ inline void EvalRange(const DecodedProgram& dp, const State& s, const AttrReader
             in[r].c[3] = Load4(ws);
         }
 
-        // Initialize NV2A registers (matches shaders.cpp kVsPrologue)
+        // Initialize ONLY NV2A registers touched by this shader (matches shaders.cpp kVsPrologue)
         a0[0] = a0[1] = a0[2] = a0[3] = 0;
-        for (int i = 0; i < 12; ++i) temp[i] = {{zero, zero, zero, zero}};
+        for (int i = 0; i < 12; ++i) {
+            if ((dp.temp_mask >> i) & 1u) temp[i] = {{zero, zero, zero, zero}};
+        }
         out[0] = {{zero, zero, zero, zero}};
-        out[3] = out[4] = out[7] = out[8] = out[9] = out[10] = out[11] = out[12] = {{zero, zero, zero, one}};
-        out[5] = {{one, zero, zero, zero}};
+        for (uint32_t slot = 1; slot < kCompatLanes; ++slot) {
+            if (!((dp.out_written_mask >> slot) & 1u)) continue;
+            const int reg = kCompatOutputs[slot];
+            out[reg] = (reg == 5) ? Vec4x4{{one, zero, zero, zero}} : Vec4x4{{zero, zero, zero, one}};
+        }
 
         // Execute pre-decoded NV2A instructions 4 vertices at a time
         for (const DecodedOp& op : dp.ops) {
@@ -773,13 +818,37 @@ inline void EvalRange(const DecodedProgram& dp, const State& s, const AttrReader
         }
 
         // Pack radial fog coefficients into oFog.yzw (matches CompatVertexHlsl)
-        out[5].c[1] = Splat(fog_coeff[0]);
-        out[5].c[2] = Splat(fog_coeff[1]);
-        out[5].c[3] = Splat(fog_coeff[2]);
+        if ((dp.out_written_mask >> 3) & 1u) {
+            out[5].c[1] = Splat(fog_coeff[0]);
+            out[5].c[2] = Splat(fog_coeff[1]);
+            out[5].c[3] = Splat(fog_coeff[2]);
+        }
 
-        // Transpose & store 10 outputs for the active lanes
+        // Hardware NEON 4x4 transpose for written outputs; single-vector constant store for untouched slots
         for (uint32_t slot = 0; slot < kCompatLanes; ++slot) {
+            if (!((dp.out_written_mask >> slot) & 1u)) {
+#if BR_HAS_NEON
+                const float32x4_t def = (slot == 0) ? v_def0000 : ((slot == 3) ? v_deffog : v_def0001);
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    vst1q_f32(dst_verts + (size_t(v + l) * kCompatLanes + slot) * 4, def);
+                }
+#else
+                const float* def = (slot == 0) ? kDefaultVec0000 : ((slot == 3) ? fog_default : kDefaultVec0001);
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    std::memcpy(dst_verts + (size_t(v + l) * kCompatLanes + slot) * 4, def, 16);
+                }
+#endif
+                continue;
+            }
             const Vec4x4& oreg = out[kCompatOutputs[slot]];
+#if BR_HAS_NEON
+            alignas(16) float tr[16];
+            float32x4x4_t mat = {{oreg.c[0].v, oreg.c[1].v, oreg.c[2].v, oreg.c[3].v}};
+            vst4q_f32(tr, mat);
+            for (uint32_t l = 0; l < lanes; ++l) {
+                vst1q_f32(dst_verts + (size_t(v + l) * kCompatLanes + slot) * 4, vld1q_f32(tr + l * 4));
+            }
+#else
             float ox[4], oy[4], oz[4], ow[4];
             Store4(oreg.c[0], ox);
             Store4(oreg.c[1], oy);
@@ -792,6 +861,7 @@ inline void EvalRange(const DecodedProgram& dp, const State& s, const AttrReader
                 dst[2] = oz[l];
                 dst[3] = ow[l];
             }
+#endif
         }
     }
 }
@@ -839,7 +909,7 @@ public:
         const size_t needed = size_t(a.vertex_count) * kCompatLanes * 4;
         if (out_buf.size() < needed) out_buf.resize(needed);
 
-        if (a.vertex_count < 384u) {
+        if (a.vertex_count < 256u) {
             EvalRange(dp, s, readers, fog_coeff, 0, a.vertex_count, a.vertex_count, out_buf.data());
         } else {
             EnsureWorkers();
