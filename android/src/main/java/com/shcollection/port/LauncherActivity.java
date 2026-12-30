@@ -2,6 +2,8 @@ package com.shcollection.port;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
+import android.content.res.ColorStateList;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
@@ -12,6 +14,7 @@ import android.graphics.Outline;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
@@ -118,10 +121,10 @@ public final class LauncherActivity extends Activity {
     private AlertDialog helpDialog;
     private AlertDialog aboutDialog;
     private AlertDialog updateDialog;
-    private AlertDialog modsDialog;
+    private Dialog modsDialog;
     private boolean importingSh3Mod;
     private TextView gameToolsButton;
-    private AlertDialog isoDialog;
+    private Dialog isoDialog;
     private TextView updateBadgeBtn;
     private UpdateChecker.ReleaseInfo availableUpdate;
     private long lastUpdateCheckMs = 0L;
@@ -347,12 +350,13 @@ public final class LauncherActivity extends Activity {
         cornerRow.setOrientation(LinearLayout.HORIZONTAL);
         cornerRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        gameToolsButton = makeMinimalActionBtn("", true, v -> {
+        gameToolsButton = toolAction("", v -> {
             GameEntry game = games[selectedIndex];
             if (ProjectStorage.GAME_SH3.equals(game.id)) showSh3Mods();
             else showIsoCheck(game);
         });
-        gameToolsButton.setFocusable(true);
+        gameToolsButton.setMinHeight(0);
+        gameToolsButton.setPadding(dp(12), 0, dp(12), 0);
         LinearLayout.LayoutParams toolsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
         toolsLp.rightMargin = dp(8);
         cornerRow.addView(gameToolsButton, toolsLp);
@@ -1325,6 +1329,78 @@ public final class LauncherActivity extends Activity {
         }
     }
 
+    // A compact black surface shared by the launcher tools. Only the body
+    // scrolls, so the action stays reachable in landscape and with large text.
+    private Dialog toolDialog(LinearLayout header, LinearLayout body) {
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(18), dp(8), dp(18), dp(12));
+        GradientDrawable surface = new GradientDrawable();
+        surface.setColor(0xFF090909);
+        surface.setCornerRadius(dp(16));
+        surface.setStroke(dp(1), 0xFF292929);
+        panel.setBackground(surface);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        panel.addView(header);
+        panel.addView(makeMinimalDivider(6, 4));
+        ScrollView scroll = new ScrollView(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(body, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        panel.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dialog.setContentView(panel);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        dialog.getWindow().setDimAmount(0.68f);
+        int width = Math.min(dp(400), (int) (getResources().getDisplayMetrics().widthPixels * 0.90f));
+        dialog.setOnShowListener(d -> dialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return dialog;
+    }
+
+    private TextView toolText(String label, float size, int color) {
+        TextView text = new TextView(this);
+        text.setText(label);
+        text.setTextSize(size);
+        text.setTextColor(color);
+        text.setGravity(Gravity.CENTER_VERTICAL);
+        return text;
+    }
+
+    private TextView toolAction(String label, View.OnClickListener listener) {
+        TextView action = toolText(label, 12f, 0xFFF5F5F5);
+        action.setTypeface(Typeface.DEFAULT_BOLD);
+        action.setGravity(Gravity.CENTER);
+        action.setPadding(dp(12), dp(8), dp(12), dp(8));
+        action.setMinHeight(dp(44));
+        action.setSingleLine(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(9));
+        bg.setColor(new ColorStateList(new int[][] {{android.R.attr.state_focused}, {}},
+                new int[] {0xFF454545, 0xF21C1C1C}));
+        bg.setStroke(dp(1), 0x25FFFFFF);
+        action.setBackground(new RippleDrawable(ColorStateList.valueOf(0x35FFFFFF), bg, null));
+        action.setFocusable(true);
+        action.setOnClickListener(listener);
+        return action;
+    }
+
+    private LinearLayout toolHeader(String title, String game) {
+        LinearLayout header = new LinearLayout(this);
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.setPadding(0, dp(6), dp(8), dp(6));
+        TextView caption = toolText(game, 10f, 0xFFA3A3A3);
+        caption.setLetterSpacing(0.10f);
+        labels.addView(caption);
+        TextView heading = toolText(title, 18f, 0xFFFFFFFF);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        labels.addView(heading);
+        header.addView(labels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return header;
+    }
+
     private void showIsoCheck(GameEntry game) {
         if (isoDialog != null && isoDialog.isShowing()) return;
         if (!ProjectStorage.hasAllFilesAccess(this)) {
@@ -1337,29 +1413,41 @@ public final class LauncherActivity extends Activity {
             return;
         }
         LinearLayout box = new LinearLayout(this);
-        ScrollView scroll = makeMinimalModalShell(box);
-        box.addView(makeSectionLabel(game.title + "  /  CEK ISO"));
-        box.addView(makeMinimalRow("FILE", file.getAbsolutePath(), true, 12));
-        box.addView(makeMinimalDivider(12, 12));
-        TextView status = new TextView(this);
-        status.setTextColor(0xFFE2E8F0);
-        status.setTextSize(13f);
+        LinearLayout header = toolHeader("Cek ISO", game.title);
+        Dialog dialog = toolDialog(header, box);
+        TextView close = toolAction("Batal", v -> dialog.dismiss());
+        header.addView(close);
+        TextView name = toolText(file.getName(), 14f, 0xFFF5F5F5);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        name.setTooltipText(file.getAbsolutePath());
+        name.setPadding(0, dp(10), 0, dp(8));
+        box.addView(name);
+        LinearLayout details = new LinearLayout(this);
+        details.setGravity(Gravity.CENTER_VERTICAL);
+        TextView status = toolText("Membaca daftar file…", 13f, 0xFFBDBDBD);
         status.setTextIsSelectable(true);
-        status.setText("Membaca daftar file…");
-        box.addView(status);
+        details.addView(status, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView percentLabel = toolText("0%", 13f, 0xFFFFFFFF);
+        percentLabel.setTypeface(Typeface.MONOSPACE);
+        details.addView(percentLabel);
+        box.addView(details);
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(22)));
-        AlertDialog dialog = new AlertDialog.Builder(this).setView(scroll).create();
-        TextView close = makeMinimalActionBtn("Batal", false, v -> dialog.dismiss());
-        close.setFocusable(true);
-        box.addView(close);
+        bar.setProgressTintList(ColorStateList.valueOf(0xFFF5F5F5));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF333333));
+        bar.setPadding(0, 0, 0, 0);
+        bar.setMax(100);
+        LinearLayout.LayoutParams track = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
+        track.setMargins(0, dp(12), 0, dp(8));
+        box.addView(bar, track);
         Thread worker = new Thread(() -> {
             String message;
             try (InputStream manifest = getAssets().open(game.id + ".sha256")) {
                 message = IsoVerifier.check(file, manifest, percent -> runOnUiThread(() -> {
                     if (!dialog.isShowing()) return;
-                    status.setText("Memeriksa isi ISO… " + percent + "%");
-                    bar.setProgress(percent);
+                    if (bar.getProgress() == 0) status.setText("Memeriksa isi ISO…");
+                    percentLabel.setText(percent + "%");
+                    bar.setProgress(percent, true);
                 }));
             } catch (IOException | SecurityException e) {
                 message = "Pemeriksaan gagal. " + e.getMessage();
@@ -1368,16 +1456,17 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> {
                 if (!dialog.isShowing() || isFinishing() || isDestroyed()) return;
                 status.setText(result);
+                percentLabel.setVisibility(View.GONE);
                 bar.setVisibility(View.GONE);
                 close.setText("Tutup");
             });
         }, "iso-check");
-        dialog.setOnDismissListener(d -> worker.interrupt());
-        dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        dialog.setOnDismissListener(d -> {
+            worker.interrupt();
+            if (isoDialog == dialog) isoDialog = null;
+        });
         isoDialog = dialog;
         dialog.show();
-        int width = Math.min(dp(480), (int) (getResources().getDisplayMetrics().widthPixels * 0.90f));
-        dialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
         worker.start();
     }
 
@@ -1394,14 +1483,6 @@ public final class LauncherActivity extends Activity {
         return new Sh3Mods(exe.getParentFile());
     }
 
-    private void showModsPanel(ScrollView scroll) {
-        if (modsDialog != null) modsDialog.dismiss();
-        modsDialog = new AlertDialog.Builder(this).setView(scroll).create();
-        modsDialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
-        modsDialog.show();
-        int width = Math.min(dp(380), (int) (getResources().getDisplayMetrics().widthPixels * 0.90f));
-        modsDialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
-    }
 
     private void showSh3Mods() {
         Sh3Mods mods = sh3Mods();
@@ -1419,30 +1500,27 @@ public final class LauncherActivity extends Activity {
         for (Sh3Mods.Pack p : packs) if (p.id.equals(selected)) active = selected;
 
         LinearLayout box = new LinearLayout(this);
-        ScrollView scroll = makeMinimalModalShell(box);
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = makeSectionLabel("MODS");
-        title.setLetterSpacing(0);
-        title.setTextSize(13f);
-        header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView add = makeMinimalActionBtn("Impor ZIP", true, v -> {
+        LinearLayout header = toolHeader("Mods", "SILENT HILL 3");
+        Dialog dialog = toolDialog(header, box);
+        TextView add = toolAction(importingSh3Mod ? "Mengimpor…" : "+ Impor ZIP", v -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
                             "application/zip", "application/x-zip-compressed", "application/octet-stream"});
             try {
                 startActivityForResult(pick, REQ_PICK_SH3_MOD);
-                modsDialog.dismiss();
+                dialog.dismiss();
             } catch (android.content.ActivityNotFoundException e) {
                 Toast.makeText(this, "Pemilih file tidak ditemukan", Toast.LENGTH_SHORT).show();
             }
         });
-        add.setFocusable(true);
         add.setEnabled(!importingSh3Mod);
-        add.setAlpha(importingSh3Mod ? 0.45f : 1f);
         header.addView(add);
-        box.addView(header);
-        box.addView(makeMinimalDivider(10, 2));
+        if (importingSh3Mod) {
+            ProgressBar loading = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            loading.setIndeterminate(true);
+            loading.setIndeterminateTintList(ColorStateList.valueOf(0xFFFFFFFF));
+            box.addView(loading, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)));
+        }
         for (Sh3Mods.Pack pack : packs) {
             boolean checked = pack.id.equals(active);
             LinearLayout row = new LinearLayout(this);
@@ -1453,14 +1531,15 @@ public final class LauncherActivity extends Activity {
             choice.setText(pack.title);
             choice.setMaxLines(2);
             choice.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            choice.setTextColor(checked ? 0xFFFCA5A5 : 0xFFE2E8F0);
-            choice.setButtonTintList(android.content.res.ColorStateList.valueOf(checked ? 0xFFFB7185 : 0xFF94A3B8));
+            choice.setTextColor(checked ? 0xFFFFFFFF : 0xFFBDBDBD);
+            choice.setTypeface(checked ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            choice.setButtonTintList(ColorStateList.valueOf(checked ? 0xFFFFFFFF : 0xFF858585));
             choice.setTextSize(14f);
             choice.setPadding(dp(6), dp(8), dp(6), dp(8));
             choice.setOnClickListener(v -> {
                 try {
                     if (!checked) mods.select(pack.id);
-                    modsDialog.dismiss();
+                    dialog.dismiss();
                 } catch (IOException e) {
                     choice.setChecked(false);
                     Toast.makeText(this, "Gagal memilih mod: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -1468,28 +1547,41 @@ public final class LauncherActivity extends Activity {
             });
             row.addView(choice, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             if (!checked && !pack.id.equals(Sh3Mods.OFF) && !pack.id.equals(Sh3Mods.MANUAL)) {
-                ImageView remove = new ImageView(this);
-                remove.setImageResource(android.R.drawable.ic_menu_delete);
-                remove.setColorFilter(0xFF94A3B8);
-                remove.setPadding(dp(12), dp(12), dp(12), dp(12));
+                TextView remove = toolAction("Hapus", v -> confirmRemoveMod(mods, pack));
+                remove.setTextColor(0xFFCCCCCC);
                 remove.setContentDescription("Hapus " + pack.title);
-                remove.setTooltipText("Hapus paket");
-                remove.setFocusable(true);
-                remove.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Hapus paket?")
-                        .setMessage(pack.title).setNegativeButton("Batal", null)
-                        .setPositiveButton("Hapus", (dialog, which) -> {
-                            try {
-                                mods.remove(pack.id);
-                                showSh3Mods();
-                            } catch (IOException e) {
-                                Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
-                            }
-                        }).show());
-                row.addView(remove, new LinearLayout.LayoutParams(dp(48), dp(48)));
+                row.addView(remove);
             }
             box.addView(row);
         }
-        showModsPanel(scroll);
+        if (modsDialog != null) modsDialog.dismiss();
+        modsDialog = dialog;
+        dialog.show();
+    }
+
+    private void confirmRemoveMod(Sh3Mods mods, Sh3Mods.Pack pack) {
+        LinearLayout header = toolHeader("Hapus mod?", "SILENT HILL 3");
+        LinearLayout body = new LinearLayout(this);
+        Dialog confirm = toolDialog(header, body);
+        header.addView(toolAction("Batal", v -> confirm.dismiss()));
+        TextView name = toolText(pack.title, 14f, 0xFFF5F5F5);
+        name.setPadding(0, dp(10), 0, dp(16));
+        body.addView(name);
+        TextView delete = toolAction("Hapus paket", v -> {
+            confirm.dismiss();
+            try {
+                mods.remove(pack.id);
+                showSh3Mods();
+            } catch (IOException e) {
+                Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
+        delete.setTextColor(0xFFFF9999);
+        body.addView(delete);
+        Dialog parent = modsDialog;
+        parent.setOnDismissListener(d -> confirm.dismiss());
+        confirm.setOnDismissListener(d -> parent.setOnDismissListener(null));
+        confirm.show();
     }
 
     private void importSh3Mod(Uri uri) {
