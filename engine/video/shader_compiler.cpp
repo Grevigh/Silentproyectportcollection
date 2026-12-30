@@ -142,8 +142,10 @@ bool CompileLocked(const std::string& hlsl, const char* entry, Stage stage, uint
             return true;
         }
     }
-    EShLanguage lang = (stage == Stage::Vertex) ? EShLangVertex : EShLangFragment;
-    std::string patched = PatchHlslForGlslang(hlsl);
+    EShLanguage lang = (stage == Stage::Vertex)    ? EShLangVertex
+                       : (stage == Stage::Compute) ? EShLangCompute
+                                                   : EShLangFragment;
+    std::string patched = (stage == Stage::Compute) ? hlsl : PatchHlslForGlslang(hlsl);
     const char* src = patched.c_str();
 
     glslang::TShader shader(lang);
@@ -156,9 +158,11 @@ bool CompileLocked(const std::string& hlsl, const char* entry, Stage stage, uint
     shader.setHlslIoMapping(true);
     shader.setAutoMapBindings(true);
     shader.setAutoMapLocations(true);
-    shader.setShiftBinding(glslang::EResUbo, kBindingConstants);
-    shader.setShiftBinding(glslang::EResTexture, kBindingTextures);
-    shader.setShiftBinding(glslang::EResSampler, kBindingSamplers);
+    if (stage != Stage::Compute) {
+        shader.setShiftBinding(glslang::EResUbo, kBindingConstants);
+        shader.setShiftBinding(glslang::EResTexture, kBindingTextures);
+        shader.setShiftBinding(glslang::EResSampler, kBindingSamplers);
+    }
 
     auto flags = static_cast<EShMessages>(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl | EShMsgHlslOffsets);
     if (!shader.parse(GetDefaultResources(), 100, false, flags)) {

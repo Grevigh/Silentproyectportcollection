@@ -39,6 +39,7 @@
 #include "video/shader_compiler.h"
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
 #include "video/nv2a_neon.h"
+#include "video/nv2a_compute.h"
 #endif
 #ifdef SH_GAME_SH2
 #include "video/sh2_gpu_trace.h"
@@ -85,6 +86,9 @@ void WaitForGpu(const char* operation, Wait wait) {
 }
 
 constexpr VkDeviceSize kUploadSize = 24ull << 20;  // per frame: vertices, indices, constants, texture bursts (building transitions)
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+constexpr VkDeviceSize kCsOutSize = 16ull << 20;   // per frame: GPU-local Compute VS packed vertex output SSBO/VB
+#endif
 constexpr VkDeviceSize kUboRange = 3072;           // b0 and b1: 192 vertex constants, DrawConstants under it
 constexpr VkDeviceSize kUboAlign = 256;
 constexpr VkFormat kBgra = VK_FORMAT_B8G8R8A8_UNORM;
@@ -1629,9 +1633,10 @@ bool NeedsMali11Compat(const VkPhysicalDeviceProperties& p, uint32_t driver, br:
 
 bool IsMaliG57R32p1(const VkPhysicalDeviceProperties& p, uint32_t driver, br::gpu_profile::Kind kind) {
     // Proven on Infinix/Helio G96/G99/G100 Mali-G57 MC2 r32p1 (08001000, Vulkan 1.1.177):
-    // GPU NV2A vertex shaders fault with VK_ERROR_DEVICE_LOST (-4) when robustBufferAccess=0,
-    // and drop 3D world draws to flat solid color when robustBufferAccess=1.
-    // Pairing robustBufferAccess=1 with our 4-wide ARM64 NEON + 3-thread evaluator eliminates both.
+    // GPU graphics NV2A vertex shaders fault with VK_ERROR_DEVICE_LOST (-4) when robustBufferAccess=0,
+    // and drop 3D world draws to flat solid color when robustBufferAccess=1 (IDVS / UBO dynamic-index bug).
+    // Pairing robustBufferAccess=1 with our Pure-GPU Vulkan Compute Shader NV2A evaluator (and ARM64 NEON fallback)
+    // eliminates both while keeping vertex transforms 100% on the Mali-G57 GPU.
     return NeedsMali11Compat(p, driver, kind) &&
            p.driverVersion == 0x08001000 &&
            br::gpu_profile::ContainsCI(p.deviceName, "Mali-G57");
@@ -1753,6 +1758,10 @@ private:
         Buffer probe_buf;  // 16x16 RGBA8 async probe buffer for Mali VK1.1 dual-path auto-select
         bool probe_pending = false;
         uint32_t probe_world_vs = 0;
+        Buffer cs_out;     // GPU-local SSBO/VB holding Compute VS packed outputs (SH2/SH4 Mali VK1.1 only)
+        VkDeviceSize cs_out_used = 0;
+        VkDescriptorSet cs_set = VK_NULL_HANDLE;
+        bool cs_dispatched = false;
 #endif
     };
     struct Alloc {
@@ -1914,15 +1923,31 @@ private:
     bool r5g6b5_ok_ = false;
     bool mali11_compat_ = false;
     bool mali_g57_r32p1_ = false;
+    bool compute_ok_ = false;
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-    // Dual-path Vulkan 1.1 vertex selector: starts GPU-native; probes 16x16 center RT pixels asynchronously
-    // on real 3D frames and auto-switches to 4-wide ARM64 NEON if the driver drops 3D programmable draws.
-    enum class Vk11VsMode : uint8_t { Probing = 0, GpuVerified = 1, NeonFallback = 2 };
+    // Vulkan 1.1 Mali vertex selector:
+    //  - Mali-G57 r32p1 starts on Pure-GPU ComputeGpu (with async 16x16 probe fallback to NeonFallback).
+    //  - Other Mali VK1.1 GPUs probe graphics VS first and auto-switch to ComputeGpu (or NeonFallback) if flat.
+    enum class Vk11VsMode : uint8_t { Probing = 0, GpuVerified = 1, ComputeGpu = 2, NeonFallback = 3 };
     Vk11VsMode vk11_vs_mode_ = Vk11VsMode::GpuVerified;
+    bool cs_probing_ = false;
+    bool cs_ready_ = false;
     uint32_t vk11_flat_streak_ = 0;
     uint32_t frame_world_vs_ = 0;
     bool frame_has_video_ = false;
     neon_vs::Evaluator nv2a_neon_;
+    VkDescriptorSetLayout cs_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout cs_pipe_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool cs_pool_ = VK_NULL_HANDLE;
+    std::unordered_map<uint64_t, VkPipeline> cs_pipes_;
+    VkPipeline bound_cs_pipe_ = VK_NULL_HANDLE;
+    std::array<std::array<float, 4>, 16> vattr_cache_{};
+    VkDeviceSize vattr_cache_off_ = 0;
+    bool vattr_cache_valid_ = false;
+    std::vector<uint16_t> rebased_idx_;
+    VkPipeline EnsureComputePipeline(const State& s, const neon_vs::DecodedProgram& dp, const compute_vs::InputSig& sig);
+    bool InitComputeVs();
+    void RebaseIndices16(Assembled& a);
 #endif
     std::array<bool, 256> supported_formats_{};
     br::gpu_profile::Profile profile_{};
@@ -2200,6 +2225,9 @@ private:
     // image generation whose upload was actually recorded.
     VkImage atlas_image_ = VK_NULL_HANDLE;
     std::vector<uint8_t> atlas_pixels_;
+    // Highest in-game SH3 Rendering Resolution RT height observed (>= 1024) so the
+    // 640x480 backbuffer auto-upgrades to display those rendered pixels sharply.
+    uint32_t sh3_max_rt_h_ = 0;
 #endif
     std::vector<uint8_t> tex_dec_;
     std::unordered_map<uint32_t, Late> late_;
@@ -2228,6 +2256,9 @@ private:
 bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     guest_w_ = width;
     guest_h_ = height;
+#if defined(SH_GAME_SH3_PC)
+    sh3_max_rt_h_ = 0;
+#endif
     if (dev_ != VK_NULL_HANDLE) {
         scale_ = app::RenderScale(guest_h_);
         LOGI("vulkan: guest resolution updated to %ux%u (screen %ux%u, scale %.3f)",
@@ -2353,6 +2384,7 @@ bool VulkanBackend::PickDevice() {
             api_ = api;
             depth_fmt_ = depth;
             qfam_ = q;
+            compute_ok_ = (qs[q].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
             time_bits_ = qs[q].timestampValidBits;
             memory_budget_ = HasExtension(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             dev_exts_ = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
@@ -2371,9 +2403,11 @@ bool VulkanBackend::PickDevice() {
             mali11_compat_ = NeedsMali11Compat(p, driver_id, profile_.kind);
             mali_g57_r32p1_ = IsMaliG57R32p1(p, driver_id, profile_.kind);
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-            vk11_vs_mode_ = mali_g57_r32p1_ ? Vk11VsMode::NeonFallback
-                          : mali11_compat_  ? Vk11VsMode::Probing
-                                            : Vk11VsMode::GpuVerified;
+            vk11_vs_mode_ = (mali_g57_r32p1_ && compute_ok_) ? Vk11VsMode::ComputeGpu
+                          : mali_g57_r32p1_                  ? Vk11VsMode::NeonFallback
+                          : mali11_compat_                   ? Vk11VsMode::Probing
+                                                             : Vk11VsMode::GpuVerified;
+            cs_probing_ = (vk11_vs_mode_ == Vk11VsMode::ComputeGpu);
 #endif
             // Keep 1.1 on render passes and fences. On 1.2 prefer the core
             // render-pass path for stock mobile drivers; Mesa can use KHR.
@@ -2544,7 +2578,8 @@ bool VulkanBackend::CreateDevice() {
          timeline_ok_ ? "timeline" : "fences", depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" :
          depth_fmt_ == VK_FORMAT_D32_SFLOAT_S8_UINT ? "D32S8" : "D16S8",
          bc_mode, int(dyn_state13_), int(store_op_none_), int(feats_.robustBufferAccess),
-         mali_g57_r32p1_ ? "mali-g57-r32p1-neon" : (mali11_compat_ ? "mali-vk11" : "default"));
+         mali_g57_r32p1_ ? (compute_ok_ ? "mali-g57-r32p1-compute" : "mali-g57-r32p1-neon")
+                         : (mali11_compat_ ? "mali-vk11" : "default"));
     return true;
 }
 
@@ -2759,10 +2794,13 @@ bool VulkanBackend::CreateFrames() {
         f.cb = cbs[0];
         f.upload_cb = cbs[1];
         f.upload_begun = false;
-        if (!CreateBuffer(f.upload, kUploadSize,
-                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          true))
+        VkBufferUsageFlags upload_usage =
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+        if (mali11_compat_ && compute_ok_) upload_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+#endif
+        if (!CreateBuffer(f.upload, kUploadSize, upload_usage, true))
             return false;
         VkSemaphoreCreateInfo bi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_CHECK(vkCreateSemaphore(dev_, &bi, nullptr, &f.acquire));
@@ -2770,8 +2808,121 @@ bool VulkanBackend::CreateFrames() {
         f.times = VK_NULL_HANDLE;
         f.view_gen = view_gen_;
     }
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    if (mali11_compat_ && compute_ok_) {
+        if (!InitComputeVs() && vk11_vs_mode_ == Vk11VsMode::ComputeGpu) {
+            LOGR("vulkan: compute-vs init failed; falling back to ARM64 NEON vertex path");
+            vk11_vs_mode_ = Vk11VsMode::NeonFallback;
+            cs_probing_ = false;
+        }
+    }
+#endif
     return true;
 }
+
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+bool VulkanBackend::InitComputeVs() {
+    VkDescriptorSetLayoutBinding b[2] = {};
+    for (uint32_t i = 0; i < 2; ++i) {
+        b[i].binding = i;
+        b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = 2;
+    li.pBindings = b;
+    if (vkCreateDescriptorSetLayout(dev_, &li, nullptr, &cs_set_layout_) != VK_SUCCESS) return false;
+
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(compute_vs::PushConstants)};
+    VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pi.setLayoutCount = 1;
+    pi.pSetLayouts = &cs_set_layout_;
+    pi.pushConstantRangeCount = 1;
+    pi.pPushConstantRanges = &pcr;
+    if (vkCreatePipelineLayout(dev_, &pi, nullptr, &cs_pipe_layout_) != VK_SUCCESS) return false;
+
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFrames * 2u};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = kFrames;
+    pci.poolSizeCount = 1;
+    pci.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(dev_, &pci, nullptr, &cs_pool_) != VK_SUCCESS) return false;
+
+    for (Frame& f : frames_) {
+        if (!CreateBuffer(f.cs_out, kCsOutSize,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false)) {
+            return false;
+        }
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = cs_pool_;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &cs_set_layout_;
+        if (vkAllocateDescriptorSets(dev_, &ai, &f.cs_set) != VK_SUCCESS) return false;
+
+        VkDescriptorBufferInfo bi[2] = {
+            {f.upload.buf, 0, VK_WHOLE_SIZE},
+            {f.cs_out.buf, 0, VK_WHOLE_SIZE},
+        };
+        VkWriteDescriptorSet w[2] = {};
+        for (uint32_t i = 0; i < 2; ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = f.cs_set;
+            w[i].dstBinding = i;
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[i].pBufferInfo = &bi[i];
+        }
+        vkUpdateDescriptorSets(dev_, 2, w, 0, nullptr);
+    }
+    cs_ready_ = true;
+    LOGR("vulkan: pure-GPU NV2A compute vertex engine ready (%u MB device-local ring x %u)",
+         uint32_t(kCsOutSize >> 20), kFrames);
+    return true;
+}
+
+VkPipeline VulkanBackend::EnsureComputePipeline(const State& s, const neon_vs::DecodedProgram& dp,
+                                                const compute_vs::InputSig& sig) {
+    const uint64_t key = FastKeyHash(&sig, sizeof(sig), s.vs->hash ^ 0x434F4D5055544531ull);
+    if (auto it = cs_pipes_.find(key); it != cs_pipes_.end()) return it->second;
+    std::string hlsl = compute_vs::GenerateComputeHlsl(dp, sig);
+    uint64_t h = 0;
+    VkShaderModule mod = Module(hlsl, "main", br::shader::Stage::Compute, h);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (mod) {
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = mod;
+        ci.stage.pName = "main";
+        ci.layout = cs_pipe_layout_;
+        if (vkCreateComputePipelines(dev_, cache_, 1, &ci, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    }
+    cs_pipes_.emplace(key, pipe);
+    return pipe;
+}
+
+void VulkanBackend::RebaseIndices16(Assembled& a) {
+    const uint32_t n = a.index_count;
+    const uint16_t sub = uint16_t(-a.base_vertex);
+    rebased_idx_.resize(n);
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(a.index_src);
+    uint16_t* dst = rebased_idx_.data();
+    uint32_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    if (n >= 8u) {
+        const uint16x8_t vsub = vdupq_n_u16(sub);
+        for (; i + 8u <= n; i += 8u) {
+            vst1q_u16(dst + i, vsubq_u16(vld1q_u16(src + i), vsub));
+        }
+    }
+#endif
+    for (; i < n; ++i) dst[i] = uint16_t(src[i] - sub);
+    a.index_src = rebased_idx_.data();
+    a.index16 = true;
+    a.base_vertex = 0;
+}
+#endif
 
 bool VulkanBackend::CreateFixedImages() {
     constexpr VkImageUsageFlags kSampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -2983,6 +3134,11 @@ void VulkanBackend::Begin() {
     vsc_cache_valid_ = false;
     dc_cache_valid_ = false;
     dummy_vsc_valid_ = false;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    CurrentFrame().cs_dispatched = false;
+    bound_cs_pipe_ = VK_NULL_HANDLE;
+    vattr_cache_valid_ = false;
+#endif
     if (++vb_cache_gen_ == 0) {
         vb_cache_.fill({});
         vb_cache_gen_ = 1;
@@ -3079,9 +3235,13 @@ void VulkanBackend::ResetFrame(Frame& f) {
     f.images.clear();
     f.buffers.clear();
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    f.cs_out_used = 0;
+    f.cs_dispatched = false;
     if (f.probe_pending) {
         f.probe_pending = false;
-        if (vk11_vs_mode_ == Vk11VsMode::Probing && f.probe_buf.mem.map) {
+        const bool probing_gfx = (vk11_vs_mode_ == Vk11VsMode::Probing);
+        const bool probing_cs = (vk11_vs_mode_ == Vk11VsMode::ComputeGpu && cs_probing_);
+        if ((probing_gfx || probing_cs) && f.probe_buf.mem.map) {
             const uint8_t* px = f.probe_buf.mem.map;
             uint32_t min_y = 255, max_y = 0, max_c = 0;
             for (uint32_t i = 0; i < 256; ++i) {
@@ -3094,15 +3254,31 @@ void VulkanBackend::ResetFrame(Frame& f) {
                 if (hi - lo > max_c) max_c = hi - lo;
             }
             const uint32_t span = (max_y >= min_y) ? (max_y - min_y) : 0u;
-            // Require real color chroma (not monochrome white-on-black loading/subtitle text!) to verify 3D GPU-native.
+            // Require real color chroma (not monochrome white-on-black loading/subtitle text!) to verify 3D GPU output.
             if (span > 8u && max_c > 8u) {
-                vk11_vs_mode_ = Vk11VsMode::GpuVerified;
-                LOGR("vulkan: vk11 auto-select -> GPU-native verified (world_vs=%u, luma=%u..%u, chroma=%u)",
-                     f.probe_world_vs, min_y, max_y, max_c);
+                if (probing_cs) {
+                    cs_probing_ = false;
+                    vk11_flat_streak_ = 0;
+                    LOGR("vulkan: vk11 compute-vs -> pure-GPU compute verified (world_vs=%u, luma=%u..%u, chroma=%u)",
+                         f.probe_world_vs, min_y, max_y, max_c);
+                } else {
+                    vk11_vs_mode_ = Vk11VsMode::GpuVerified;
+                    LOGR("vulkan: vk11 auto-select -> GPU-native verified (world_vs=%u, luma=%u..%u, chroma=%u)",
+                         f.probe_world_vs, min_y, max_y, max_c);
+                }
             } else if (span <= 2u && max_c <= 2u && ++vk11_flat_streak_ >= 12u) {
-                vk11_vs_mode_ = Vk11VsMode::NeonFallback;
-                LOGR("vulkan: vk11 auto-select -> ARM64 NEON vertex path (flat GPU world %u frames, world_vs=%u, luma=%u..%u)",
-                     vk11_flat_streak_, f.probe_world_vs, min_y, max_y);
+                vk11_flat_streak_ = 0;
+                if (probing_gfx && cs_ready_) {
+                    vk11_vs_mode_ = Vk11VsMode::ComputeGpu;
+                    cs_probing_ = true;
+                    LOGR("vulkan: vk11 auto-select -> pure-GPU compute vertex path (flat gfx world, world_vs=%u, luma=%u..%u)",
+                         f.probe_world_vs, min_y, max_y);
+                } else {
+                    vk11_vs_mode_ = Vk11VsMode::NeonFallback;
+                    cs_probing_ = false;
+                    LOGR("vulkan: vk11 auto-select -> ARM64 NEON vertex path (flat GPU world, world_vs=%u, luma=%u..%u)",
+                         f.probe_world_vs, min_y, max_y);
+                }
             }
         }
     }
@@ -3135,6 +3311,18 @@ void VulkanBackend::Submit(bool wait, bool present) {
     VkCommandBuffer cbs[2];
     uint32_t cb_count = 0;
     if (f.upload_begun) {
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+        if (f.cs_dispatched) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+            vkCmdPipelineBarrier(f.upload_cb,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+            f.cs_dispatched = false;
+        }
+#endif
         CheckGpu(vkEndCommandBuffer(f.upload_cb), "end uploads");
         f.upload_begun = false;
         cbs[cb_count++] = f.upload_cb;
@@ -3577,7 +3765,10 @@ void VulkanBackend::BindSet(VkDescriptorSet set, VkDeviceSize vc, VkDeviceSize d
 // ---- shaders and pipelines
 
 VkShaderModule VulkanBackend::Module(const std::string& src, const char* entry, br::shader::Stage stage, uint64_t& hash) {
-    uint64_t seed = Hash(entry, std::strlen(entry), stage == br::shader::Stage::Vertex ? 1 : 2);
+    uint64_t stage_salt = (stage == br::shader::Stage::Vertex)  ? 1ull
+                        : (stage == br::shader::Stage::Pixel)   ? 2ull
+                                                                : 3ull;
+    uint64_t seed = Hash(entry, std::strlen(entry), stage_salt);
     hash = Hash(src.data(), src.size(), seed);
     if (auto it = modules_.find(hash); it != modules_.end()) return it->second;
     std::vector<uint32_t> spirv;
@@ -3989,8 +4180,43 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.depth = depth;
     t.gw = gw;
     t.gh = gh;
+#if defined(SH_GAME_SH3_PC)
+    const bool is_backbuf_sized = (gw == guest_w_ && gh == guest_h_);
+    const uint32_t rt_ref_h = std::max(gh, (gw * 3u) / 4u);
+    if (!is_backbuf_sized && !depth && gw >= 1024u && gh >= 512u && rt_ref_h > sh3_max_rt_h_) {
+        sh3_max_rt_h_ = rt_ref_h;
+        // Release any stale 480p backbuffer targets so the next backbuffer bind upgrades to match
+        // the user's in-game high-res Rendering Resolution (1024x512 / 1024x1024 / 2048x1024 / 2048x2048)!
+        std::vector<uint64_t> stale_bb;
+        for (const auto& [k_bb, t_bb] : targets_) {
+            if (t_bb.gw == guest_w_ && t_bb.gh == guest_h_) stale_bb.push_back(k_bb);
+        }
+        for (uint64_t k_bb : stale_bb) {
+            auto bit = targets_.find(k_bb);
+            if (bit != targets_.end()) ReleaseTarget(bit);
+        }
+    }
+    if (is_backbuf_sized) {
+        float bb_scale = scale_;
+        if (sh3_max_rt_h_ >= 768u) {
+            const uint32_t short_edge = std::min(swap_extent_.width, swap_extent_.height);
+            const uint32_t target_h = std::min(short_edge > 0u ? short_edge : 1080u,
+                                               std::min(sh3_max_rt_h_, 1080u));
+            const float auto_scale = std::clamp(float(target_h) / float(std::max(1u, guest_h_)), 1.0f, 2.25f);
+            bb_scale = std::max(bb_scale, auto_scale);
+        }
+        t.w = std::clamp<uint32_t>(uint32_t(std::lround(gw * bb_scale)), 1u, 2560u);
+        t.h = std::clamp<uint32_t>(uint32_t(std::lround(gh * bb_scale)), 1u, 2048u);
+    } else {
+        // Cap offscreen RTs at 2048 max so combining SH3's 2048x2048 Rendering Resolution with
+        // 150-200% Pause Menu scale stays crisp without allocating 64-128 MB 4096x4096 targets.
+        t.w = std::clamp<uint32_t>(uint32_t(std::lround(gw * scale_)), 1u, 2048u);
+        t.h = std::clamp<uint32_t>(uint32_t(std::lround(gh * scale_)), 1u, 2048u);
+    }
+#else
     t.w = std::max(1u, uint32_t(std::lround(gw * scale_)));
     t.h = std::max(1u, uint32_t(std::lround(gh * scale_)));
+#endif
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                               (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     if (!CreateImage(t.img, depth ? depth_fmt_ : kBgra, t.w, t.h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) {
@@ -4284,7 +4510,15 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     float k = float(t.w) / (t.gw * stages.k[stage]);
     bool blur = rt && t.gw < guest_w_ && rt->gw < guest_w_;
     if (!t.depth && t.gw < guest_w_) stages.small = true;
-    if (!t.depth && box && k > kUpscaledMin && rt && rt != &t && (blur || t.gw > rt->gw || t.gh > rt->gh)) {
+#if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
+    // On PC titles (especially SH3 PC), blitting a high-res 3D scene RT (1024x1024 / 2048x2048)
+    // onto the 640x480 backbuffer must stay razor-sharp: never apply Xbox SH2's 3-texel kGlowBoxTexels
+    // box blur (kTexWide) to full-scene composites when scale_ > 1.0x!
+    const bool allow_wide = blur;
+#else
+    const bool allow_wide = (blur || t.gw > rt->gw || t.gh > rt->gh);
+#endif
+    if (!t.depth && box && k > kUpscaledMin && rt && rt != &t && allow_wide) {
         stages.wide[stage] = k;
         stages.blur[stage] = blur;
         info.flags |= kTexWide;
@@ -4731,10 +4965,17 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     Assembled& a = asm_;
     if (!Assemble(s, prim, start, count, indices, a, &supported_formats_)) return;
     if (mali11_compat_ && a.index_count && a.base_vertex < 0) {
-        // Arm Mali-G57 r32p1 Vulkan 1.1 can fault on negative vkCmdDrawIndexed vertexOffset;
-        // rebase only those draws to local 0-based indices while keeping GPU vertex shading.
-        static const std::array<bool, 256> kForceConvert{};
-        if (!Assemble(s, prim, start, count, indices, a, &kForceConvert)) return;
+        // Arm Mali-G57 r32p1 Vulkan 1.1 can fault on negative vkCmdDrawIndexed vertexOffset.
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+        if (a.index16) {
+            // Fast NEON uint16_t index rebase to 0-based (zero CPU vertex format conversion!)
+            RebaseIndices16(a);
+        } else
+#endif
+        {
+            static const std::array<bool, 256> kForceConvert{};
+            if (!Assemble(s, prim, start, count, indices, a, &kForceConvert)) return;
+        }
     }
 
     // the targets, CPU writes to them first
@@ -4781,33 +5022,71 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     DrawShaders sh = ClassifyShaders(s, a);
     if (sh.prog) EnsureProgramHash(s);
-    const Assembled* flatten_a = &a;
+
+    DrawTextures stages;
+    if (!BindStageTextures(s, stages) || (!draw_rt_ && !draw_ds_)) return;
+    GuestExtent size;
+    SurfaceSize(draw_rt_ ? s.rt : s.zs, size.w, size.h);
+    // Compute Flatten() on the original guest vertex layout before Compute/NEON replaces a.buffers/elements
+    const float ext0 = Flatten(s, a, stages, sh.prog, size.w, size.h, guest_w_, guest_h_, display_aspect, overlays_);
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-    Assembled pre_neon_a;
-    uint32_t neon_bytes = 0;
-    if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::NeonFallback && sh.prog) {
-        if (a.index_count && a.base_vertex != 0) {
+    if (stages.has_fmv) frame_has_video_ = true;
+    const bool probing_now = (vk11_vs_mode_ == Vk11VsMode::Probing) ||
+                             (vk11_vs_mode_ == Vk11VsMode::ComputeGpu && cs_probing_);
+    if (mali11_compat_ && probing_now && sh.prog && draw_rt_ &&
+        draw_rt_->w >= 256 && draw_rt_->h >= 240) {
+        ++frame_world_vs_;
+    }
+    struct RawStreams {
+        VertexBuffer buffers[16];
+        VertexElement elements[16];
+        uint32_t buffer_count = 0;
+        uint32_t vertex_count = 0;
+        uint16_t regs = 0;
+        uint64_t decode = 0;
+    } raw_vs;
+    bool use_compute_vs = mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::ComputeGpu && cs_ready_ && sh.prog && a.vertex_count > 0;
+    bool use_neon_vs = !use_compute_vs && mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::NeonFallback && sh.prog && a.vertex_count > 0;
+    uint32_t compat_out_bytes = 0;
+    VkPipeline cs_pipe = VK_NULL_HANDLE;
+    if (use_compute_vs || use_neon_vs) {
+        if (a.index_count && a.base_vertex < 0 && a.index16) {
+            RebaseIndices16(a);
+        } else if (a.index_count && a.base_vertex != 0) {
             static const std::array<bool, 256> kForceConvert{};
             if (!Assemble(s, prim, start, count, indices, a, &kForceConvert)) return;
         }
-        pre_neon_a = a;
-        flatten_a = &pre_neon_a;
-        sh.neon_mask = nv2a_neon_.PrepareLayout(s, a, neon_bytes);
+        raw_vs.buffer_count = a.buffer_count;
+        raw_vs.vertex_count = a.vertex_count;
+        raw_vs.regs = a.regs;
+        raw_vs.decode = a.decode;
+        for (uint32_t i = 0; i < a.buffer_count; ++i) raw_vs.buffers[i] = a.buffers[i];
+        std::memcpy(raw_vs.elements, a.elements.data(), sizeof(raw_vs.elements));
+        if (use_compute_vs) {
+            const neon_vs::DecodedProgram& dp = nv2a_neon_.GetProgram(s);
+            compute_vs::InputSig sig{};
+            for (uint8_t ii = 0; ii < dp.num_inputs; ++ii) {
+                const uint8_t r = dp.active_inputs[ii];
+                if ((raw_vs.regs >> r) & 1u) {
+                    const VertexElement& el = raw_vs.elements[r];
+                    if (raw_vs.buffers[el.buffer].src) {
+                        sig.fmt[r] = el.format;
+                        sig.dec[r] = uint8_t((raw_vs.decode >> (r * 4)) & 15u);
+                    }
+                }
+            }
+            cs_pipe = EnsureComputePipeline(s, dp, sig);
+            if (!cs_pipe) {
+                use_compute_vs = false;
+                use_neon_vs = true;
+            }
+        }
+        sh.neon_mask = nv2a_neon_.PrepareLayout(s, a, compat_out_bytes);
         sh.neon_vs = true;
     }
 #endif
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
-
-    DrawTextures stages;
-    if (!BindStageTextures(s, stages) || !draw_rt_ && !draw_ds_) return;
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-    if (stages.has_fmv) frame_has_video_ = true;
-    if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::Probing && sh.prog && draw_rt_ &&
-        draw_rt_->w >= 256 && draw_rt_->h >= 240) {
-        ++frame_world_vs_;
-    }
-#endif
     PixelKey pk = MakePixelKey(s, stages.info);
     sh.pkey = FastKeyHash(&pk, sizeof(pk));
     EnsurePixelShader(s, pk, sh);
@@ -4839,11 +5118,34 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     VkPipeline pipe = EnsurePipeline(pso_k, sh.vs, sh.ps);
     if (!pipe) return;
 
+    // Reserve ring capacity up-front so no upload mid-draw splits a Compute dispatch from its graphics draw.
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    VkDeviceSize cs_out_align = 0;
+    if (use_compute_vs) {
+        uint64_t raw_vb_total = 0;
+        bool stream_ok = true;
+        for (uint32_t i = 0; i < raw_vs.buffer_count; ++i) {
+            if (raw_vs.buffers[i].bytes > kUploadSize / 4) stream_ok = false;
+            raw_vb_total += (uint64_t(raw_vs.buffers[i].bytes) + 31u) & ~15ull;
+        }
+        const uint64_t ib_bytes = a.index_count ? uint64_t(a.index_count) * (a.index16 ? 2u : 4u) : 0u;
+        const uint64_t need_upload = 3u * kUboRange + raw_vb_total + sizeof(s.vattr) +
+                                     sizeof(compute_vs::DrawMeta) + ib_bytes + 4096u;
+        cs_out_align = (VkDeviceSize(std::max<uint32_t>(compat_out_bytes, 16u)) + 15u) & ~VkDeviceSize(15u);
+        if (!stream_ok || need_upload >= kUploadSize || cs_out_align > kCsOutSize) {
+            use_compute_vs = false;
+            use_neon_vs = true;
+        } else if (CurrentFrame().used + need_upload > kUploadSize ||
+                   CurrentFrame().cs_out_used + cs_out_align > kCsOutSize) {
+            Submit(true, false);
+        }
+    }
+    if (!use_compute_vs && CurrentFrame().used + 2 * kUboRange + 1024 > kUploadSize) Submit(true, false);
+#else
     // Only flush the upload ring if the two UBOs themselves would overflow f->upload.buf;
     // vertex/index buffers spill safely into per-frame staging buffers without stalling the GPU!
     if (CurrentFrame().used + 2 * kUboRange + 1024 > kUploadSize) Submit(true, false);
-    GuestExtent size;
-    SurfaceSize(draw_rt_ ? s.rt : s.zs, size.w, size.h);
+#endif
     // Avoid zero-filling & copying 1,632 bytes of unused fixed-function lighting/transform matrices
     // into uncached coherent DRAM on programmable draws (saves ~58% UBO bandwidth across SH2/SH3/SH4!).
     constexpr size_t kDcHead = offsetof(DrawConstants, wv);
@@ -4874,7 +5176,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
 #endif
-    c.ext[0] = Flatten(s, *flatten_a, stages, sh.prog, size.w, size.h, guest_w_, guest_h_, display_aspect, overlays_);
+    c.ext[0] = ext0;
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c, c.ext[0] > 0.0f ? c.ext[0] : 1.0f);
         FillLightConstants(s, sh.fk, c);
@@ -4944,10 +5246,97 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     VkBuffer vbufs[16];
     VkDeviceSize voffs[16];
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-    if (sh.neon_vs) {
-        Alloc v = Upload(std::max<uint32_t>(neon_bytes, 16u), 16);
+    if (use_compute_vs) {
+        Frame& f = CurrentFrame();
+        // 1) NV2A c[192] constants in f.upload (deduped via vsc_cache_)
+        VkDeviceSize cs_vsc_off = 0;
+        if (vsc_cache_valid_ && std::memcmp(vsc_cache_.data(), s.vsc.data(), sizeof(s.vsc)) == 0) {
+            cs_vsc_off = vsc_cache_off_;
+        } else {
+            Alloc vc = Constants(s.vsc.data(), sizeof(s.vsc));
+            std::memcpy(vsc_cache_.data(), s.vsc.data(), sizeof(s.vsc));
+            vsc_cache_off_ = vc.off;
+            vsc_cache_valid_ = true;
+            cs_vsc_off = vc.off;
+        }
+        // 2) Fallback vattr[16] in f.upload (deduped via vattr_cache_)
+        VkDeviceSize cs_vattr_off = 0;
+        if (vattr_cache_valid_ && std::memcmp(vattr_cache_.data(), s.vattr.data(), sizeof(s.vattr)) == 0) {
+            cs_vattr_off = vattr_cache_off_;
+        } else {
+            Alloc va = Upload(sizeof(s.vattr), 16);
+            std::memcpy(va.cpu, s.vattr.data(), sizeof(s.vattr));
+            std::memcpy(vattr_cache_.data(), s.vattr.data(), sizeof(s.vattr));
+            vattr_cache_off_ = va.off;
+            vattr_cache_valid_ = true;
+            cs_vattr_off = va.off;
+        }
+        // 3) Upload raw guest vertex streams into f.upload (reusing vb_cache_ when in f.upload.buf)
+        VkDeviceSize raw_voffs[16]{};
+        for (uint32_t i = 0; i < raw_vs.buffer_count; ++i) {
+            const VertexBuffer& b = raw_vs.buffers[i];
+            bool is_temp = !a.vertices.empty() || (!a.gathered[i].empty() && b.src == a.gathered[i].data());
+            if (!is_temp && b.src && b.bytes >= 64 && b.bytes <= kUploadSize / 4) {
+                uint64_t head = 0, tail = 0;
+                std::memcpy(&head, b.src, 8);
+                std::memcpy(&tail, b.src + b.bytes - 8, 8);
+                size_t slot_idx = ((reinterpret_cast<uintptr_t>(b.src) >> 4) ^ (b.bytes >> 3)) & 255u;
+                VbCacheSlot& cs = vb_cache_[slot_idx];
+                if (cs.gen == vb_cache_gen_ && cs.buf == f.upload.buf && cs.src == b.src &&
+                    cs.bytes == b.bytes && cs.head == head && cs.tail == tail) {
+                    raw_voffs[i] = cs.off;
+                    continue;
+                }
+                Alloc v = Upload(b.bytes, 16);
+                std::memcpy(v.cpu, b.src, b.bytes);
+                cs = {b.src, b.bytes, head, tail, v.buf, v.off, vb_cache_gen_};
+                raw_voffs[i] = v.off;
+            } else {
+                Alloc v = Upload(std::max<uint32_t>(b.bytes, 4u), 16);
+                if (b.src && b.bytes) std::memcpy(v.cpu, b.src, b.bytes);
+                raw_voffs[i] = v.off;
+            }
+        }
+        // 4) Per-draw attribute base offsets & strides (128 bytes in f.upload)
+        compute_vs::DrawMeta meta{};
+        for (int r = 0; r < 16; ++r) {
+            if (!((raw_vs.regs >> r) & 1u)) continue;
+            const VertexElement& el = raw_vs.elements[r];
+            meta.base_off[r] = uint32_t(raw_voffs[el.buffer] + el.offset);
+            meta.stride[r] = raw_vs.buffers[el.buffer].stride;
+        }
+        Alloc ma = Upload(sizeof(meta), 16);
+        std::memcpy(ma.cpu, &meta, sizeof(meta));
+        // 5) Sub-allocate GPU-local output slice in f.cs_out and dispatch Compute in f.upload_cb
+        const VkDeviceSize out_off = f.cs_out_used;
+        f.cs_out_used += cs_out_align;
+        if (!f.upload_begun) {
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            CheckGpu(vkBeginCommandBuffer(f.upload_cb, &bi), "begin compute uploads");
+            f.upload_begun = true;
+        }
+        if (cs_pipe != bound_cs_pipe_) {
+            vkCmdBindPipeline(f.upload_cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs_pipe);
+            bound_cs_pipe_ = cs_pipe;
+        }
+        if (!f.cs_dispatched) {
+            vkCmdBindDescriptorSets(f.upload_cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs_pipe_layout_,
+                                    0, 1, &f.cs_set, 0, nullptr);
+        }
+        const compute_vs::PushConstants pc{
+            raw_vs.vertex_count, uint32_t(out_off), uint32_t(cs_vsc_off),
+            uint32_t(cs_vattr_off), uint32_t(ma.off), 0u};
+        vkCmdPushConstants(f.upload_cb, cs_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(f.upload_cb, (raw_vs.vertex_count + 63u) / 64u, 1u, 1u);
+        f.cs_dispatched = true;
+        vbufs[0] = f.cs_out.buf;
+        voffs[0] = out_off;
+    } else if (sh.neon_vs) {
+        Alloc v = Upload(std::max<uint32_t>(compat_out_bytes, 16u), 16);
         if (!v.cpu) return;
-        nv2a_neon_.TransformInto(s, pre_neon_a, reinterpret_cast<float*>(v.cpu));
+        nv2a_neon_.TransformInto(s, raw_vs.buffers, raw_vs.elements, raw_vs.regs, raw_vs.decode,
+                                 raw_vs.vertex_count, reinterpret_cast<float*>(v.cpu));
         vbufs[0] = v.buf;
         voffs[0] = v.off;
     } else
@@ -5728,6 +6117,9 @@ void VulkanBackend::ApplySettings() {
     targets_.clear();
     target_bloom_ = 0;
     draw_rt_ = draw_ds_ = nullptr;
+#if defined(SH_GAME_SH3_PC)
+    sh3_max_rt_h_ = 0;
+#endif
     scale_ = want;
     LOGI("vulkan: settings applied (scale=%.3f)", scale_);
 }
@@ -5791,7 +6183,9 @@ void VulkanBackend::Present(const Surface& front) {
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-    if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::Probing && frame_world_vs_ >= 40u && !frame_has_video_ &&
+    const bool want_probe = (vk11_vs_mode_ == Vk11VsMode::Probing) ||
+                            (vk11_vs_mode_ == Vk11VsMode::ComputeGpu && cs_probing_);
+    if (mali11_compat_ && want_probe && frame_world_vs_ >= 40u && !frame_has_video_ &&
         t && t->img.image && t->w >= 64 && t->h >= 64) {
         Frame& cur = CurrentFrame();
         if (!cur.probe_buf.buf) {

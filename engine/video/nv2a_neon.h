@@ -1051,8 +1051,11 @@ class Evaluator {
 public:
     ~Evaluator() { StopWorkers(); }
 
+    // Lookup or decode the NV2A program metadata (also shared with Pure-GPU Compute VS)
+    const DecodedProgram& GetProgram(const State& s) { return LookupProgram(s); }
+
     // Prepare compact output layout in `a` and return written_mask & required byte size
-    // without allocating or running the transform yet (enables zero-copy direct Upload() output).
+    // without allocating or running the transform yet (enables zero-copy direct Upload() or GPU Compute output).
     uint16_t PrepareLayout(const State& s, Assembled& a, uint32_t& out_bytes) {
         out_bytes = 0;
         if (!s.vs || s.vs->program.empty() || !a.vertex_count) return kCompatAllMask;
@@ -1070,21 +1073,24 @@ public:
     }
 
     // Transform `raw_a` directly into `dst_verts` (can be mapped Vulkan Upload() memory — write-only!).
-    void TransformInto(const State& s, const Assembled& raw_a, float* dst_verts) {
-        if (!s.vs || s.vs->program.empty() || !raw_a.vertex_count || !dst_verts) return;
+    // Uses dynamic 64-vertex atomic work-stealing so big.LITTLE CPUs (e.g. Helio G99 2xA76 + 6xA55)
+    // never stall the fast render core waiting on slower efficiency cores.
+    void TransformInto(const State& s, const VertexBuffer* raw_bufs, const VertexElement* raw_elems,
+                       uint16_t raw_regs, uint64_t raw_decode, uint32_t vertex_count, float* dst_verts) {
+        if (!s.vs || s.vs->program.empty() || !vertex_count || !dst_verts) return;
         const DecodedProgram& dp = LookupProgram(s);
 
         AttrReader readers[16]{};
         for (uint8_t ii = 0; ii < dp.num_inputs; ++ii) {
             const uint8_t r = dp.active_inputs[ii];
-            if ((raw_a.regs >> r) & 1u) {
-                const VertexElement& el = raw_a.elements[size_t(r)];
-                const VertexBuffer& vb = raw_a.buffers[el.buffer];
+            if ((raw_regs >> r) & 1u) {
+                const VertexElement& el = raw_elems[size_t(r)];
+                const VertexBuffer& vb = raw_bufs[el.buffer];
                 if (vb.src) {
                     readers[r].base = vb.src + el.offset;
                     readers[r].stride = vb.stride;
                     readers[r].fmt = el.format;
-                    readers[r].dec = uint8_t((raw_a.decode >> (r * 4)) & 15u);
+                    readers[r].dec = uint8_t((raw_decode >> (r * 4)) & 15u);
                     readers[r].supplied = true;
                     continue;
                 }
@@ -1099,25 +1105,21 @@ public:
             fog_coeff[2] = float(dp.fog_mode);
         }
 
-        if (raw_a.vertex_count < 256u) {
-            EvalRange(dp, s, readers, fog_coeff, 0, raw_a.vertex_count, raw_a.vertex_count, dst_verts);
+        if (vertex_count < 256u) {
+            EvalRange(dp, s, readers, fog_coeff, 0, vertex_count, vertex_count, dst_verts);
             return;
         }
 
         EnsureWorkers();
-        const uint32_t total = raw_a.vertex_count;
-        const uint32_t c0 = ((total / 3u) + 3u) & ~3u;
-        const uint32_t c1 = std::min(total, (((total * 2u) / 3u) + 3u) & ~3u);
         job_dp_ = &dp;
         job_s_ = &s;
         job_readers_ = readers;
         job_fog_[0] = fog_coeff[0];
         job_fog_[1] = fog_coeff[1];
         job_fog_[2] = fog_coeff[2];
-        job_total_ = total;
+        job_total_ = vertex_count;
         job_dst_ = dst_verts;
-        job_ranges_[0] = {c0, c1};
-        job_ranges_[1] = {c1, total};
+        job_next_.store(0, std::memory_order_relaxed);
         workers_done_.store(0, std::memory_order_release);
         job_seq_.fetch_add(1, std::memory_order_release);
         // Only touch mutex/condvar when at least one worker actually went to sleep (0 syscalls during active frames!)
@@ -1125,11 +1127,15 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
         }
-        // Main thread processes chunk [0, c0) in parallel with the 2 workers
-        EvalRange(dp, s, readers, fog_coeff, 0, c0, total, dst_verts);
+        // Dynamic work-stealing on main render thread (big core naturally completes most chunks)
+        RunChunks();
         while (workers_done_.load(std::memory_order_acquire) < kWorkers) {
             std::this_thread::yield();
         }
+    }
+
+    void TransformInto(const State& s, const Assembled& raw_a, float* dst_verts) {
+        TransformInto(s, raw_a.buffers.data(), raw_a.elements.data(), raw_a.regs, raw_a.decode, raw_a.vertex_count, dst_verts);
     }
 
     // Convenience helper (used by smoke tests / buffered callers)
@@ -1180,7 +1186,18 @@ private:
         started_ = false;
     }
 
-    void WorkerLoop(uint32_t id) {
+    void RunChunks() {
+        constexpr uint32_t kChunk = 64u;
+        const uint32_t total = job_total_;
+        for (;;) {
+            const uint32_t b = job_next_.fetch_add(kChunk, std::memory_order_relaxed);
+            if (b >= total) break;
+            const uint32_t e = std::min(b + kChunk, total);
+            EvalRange(*job_dp_, *job_s_, job_readers_, job_fog_, b, e, total, job_dst_);
+        }
+    }
+
+    void WorkerLoop(uint32_t /*id*/) {
         uint64_t seen = 0;
         for (;;) {
             // Brief spin avoids futex wake latency between back-to-back draws in the same frame;
@@ -1202,10 +1219,7 @@ private:
             }
             seen = cur;
             if (stop_.load(std::memory_order_acquire)) return;
-            const auto [b, e] = job_ranges_[id];
-            if (b < e) {
-                EvalRange(*job_dp_, *job_s_, job_readers_, job_fog_, b, e, job_total_, job_dst_);
-            }
+            RunChunks();
             workers_done_.fetch_add(1, std::memory_order_release);
         }
     }
@@ -1219,6 +1233,7 @@ private:
     std::condition_variable cv_;
     std::thread workers_[kWorkers];
     std::atomic<uint32_t> workers_done_{0};
+    std::atomic<uint32_t> job_next_{0};
 
     const DecodedProgram* job_dp_ = nullptr;
     const State* job_s_ = nullptr;
@@ -1226,7 +1241,6 @@ private:
     float job_fog_[3] = {};
     uint32_t job_total_ = 0;
     float* job_dst_ = nullptr;
-    std::pair<uint32_t, uint32_t> job_ranges_[kWorkers] = {};
 };
 
 }  // namespace gpu::neon_vs

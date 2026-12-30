@@ -741,14 +741,18 @@ input::Pad PollPadCached() {
 void FillKeyboardFromPad(uint8_t* keys, const input::Pad& pad) {
     std::memset(keys, 0, 256);
 #ifdef SH_GAME_CHAOS
-    // Chaos Legion's Keyboard 1 layout (CL_UDCONF2.DAT). DirectInput uses
-    // scan codes, not virtual keys. Keep diagonals and simultaneous actions.
+    // Chaos Legion's Keyboard 1 layout (CL_UDCONF2.DAT).
+    // During active 3D gameplay ([0x00ACAD58] == 0), the Left Stick drives Chaos Legion's native
+    // 360-degree PS2 DualShock2 analog packet (sub_004316B0 -> sub_00432590), so keep arrow keys
+    // bound to D-Pad only (preventing harsh 8-way digital snapping). In menus/title, allow both
+    // D-Pad and Left Stick to navigate cleanly.
     auto press = [&](unsigned scan, bool down) { if (down) keys[scan] = 0x80; };
-    constexpr int threshold = 7000;
-    press(0xC8, (pad.buttons & 1) || pad.ly > threshold);
-    press(0xD0, (pad.buttons & 2) || pad.ly < -threshold);
-    press(0xCB, (pad.buttons & 4) || pad.lx < -threshold);
-    press(0xCD, (pad.buttons & 8) || pad.lx > threshold);
+    const bool gameplay = mem::IsCommitted(0x00ACAD58u) && (kernel::R32(0x00ACAD58u) == 0u);
+    constexpr int threshold = 11000;
+    press(0xC8, (pad.buttons & 1) || (!gameplay && pad.ly > threshold));
+    press(0xD0, (pad.buttons & 2) || (!gameplay && pad.ly < -threshold));
+    press(0xCB, (pad.buttons & 4) || (!gameplay && pad.lx < -threshold));
+    press(0xCD, (pad.buttons & 8) || (!gameplay && pad.lx > threshold));
     press(0x21, pad.analog[0] > 40);  // F: attack / accept
     press(0x1F, pad.analog[1] > 40);  // S: jump / customize
     press(0x39, pad.analog[2] > 40);  // Space: mode change (summon / dismiss)
