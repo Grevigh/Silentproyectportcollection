@@ -35,6 +35,8 @@ Read `GPU:`, `vulkan: driver=` (when available), and `vulkan: profile=` in the g
 
 ## Device testing
 
+For the case where SH2 shows the map but the world stays black, see the [Mali-G57 capture analysis and native Vulkan audit](MALI_G57_VULKAN_RESEARCH.md).
+
 Record the SoC, Android version, build and startup lines. Use the same save, render scale and filter across builds. Check the first movie-to-gameplay transition in SH2, first rendered room in SH4, and resume after backgrounding. For black video with working audio, include `SH4 present:` and acquire timeout lines if logged; for SH2 loss, keep the `gpu-diag:` submissions preceding the error. Software Vulkan tests do not establish mobile-driver stability or FPS.
 
 ## Reference implementations
