@@ -1,5 +1,6 @@
 #include "gpu/shaders.h"
 #include "gpu/vertex.h"
+#include "video/xbox/texture_flags.h"
 
 #include <algorithm>
 #include <bit>
@@ -396,6 +397,11 @@ std::string TexUv(const TexInfo& t, int i, const std::string& uv) {
     return n + F(" + rtshift[%d] * (", i) + step + ")";
 }
 
+const char* ShadowFunction(const TexInfo& t) {
+    if (t.shadow & kShadowBilinear) return "shadowBilinear";
+    return (t.shadow & kShadowFloat) ? "shadowFloat" : "shadow";
+}
+
 // texture shader stage i, per its mode
 std::string TexFetch(const PixelKey& k, int i) {
     uint32_t mode = (k.tex_modes >> (i * 5)) & 0x1F;
@@ -431,8 +437,9 @@ std::string TexFetch(const PixelKey& k, int i) {
     };
     auto depth = [&](const std::string& ref) {
         std::string uv = TexUv(t, i, F("%s.xy / %s.w", q, q));
-        std::string rest = F(", %s, %d, i.pos.xy, texsize[%d].xy)", ref.c_str(), t.shadow, i);
-        return put(F("shadow(tex%d, smp%d, ", i, i) + uv + rest);
+        std::string rest = F(", %s, %d, i.pos.xy, texsize[%d].xy)", ref.c_str(), t.shadow & kShadowFormatMask, i);
+        const char* fn = ShadowFunction(t);
+        return put(F("%s(tex%d, smp%d, ", fn, i, i) + uv + rest);
     };
     std::string s;
     switch (mode) {
@@ -491,6 +498,31 @@ void alphatest(float a) {
     int v = (int)round(a * 255), r = (int)misc.x;
     bool ok = f == 0 ? false : f == 1 ? v < r : f == 2 ? v == r : f == 3 ? v <= r : f == 4 ? v > r : f == 5 ? v != r : f == 6 ? v >= r : true;
     if (!ok) discard;
+}
+)";
+
+// R32_SFLOAT is not a depth attachment. Compare in the console's texel OP
+// reference order. Point samples retain the guest wrap/clamp/border rules.
+const char* kFloatShadow = R"(
+float compareDepth(float d, float r) {
+    int op = (int)misc.z;
+    bool passed = op == 0 ? false : op == 1 ? d < r : op == 2 ? d == r : op == 3 ? d <= r :
+                op == 4 ? d > r : op == 5 ? d != r : op == 6 ? d >= r : true;
+    return passed ? 1.0 : 0.0;
+}
+float4 shadowFloat(Texture2D<float> t, SamplerState s, float2 uv, float z, int fmt, float2 px, float2 size) {
+    float r = saturate(z / (fmt == 2 ? 65535.0 : 16777215.0));
+    return compareDepth(t.SampleLevel(s, uv, 0), r).xxxx;
+}
+float4 shadowBilinear(Texture2D<float> t, SamplerState s, float2 uv, float z, int fmt, float2 px, float2 size) {
+    float r = saturate(z / (fmt == 2 ? 65535.0 : 16777215.0));
+    float2 p = uv * size - 0.5, f = frac(p);
+    float2 origin = (floor(p) + 0.5) / size, stepUV = 1.0 / size;
+    float a = compareDepth(t.SampleLevel(s, origin, 0), r);
+    float b = compareDepth(t.SampleLevel(s, origin + float2(stepUV.x, 0), 0), r);
+    float c = compareDepth(t.SampleLevel(s, origin + float2(0, stepUV.y), 0), r);
+    float d = compareDepth(t.SampleLevel(s, origin + stepUV, 0), r);
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y).xxxx;
 }
 )";
 
@@ -849,10 +881,17 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
 std::string PixelHlsl(const PixelKey& k) {
     std::string s = Common();
     s += PsHelpers();
+    for (const auto& t : k.tex) {
+        if (t.shadow & kShadowFloat) {
+            s += kFloatShadow;
+            break;
+        }
+    }
     for (int i = 0; i < 4; i++) {
         const TexInfo& t = k.tex[i];
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
-        s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, t.shadow ? "SamplerComparisonState" : "SamplerState", i, i);
+        const bool compare = t.shadow && !(t.shadow & kShadowFloat);
+        s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, compare ? "SamplerComparisonState" : "SamplerState", i, i);
     }
     s += F("float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n");
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
@@ -915,10 +954,11 @@ std::string PixelHlsl(const PixelKey& k) {
             const TexInfo& t = k.tex[i];
             std::string uv = TexUv(t, i, (k.proj >> i) & 1 ? F("tc%d.xy / tc%d.w", i, i) : F("tc%d.xy", i));
             std::string cube;
-            if (t.shadow)
-                body += F("float4 t%d = shadow(tex%d, smp%d, ", i, i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
-                        F(", tc%d.z / tc%d.w, %d, i.pos.xy, texsize[%d].xy);\n", i, i, t.shadow, i);
-            else if (t.kind == kTex2D && (t.flags & kTexWide))
+            if (t.shadow) {
+                const char* fn = ShadowFunction(t);
+                body += F("float4 t%d = %s(tex%d, smp%d, ", i, fn, i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
+                        F(", tc%d.z / tc%d.w, %d, i.pos.xy, texsize[%d].xy);\n", i, i, t.shadow & kShadowFormatMask, i);
+            } else if (t.kind == kTex2D && (t.flags & kTexWide))
                 body += F("float4 t%d = spreadtap(tex%d, smp%d, %s, spread[%d], %s);\n", i, i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
             else if (t.kind == kTex2D) body += F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());

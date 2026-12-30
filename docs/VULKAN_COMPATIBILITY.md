@@ -2,7 +2,25 @@
 
 All four games use Android's Vulkan loader. The renderer picks the first GPU with Vulkan 1.1+, a graphics queue that supports presentation, swapchain support and a usable sampled depth/stencil format. It does not install or switch drivers. Vulkan 1.0 is below both the manifest requirement and the shader compiler target.
 
-## Automatic paths
+## Xbox (SH2 and SH4)
+
+`engine/video/xbox/vk_backend.cpp` selects a native path once at device creation. The effective API is the lower of the loader and device versions, capped at 1.3. Check `vulkan: Xbox standalone` in the game log.
+
+| Effective API | Renderer | Synchronization |
+| --- | --- | --- |
+| 1.1 | `vk11`: render passes and framebuffers | Legacy barriers and fences |
+| 1.2 | `vk11` | Legacy barriers, core timeline if supported |
+| 1.3 | `vk13-sync2`: dynamic rendering | Batched colour/depth image barriers and core timeline |
+
+Incomplete 1.3 features or dispatch fall back to `vk11`. The Android loader resolves newer entry points at runtime. Driver cache files are separate for the two paths and checked against the device and pipeline cache UUID. Vertex fetch uses the existing float conversion if a guest stream needs a format missing `VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT`.
+
+`compat=mali-g57-vk11` identifies the reported Arm driver `08001000`. Only this profile isolates streaming textures by frame slot and records their copies inline. A full clear followed by drawing still uses `LOAD_OP_CLEAR`; a pending clear with no draw is emitted as a transfer instead. The clear-only issue was [reported on other Mali drivers](https://github.com/hrydgard/ppsspp/blob/master/Common/GPU/Vulkan/VulkanQueueRunner.cpp); its impact here needs phone verification.
+
+On this profile `gpu-probe:` compares sparse RGB ranges from CPU video decode (`decoded`), the first eligible large intermediate colour target (`scene`) and the game image before presentation (`target`). `-1` means that stage was not sampled. These are different stages and can contain different content. Check the opening movie **and** the subsequent subtitled scene. A single flat range can be an intentional fade.
+
+Native references: [Arm mobile samples](https://github.com/ARM-software/vulkan_best_practice_for_mobile_developers), [Khronos render passes](https://github.com/KhronosGroup/Vulkan-Samples/tree/main/samples/performance/render_passes), [pipeline barriers](https://github.com/KhronosGroup/Vulkan-Samples/tree/main/samples/performance/pipeline_barriers), [synchronization examples](https://github.com/KhronosGroup/Vulkan-Guide/blob/main/chapters/synchronization_examples.adoc) and [dynamic rendering](https://github.com/KhronosGroup/Vulkan-Samples/tree/main/samples/extensions/dynamic_rendering).
+
+## PC (SH3 and Chaos Legion)
 
 Read `GPU:`, `vulkan: driver=` (when available), and `vulkan: profile=` in the game log. The profile line shows the effective API capped by the loader, device and engine. `dyn13` means extended dynamic pipeline state, not dynamic rendering.
 
