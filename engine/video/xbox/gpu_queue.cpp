@@ -214,6 +214,10 @@ public:
 
     void Present(const Surface& front) override {
         auto t = Clock::now();
+        // As on the PC queue, finish guest draw reads independently of
+        // swapchain acquisition. Only the front surface belongs to the
+        // present batch. Both batches still run in order on one worker.
+        if (!cur_->cmds.empty()) Submit();
         Cmd c{Op::Present};
         c.s1 = front;
         c.s1.header = Header(front.header);
