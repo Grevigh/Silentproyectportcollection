@@ -18,6 +18,7 @@
 #include "x86_recomp_shared.h"
 
 X86_EXTERN_FUNC(__imp__sub_0055C3F0);
+X86_EXTERN_FUNC(__imp__sub_0056F300);  // libvorbis floor1_inverse2 (guard FLOOR1_fromdB_LOOKUP[256] OOB)
 X86_EXTERN_FUNC(__imp__sub_0042DD60);
 X86_EXTERN_FUNC(__imp__sub_004DE3C0);  // Per-entity projected shadow RT pass
 X86_EXTERN_FUNC(__imp__sub_004E2E30);  // Official PC RenderTarget / Multi-RT capability probe ([0x005D635C])
@@ -67,6 +68,53 @@ X86_FUNC(sub_0055C3F0) {
         }
     }
     __imp__sub_0055C3F0(ctx, base);
+}
+
+// Guard Chaos Legion's bundled libvorbis floor1_inverse2 (0x0056F300) against out-of-bounds
+// FLOOR1_fromdB_LOOKUP[256] (0x0062E2F0) reads when an Ogg Vorbis BGM packet races/corrupts
+// during stage loads (which otherwise faults at 0x0056F3D6: fld [ecx*4+0x62E2F0]).
+X86_FUNC(sub_0056F300) {
+    const uint32_t look = X86_MEM32(ctx.esp + 8u);
+    const uint32_t fit_va = X86_MEM32(ctx.esp + 12u);
+    if (fit_va) {
+        bool valid = look && mem::IsCommitted(look + 0x514u);
+        uint32_t vi = 0, posts = 0, mult = 0;
+        if (valid) {
+            vi = X86_MEM32(look + 0x510u);
+            posts = X86_MEM32(look + 0x504u);
+            valid = vi && mem::IsCommitted(vi + 0x344u) && posts >= 1u && posts <= 65u &&
+                    mem::IsCommitted(fit_va + posts * 4u);
+        }
+        if (valid) {
+            mult = X86_MEM32(vi + 0x340u);
+            valid = (mult >= 1u && mult <= 4u);
+        }
+        if (!valid) {
+            LOG_FIRST(8, "chaos: vorbis floor1_inverse2 silenced corrupted packet (look=%08X vi=%08X posts=%u mult=%u)",
+                      look, vi, posts, mult);
+            X86_MEM32(ctx.esp + 12u) = 0u;  // triggers built-in zero-fill path at 0x0056F3F4
+        } else {
+            const int32_t max_val = int32_t(255u / mult);
+            int32_t v0 = static_cast<int32_t>(X86_MEM32(fit_va));
+            if (v0 < 0 || v0 > max_val) {
+                LOG_FIRST(8, "chaos: vorbis floor1_inverse2 clamped out-of-range fit[0]=%d (mult=%u)", v0, mult);
+                X86_MEM32(fit_va) = static_cast<uint32_t>(std::clamp(v0, 0, max_val));
+            }
+            for (uint32_t i = 1u; i < posts; ++i) {
+                const uint32_t idx = X86_MEM32(look + 0x104u + i * 4u);
+                if (idx >= 65u || !mem::IsCommitted(fit_va + idx * 4u)) {
+                    LOG_FIRST(8, "chaos: vorbis floor1_inverse2 silenced bad forward_index[%u]=%u", i, idx);
+                    X86_MEM32(ctx.esp + 12u) = 0u;
+                    break;
+                }
+                int32_t vi_val = static_cast<int32_t>(X86_MEM32(fit_va + idx * 4u));
+                if ((vi_val & 0x7FFF) == vi_val && vi_val > max_val) {
+                    X86_MEM32(fit_va + idx * 4u) = static_cast<uint32_t>(max_val);
+                }
+            }
+        }
+    }
+    __imp__sub_0056F300(ctx, base);
 }
 
 // Disable Hetima System (DirectShow MPEG-1 movie playback library, 0x0056FC70) on Android.
