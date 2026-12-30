@@ -36,6 +36,9 @@
 #include "video/etc2_transcode.h"
 #include "video/gpu_profile.h"
 #include "video/shader_compiler.h"
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+#include "video/nv2a_neon.h"
+#endif
 #ifdef SH_GAME_SH2
 #include "video/sh2_gpu_trace.h"
 #endif
@@ -854,6 +857,7 @@ struct DrawTextures {
 struct DrawShaders {
     bool prog = false;
     bool fixed_transform = false;
+    bool neon_vs = false;
     FixedKey fk;
     uint64_t vkey = 0, vh = 0, pkey = 0, ph = 0;
     VkShaderModule vs = VK_NULL_HANDLE, ps = VK_NULL_HANDLE;
@@ -1395,6 +1399,9 @@ constexpr uint64_t kPointsSalt = 0x9017;
 constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
 
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    if (sh.neon_vs) return (a.topology == Topology::Points) ? (neon_vs::kCompatVsKey ^ kPointsSalt) : neon_vs::kCompatVsKey;
+#endif
     uint64_t seed = sh.prog ? s.vs->hash ^ a.regs : FastKeyHash(&s.vs_handle, 4, a.regs | kDeclarationSalt);
     uint64_t vkey = FastKeyHash(&a.decode, 8, seed);
     if (!sh.prog && a.pretransformed) vkey ^= kPretransformedSalt;
@@ -1404,6 +1411,9 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
 }
 
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    if (sh.neon_vs) return neon_vs::CompatVertexHlsl();
+#endif
     if (sh.prog) return VertexProgram(*s.vs, a.regs, a.decode);
     std::string src = FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
     if (a.pretransformed) ReplaceOnce(src, kClipX, "    q.x = (p.x * 2 / surf.x - 1) * (ext.x > 0 ? ext.x : 1);\n");
@@ -1724,6 +1734,11 @@ private:
         VkSemaphore acquire = VK_NULL_HANDLE;
         VkQueryPool times = VK_NULL_HANDLE;  // disabled on mobile to avoid BOTTOM_OF_PIPE sync stalls
         bool timed = false;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+        Buffer probe_buf;  // 16x16 RGBA8 async probe buffer for Mali VK1.1 dual-path auto-select
+        bool probe_pending = false;
+        uint32_t probe_world_vs = 0;
+#endif
     };
     struct Alloc {
         VkBuffer buf;
@@ -1883,6 +1898,17 @@ private:
     bool etc2_ok_ = false;
     bool r5g6b5_ok_ = false;
     bool mali11_compat_ = false;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    // Dual-path Vulkan 1.1 vertex selector: starts GPU-native; probes 16x16 center RT pixels asynchronously
+    // on real 3D frames and auto-switches to 4-wide ARM64 NEON if the driver drops 3D programmable draws.
+    enum class Vk11VsMode : uint8_t { Probing = 0, GpuVerified = 1, NeonFallback = 2 };
+    Vk11VsMode vk11_vs_mode_ = Vk11VsMode::GpuVerified;
+    uint32_t vk11_flat_streak_ = 0;
+    uint32_t frame_world_vs_ = 0;
+    bool frame_has_video_ = false;
+    neon_vs::Evaluator nv2a_neon_;
+    std::vector<float> neon_vertices_;
+#endif
     std::array<bool, 256> supported_formats_{};
     br::gpu_profile::Profile profile_{};
     VkFormat depth_fmt_ = VK_FORMAT_D24_UNORM_S8_UINT;
@@ -2328,6 +2354,9 @@ bool VulkanBackend::PickDevice() {
             vkGetPhysicalDeviceFeatures(pd, &available);
             profile_ = br::gpu_profile::Classify(p.vendorID, driver_id, p.deviceName, available.textureCompressionBC);
             mali11_compat_ = NeedsMali11Compat(p, driver_id, profile_.kind);
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+            vk11_vs_mode_ = mali11_compat_ ? Vk11VsMode::Probing : Vk11VsMode::GpuVerified;
+#endif
             // Keep 1.1 on render passes and fences. On 1.2 prefer the core
             // render-pass path for stock mobile drivers; Mesa can use KHR.
             using br::gpu_profile::Kind;
@@ -3028,6 +3057,34 @@ void VulkanBackend::ResetFrame(Frame& f) {
     for (Buffer& b : f.buffers) Destroy(b);
     f.images.clear();
     f.buffers.clear();
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    if (f.probe_pending) {
+        f.probe_pending = false;
+        if (vk11_vs_mode_ == Vk11VsMode::Probing && f.probe_buf.mem.map) {
+            const uint8_t* px = f.probe_buf.mem.map;
+            uint32_t min_y = 255, max_y = 0, max_c = 0;
+            for (uint32_t i = 0; i < 256; ++i) {
+                const uint8_t b = px[i * 4 + 0], g = px[i * 4 + 1], r = px[i * 4 + 2];
+                const uint32_t lo = std::min({uint32_t(r), uint32_t(g), uint32_t(b)});
+                const uint32_t hi = std::max({uint32_t(r), uint32_t(g), uint32_t(b)});
+                const uint32_t y = (77u * r + 150u * g + 29u * b) >> 8;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+                if (hi - lo > max_c) max_c = hi - lo;
+            }
+            const uint32_t span = (max_y >= min_y) ? (max_y - min_y) : 0u;
+            if (span > 4u || max_c > 4u) {
+                vk11_vs_mode_ = Vk11VsMode::GpuVerified;
+                LOGR("vulkan: vk11 auto-select -> GPU-native verified (world_vs=%u, luma=%u..%u, chroma=%u)",
+                     f.probe_world_vs, min_y, max_y, max_c);
+            } else if (++vk11_flat_streak_ >= 12u) {
+                vk11_vs_mode_ = Vk11VsMode::NeonFallback;
+                LOGR("vulkan: vk11 auto-select -> ARM64 NEON vertex path (flat GPU world %u frames, world_vs=%u, luma=%u..%u)",
+                     vk11_flat_streak_, f.probe_world_vs, min_y, max_y);
+            }
+        }
+    }
+#endif
     // Persistent descriptor set cache per frame slot: f.upload.buf never changes for slot f, so sets stay valid
     // across frames until a sampled VkImageView is actually destroyed (view_gen_ bumps). Eliminates ~150
     // vkAllocateDescriptorSets + vkUpdateDescriptorSets calls per frame on Mali!
@@ -4689,11 +4746,28 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     DrawShaders sh = ClassifyShaders(s, a);
     if (sh.prog) EnsureProgramHash(s);
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::NeonFallback && sh.prog) {
+        if (a.index_count && a.base_vertex != 0) {
+            static const std::array<bool, 256> kForceConvert{};
+            if (!Assemble(s, prim, start, count, indices, a, &kForceConvert)) return;
+        }
+        nv2a_neon_.Transform(s, a, neon_vertices_);
+        sh.neon_vs = true;
+    }
+#endif
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
 
     DrawTextures stages;
     if (!BindStageTextures(s, stages) || !draw_rt_ && !draw_ds_) return;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    if (stages.has_fmv) frame_has_video_ = true;
+    if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::Probing && sh.prog && draw_rt_ &&
+        draw_rt_->w >= 256 && draw_rt_->h >= 240) {
+        ++frame_world_vs_;
+    }
+#endif
     PixelKey pk = MakePixelKey(s, stages.info);
     sh.pkey = FastKeyHash(&pk, sizeof(pk));
     EnsurePixelShader(s, pk, sh);
@@ -4767,7 +4841,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     std::memcpy(c.vattr, s.vattr.data(), sizeof(c.vattr));
     VkDeviceSize vc_off = 0;
-    if (!sh.prog) {
+    if (!sh.prog || sh.neon_vs) {
         // Fixed-function vertex shaders don't read b0 (s.vsc): avoid copying 3KB into uncached upload RAM!
         if (!dummy_vsc_valid_) {
             Alloc dv = Constants(s.vsc.data(), 16);
@@ -4831,7 +4905,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     VkDeviceSize voffs[16];
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
-        bool is_temp = !a.vertices.empty() || (!a.gathered[i].empty() && b.src == a.gathered[i].data());
+        bool is_temp = !a.vertices.empty() || (!a.gathered[i].empty() && b.src == a.gathered[i].data()) || sh.neon_vs;
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
         is_temp |= !b.revision;
         if (!is_temp && LookupOrCacheStaticGeo(b, vbufs[i], voffs[i])) {
@@ -5667,6 +5741,31 @@ void VulkanBackend::Present(const Surface& front) {
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::Probing && frame_world_vs_ >= 10u && !frame_has_video_ &&
+        t && t->img.image && t->w >= 64 && t->h >= 64) {
+        Frame& cur = CurrentFrame();
+        if (!cur.probe_buf.buf) {
+            CreateBuffer(cur.probe_buf, 16u * 16u * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        }
+        if (cur.probe_buf.buf) {
+            EndRender();
+            Transition(t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy pc{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                 {int32_t(t->w / 2u - 8u), int32_t(t->h / 2u - 8u), 0}, {16u, 16u, 1u}};
+            vkCmdCopyImageToBuffer(Cb(), t->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cur.probe_buf.buf, 1, &pc);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(Cb(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+            cur.probe_pending = true;
+            cur.probe_world_vs = frame_world_vs_;
+        }
+    }
+    frame_world_vs_ = 0;
+    frame_has_video_ = false;
+#endif
     uint32_t index = 0;
     auto at0 = std::chrono::steady_clock::now();
     const bool shown = AcquireImage(index);
