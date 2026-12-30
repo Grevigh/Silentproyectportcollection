@@ -44,10 +44,6 @@ if [ ! -f generated/sh4/x86_func_mapping.cpp ]; then
     "$TOOLS_BUILD/xbe_recomp" config/silenthill4.toml --xdk sdk/xdk
 fi
 
-for game in sh2 sh4; do
-    python3 tools/nv2a_aot.py "assets/$game/default.xbe" "generated/$game/nv2a_aot.cpp"
-done
-
 SH3_MAP=generated/sh3_pc/x86_func_mapping.cpp
 if [ -f assets/sh3_pc/sh3.exe ] && { [ ! -f "$SH3_MAP" ] || [ "$TOOLS_BUILD/xbe_recomp" -nt "$SH3_MAP" ] ||
     [ config/silenthill3_pc.toml -nt "$SH3_MAP" ] || [ assets/sh3_pc/sh3.exe -nt "$SH3_MAP" ]; }; then

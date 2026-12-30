@@ -67,41 +67,8 @@ const ShaderHooks& Hooks() {
 
 std::string Common() { return kCommonHead + Hooks().Constants() + kCommonTail; }
 
-// vertex programs
-
-const char* kVsHelpers = R"(
-float4 mac_mul(float4 a, float4 b) { return (a == 0 || b == 0) ? (float4)0 : a * b; }
-int mac_arl(float v) { return (int)floor(v + 1e-3); }
-// magnitude clamped between 1 / 2^64 and 2^64, sign kept
-float magclamp(float v) { float m = clamp(abs(v), 5.42101e-20, 1.84467e+19); return v < 0 ? -m : m; }
-float4 ilu_rcp(float v) { return (1.0 / v).xxxx; }
-float4 ilu_rcc(float v) { return magclamp(1.0 / v).xxxx; }
-float4 ilu_rsq(float v) { return v == 0 ? (1.#INF).xxxx : (rsqrt(abs(v))).xxxx; }
-// 2^floor(v), fraction, 2^v
-float4 ilu_exp(float v) {
-    float whole = floor(v);
-    return float4(exp2(whole), v - whole, exp2(v), 1);
-}
-// exponent, mantissa, log2 of |v|; zero logs to negative infinity
-float4 ilu_log(float v) {
-    float mag = abs(v), l2 = log2(mag), ex = floor(l2);
-    return mag == 0 ? float4(-1.#INF, 1, -1.#INF, 1) : float4(ex, mag / exp2(ex), l2, 1);
-}
-// power clamped to 128 less 1/256
-float4 ilu_lit(float4 s) {
-    const float cap = 127.99609375;
-    float diffuse = max(s.x, 0);
-    float spec = exp2(clamp(s.w, -cap, cap) * log2(max(s.y, 0)));
-    return float4(1, diffuse, diffuse > 0 ? spec : 0, 1);
-}
-float fogfactor(float d) {
-    if (fogp.w == 4) return d;
-    if (fogp.w == 3) return (fogp.y - d) / (fogp.y - fogp.x);
-    if (fogp.w == 1) return exp(-d * fogp.z);
-    if (fogp.w == 2) return exp(-(d * fogp.z) * (d * fogp.z));
-    return 1;
-}
-)";
+// vertex programs (all helpers are inlined directly into main() so glslang -Od emits zero
+// OpFunctionCall / Function-pointer allocas / vector OpSelect, keeping Mali-G57 r32p1 happy)
 
 struct Tok {
     const uint32_t* t;
@@ -147,36 +114,50 @@ std::string Src(const Tok& k, int which, uint16_t regs) {
 }
 
 // MAC opcodes from 1: mov mul add mad dp3 dph dp4 dst min max slt sge arl
+// Emitted inline with zero function calls or vector OpSelect; ILU outputs are finite-clamped so
+// 0 * finite == 0 natively in hardware FMA without NaN.
 std::string MacExpr(uint32_t op, const std::string& a, const std::string& b, const std::string& c) {
     switch (op) {
         case 1: return a;
-        case 2: return "mac_mul(" + a + ", " + b + ")";
+        case 2: return "(" + a + " * " + b + ")";
         case 3: return "(" + a + " + " + c + ")";
-        case 4: return "(mac_mul(" + a + ", " + b + ") + " + c + ")";
+        case 4: return "(" + a + " * " + b + " + " + c + ")";
         case 5: return "dot(" + a + ".xyz, " + b + ".xyz).xxxx";
-        case 6: return "dot(float4(" + a + ".xyz, 1), " + b + ").xxxx";
+        case 6: return "dot(float4(" + a + ".xyz, 1.0), " + b + ").xxxx";
         case 7: return "dot(" + a + ", " + b + ").xxxx";
-        case 8: return "float4(1, " + a + ".y * " + b + ".y, " + a + ".z, " + b + ".w)";
+        case 8: return "float4(1.0, " + a + ".y * " + b + ".y, " + a + ".z, " + b + ".w)";
         case 9: return "min(" + a + ", " + b + ")";
         case 10: return "max(" + a + ", " + b + ")";
-        case 11: return "(float4)(" + a + " < " + b + ")";
-        case 12: return "(float4)(" + a + " >= " + b + ")";
+        case 11: return "(float4(1.0, 1.0, 1.0, 1.0) - step(" + b + ", " + a + "))";
+        case 12: return "step(" + b + ", " + a + ")";
         case 13: return a;
         default: return "(float4)0";
     }
 }
 
-// ILU opcodes from 1: mov rcp rcc rsq exp log lit
-std::string IluExpr(uint32_t op, const std::string& c) {
+// ILU opcodes from 1: mov rcp rcc rsq exp log lit — emitted inline into `ir` using shared scalar temps
+std::string EmitIluAssign(uint32_t op, const std::string& c) {
     switch (op) {
-        case 1: return c;
-        case 2: return "ilu_rcp(" + c + ".x)";
-        case 3: return "ilu_rcc(" + c + ".x)";
-        case 4: return "ilu_rsq(" + c + ".x)";
-        case 5: return "ilu_exp(" + c + ".x)";
-        case 6: return "ilu_log(" + c + ".x)";
-        case 7: return "ilu_lit(" + c + ")";
-        default: return "(float4)0";
+        case 1: return "    ir = " + c + ";\n";
+        case 2:
+            return "    ilu_t = (" + c + ").x; ilu_m = clamp(abs(ilu_t), 5.42101e-20, 1.84467e+19);\n"
+                   "    ir = (1.0 / (ilu_t < 0.0 ? -ilu_m : ilu_m)).xxxx;\n";
+        case 3:
+            return "    ilu_t = (" + c + ").x; ilu_m = clamp(abs(ilu_t), 5.42101e-20, 1.84467e+19);\n"
+                   "    ir = ((ilu_t < 0.0 ? -1.0 : 1.0) * clamp(1.0 / ilu_m, 5.42101e-20, 1.84467e+19)).xxxx;\n";
+        case 4:
+            return "    ir = rsqrt(max(abs((" + c + ").x), 5.42101e-20)).xxxx;\n";
+        case 5:
+            return "    ilu_t = (" + c + ").x; ilu_e = floor(ilu_t);\n"
+                   "    ir = float4(exp2(ilu_e), ilu_t - ilu_e, exp2(ilu_t), 1.0);\n";
+        case 6:
+            return "    ilu_m = max(abs((" + c + ").x), 5.42101e-20); ilu_t = log2(ilu_m); ilu_e = floor(ilu_t);\n"
+                   "    ir = float4(ilu_e, ilu_m / exp2(ilu_e), ilu_t, 1.0);\n";
+        case 7:
+            return "    ilu_t = max((" + c + ").x, 0.0);\n"
+                   "    ilu_m = exp2(clamp((" + c + ").w, -127.99609375, 127.99609375) * log2(max((" + c + ").y, 1e-20)));\n"
+                   "    ir = float4(1.0, ilu_t, ilu_t > 0.0 ? ilu_m : 0.0, 1.0);\n";
+        default: return "    ir = (float4)0;\n";
     }
 }
 
@@ -223,7 +204,8 @@ std::string VsInputs(uint16_t regs, uint64_t decode) {
 const char* kVsEpilogue = R"(
     VOut o;
     precise float4 p = oPos;
-    p.w = magclamp(p.w);
+    float pw_m = clamp(abs(p.w), 5.42101e-20, 1.84467e+19);
+    p.w = p.w < 0.0 ? -pw_m : pw_m;
     precise float4 q;
     // full screen passes drawn half a pixel up-left for the console's integer pixel centers stop half a pixel short
     // of the far edges on D3D12's, which upscaled leaves the last host columns and rows undrawn
@@ -246,16 +228,23 @@ const char* kVsEpilogue = R"(
     o.tc3 = oT3;
     o.fogray = float3((p.x * 2 / surf.x - 1) * p.w, (1 - p.y * 2 / surf.y) * p.w, p.w);
     o.fogcoeff = fogcoeff;
-    o.fogamt = saturate(fogfactor(oFog.x));
+    float fog_d = oFog.x;
+    float fog_f = 1.0;
+    if (fogp.w == 4.0) fog_f = fog_d;
+    else if (fogp.w == 3.0) fog_f = (fogp.y - fog_d) / (fogp.y - fogp.x);
+    else if (fogp.w == 1.0) fog_f = exp(-fog_d * fogp.z);
+    else if (fogp.w == 2.0) fog_f = exp(-(fog_d * fogp.z) * (fog_d * fogp.z));
+    o.fogamt = saturate(fog_f);
     return o;
 }
 )";
 
 const char* kVsPrologue = R"(
     int a0 = 0;
-    // precise: EQUAL depth passes need bit exact positions
-    precise float4 R0 = 0, R1 = 0, R2 = 0, R3 = 0, R4 = 0, R5 = 0, R6 = 0, R7 = 0, R8 = 0, R9 = 0, R10 = 0, R11 = 0;
+    float4 R0 = 0, R1 = 0, R2 = 0, R3 = 0, R4 = 0, R5 = 0, R6 = 0, R7 = 0, R8 = 0, R9 = 0, R10 = 0, R11 = 0;
     precise float4 oPos = 0;
+    float4 mr = 0, ir = 0;
+    float ilu_t = 0.0, ilu_m = 0.0, ilu_e = 0.0;
     float4 oD0 = float4(0, 0, 0, 1), oD1 = float4(0, 0, 0, 1), oB0 = float4(0, 0, 0, 1), oB1 = float4(0, 0, 0, 1), oFog = float4(1, 0, 0, 0), oPts = 1;
     float4 oT0 = float4(0, 0, 0, 1), oT1 = float4(0, 0, 0, 1), oT2 = float4(0, 0, 0, 1), oT3 = float4(0, 0, 0, 1);
     float3 fogcoeff = float3(0, 0, 0);
@@ -410,13 +399,13 @@ std::string TexFetch(const PixelKey& k, int i) {
         return F("float dp%d%s = dot(tc%d.xyz, %s);\n", n, coord == n ? "" : "n", coord, DotInput(map, src).c_str());
     };
     auto tex2d = [&](const std::string& uv) {
-        if (t.flags & kTexWide) return F("spreadtap(tex%d, smp%d, %s, spread[%d], %s)", i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
+        if (t.flags & kTexWide) return F("spreadtap%d(%s, spread[%d], %s)", i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
         uint32_t bmask = ((t.flags & kTexBorderU) ? 1u : 0u) | ((t.flags & kTexBorderV) ? 2u : 0u);
         if (bmask) {
             const char* bc = (t.flags & kTexBorderWhite) ? "float4(1,1,1,1)"
                            : (t.flags & kTexBorderAlpha) ? "float4(0,0,0,1)"
                                                          : "float4(0,0,0,0)";
-            return F("border2d(tex%d, smp%d, %s, %uu, %s)", i, i, uv.c_str(), bmask, bc);
+            return F("border2d%d(%s, %uu, %s)", i, uv.c_str(), bmask, bc);
         }
         return F("tex%d.Sample(smp%d, %s)", i, i, uv.c_str());
     };
@@ -439,7 +428,7 @@ std::string TexFetch(const PixelKey& k, int i) {
     auto depth = [&](const std::string& ref) {
         std::string uv = TexUv(t, i, F("%s.xy / %s.w", q, q));
         std::string rest = F(", %s, %d, i.pos.xy, texsize[%d].xy)", ref.c_str(), t.shadow, i);
-        return put(F("shadow(tex%d, smp%d, ", i, i) + uv + rest);
+        return put(F("shadow%d(", i) + uv + rest);
     };
     std::string s;
     switch (mode) {
@@ -489,23 +478,6 @@ const char* kPsSbyte = R"(
 // unorm to byte b, less lo under 128 or hi from 128, over d
 float3 sbyte(float3 u, float lo, float hi, float d) { float3 b = u * 255; return (b - (b >= 128 ? hi : lo)) / d; }
 )";
-const char* kPsTail = R"(float4 border2d(Texture2D t, SamplerState s, float2 uv, uint mask, float4 bc) {
-    float4 v = t.Sample(s, uv);
-    bool oob = (((mask & 1u) != 0u) && (uv.x < 0.0 || uv.x > 1.0)) ||
-               (((mask & 2u) != 0u) && (uv.y < 0.0 || uv.y > 1.0));
-    return oob ? bc : v;
-}
-float4 spreadtap(Texture2D t, SamplerState s, float2 uv, float4 w, float m) {
-    float4 c = 0;
-    int n = (int)w.z;
-    for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) {
-            float4 v = t.SampleLevel(s, uv + w.xy * (float2(x, y) - (n - 1) * 0.5), 0);
-            c += float4(saturate(v.rgb * m), v.a);
-        }
-    return c / (n * n);
-}
-)";
 const char* kPsAlphaTest = R"(void alphatest(float a) {
     int f = (int)misc.y;
     int v = (int)round(a * 255), r = (int)misc.x;
@@ -514,9 +486,46 @@ const char* kPsAlphaTest = R"(void alphatest(float a) {
 }
 )";
 
+// Emit per-stage texture/sampler helpers that reference descriptor globals directly
+// (glslang -Od lowers opaque Texture2D/SamplerState function arguments to Function storage,
+// violating Vulkan VUID 06924 and tripping Mali-G57 r32p1).
+std::string StagePsHelpers(const TexInfo& t, int i) {
+    std::string out;
+    if (t.shadow) {
+        out += F("float4 shadow%d(float2 uv, float z, int fmt, float2 px, float2 size) {\n"
+                 "    float mx = fmt == 2 ? 65535.0 : 16777215.0;\n"
+                 "    return tex%d.SampleCmpLevelZero(smp%d, uv, clamp(z, 0, mx) / mx).xxxx;\n"
+                 "}\n",
+                 i, i, i);
+    } else if (t.kind == kTex2D) {
+        if (t.flags & kTexWide) {
+            out += F("float4 spreadtap%d(float2 uv, float4 w, float m) {\n"
+                     "    float4 c = 0;\n"
+                     "    int n = (int)w.z;\n"
+                     "    for (int y = 0; y < n; y++)\n"
+                     "        for (int x = 0; x < n; x++) {\n"
+                     "            float4 v = tex%d.SampleLevel(smp%d, uv + w.xy * (float2(x, y) - (n - 1) * 0.5), 0);\n"
+                     "            c += float4(saturate(v.rgb * m), v.a);\n"
+                     "        }\n"
+                     "    return c / (n * n);\n"
+                     "}\n",
+                     i, i, i);
+        }
+        if (t.flags & (kTexBorderU | kTexBorderV)) {
+            out += F("float4 border2d%d(float2 uv, uint mask, float4 bc) {\n"
+                     "    float4 v = tex%d.Sample(smp%d, uv);\n"
+                     "    bool oob = (((mask & 1u) != 0u) && (uv.x < 0.0 || uv.x > 1.0)) ||\n"
+                     "               (((mask & 2u) != 0u) && (uv.y < 0.0 || uv.y > 1.0));\n"
+                     "    return oob ? bc : v;\n"
+                     "}\n",
+                     i, i, i);
+        }
+    }
+    return out;
+}
+
 std::string PsHelpers(bool with_alpha_test) {
-    return with_alpha_test ? (kPsSbyte + Hooks().Shadow() + kPsTail + kPsAlphaTest)
-                           : (kPsSbyte + Hooks().Shadow() + kPsTail);
+    return with_alpha_test ? (std::string(kPsSbyte) + kPsAlphaTest) : std::string(kPsSbyte);
 }
 
 // fixed function texture stage arguments, D3DTA
@@ -767,7 +776,6 @@ std::string PcVsDst(uint32_t tok, uint32_t& wmask, bool& is_addr) {
 
 std::string PcVsHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode) {
     std::string s = Common();
-    s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
 
@@ -824,7 +832,7 @@ std::string PcVsHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t 
             case 13: rhs = "float4(" + a + " >= " + b + ")"; break;  // sge
             case 14: case 38: rhs = "exp2((" + a + ").x).xxxx"; break;  // exp / expp
             case 15: case 39: rhs = "log2(max(abs((" + a + ").x), 1e-10)).xxxx"; break;  // log / logp
-            case 16: rhs = "ilu_lit(" + a + ")"; break;  // lit
+            case 16: rhs = "float4(1.0, max((" + a + ").x, 0.0), ((" + a + ").x > 0.0 ? exp2(clamp((" + a + ").w, -127.99609375, 127.99609375) * log2(max((" + a + ").y, 1e-20))) : 0.0), 1.0)"; break;  // lit
             case 17: rhs = "float4(1, (" + a + ").y * (" + b + ").y, (" + a + ").z, (" + b + ").w)"; break;  // dst
             case 19: rhs = "frac(" + a + ")"; break;  // frc
             case 20: case 21: case 22: case 23: case 24: {  // m4x4, m4x3, m3x4, m3x3, m3x2
@@ -868,7 +876,13 @@ std::string PcVsHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t 
     o.tc3 = oT3;
     o.fogray = float3(0, 0, 0);
     o.fogcoeff = float3(0, 0, 0);
-    o.fogamt = saturate(fogp.w == 4 ? oFog.x : fogfactor(abs(q.w)));
+    float fog_d = fogp.w == 4.0 ? oFog.x : abs(q.w);
+    float fog_f = 1.0;
+    if (fogp.w == 4.0) fog_f = fog_d;
+    else if (fogp.w == 3.0) fog_f = (fogp.y - fog_d) / (fogp.y - fogp.x);
+    else if (fogp.w == 1.0) fog_f = exp(-fog_d * fogp.z);
+    else if (fogp.w == 2.0) fog_f = exp(-(fog_d * fogp.z) * (fog_d * fogp.z));
+    o.fogamt = saturate(fog_f);
     return o;
 }
 )";
@@ -943,6 +957,7 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog, ui
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
         s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, t.shadow ? "SamplerComparisonState" : "SamplerState", i, i);
     }
+    for (int i = 0; i < 4; i++) s += StagePsHelpers(k.tex[i], i);
     s += "float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n";
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
     s += "    min16float4 v0 = (min16float4)i.d0, v1 = (min16float4)i.d1;\n";
@@ -964,7 +979,7 @@ std::string PcPixelHlsl(const PixelKey& k, const std::vector<uint32_t>& prog, ui
                 const char* bc = (t.flags & kTexBorderWhite) ? "float4(1,1,1,1)"
                                : (t.flags & kTexBorderAlpha) ? "float4(0,0,0,1)"
                                                              : "float4(0,0,0,0)";
-                return F("(min16float4)border2d(tex%d, smp%d, %s, %uu, %s)", st, st, uv2.c_str(), bmask, bc);
+                return F("(min16float4)border2d%d(%s, %uu, %s)", st, uv2.c_str(), bmask, bc);
             }
             return F("(min16float4)tex%d.Sample(smp%d, %s)", st, st, uv2.c_str());
         }
@@ -1161,7 +1176,6 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         return PcVsHlsl(prog, regs, decode);
     }
     std::string s = Common();
-    s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
     uint32_t fog_const = 0;
@@ -1170,21 +1184,22 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         Tok k{&prog[n]};
         uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
         if (mac || ilu) {
-            std::string a = Src(k, 0, regs), b = Src(k, 1, regs), c = Src(k, 2, regs);
-            s += "    {\n";
-            if (mac) s += "        precise float4 mr = " + MacExpr(mac, a, b, c) + ";\n";
-            if (ilu) s += "        precise float4 ir = " + IluExpr(ilu, c) + ";\n";
+            std::string a = mac ? Src(k, 0, regs) : std::string();
+            std::string b = (mac >= 2 && mac != 3 && mac != 13) ? Src(k, 1, regs) : std::string();
+            std::string c = (ilu || mac == 3 || mac == 4) ? Src(k, 2, regs) : std::string();
+            if (mac) s += "    mr = " + MacExpr(mac, a, b, c) + ";\n";
+            if (ilu) s += EmitIluAssign(ilu, c);
             uint32_t r = k.f(3, 20, 4), omask = k.f(3, 12, 4);
             if (mac == 13) {
-                s += "        a0 = mac_arl(mr.x);\n";
+                s += "    a0 = clamp((int)floor(mr.x + 1e-3), -256, 192);\n";
             } else if (mac) {
                 uint32_t m = k.f(3, 24, 4);
                 if (ilu && r == 1) m = 0;
-                if (m && r <= 12) s += F("        %s.%s = mr.%s;\n", RegDest(r).c_str(), kMask[m], kMask[m]);
+                if (m && r <= 12) s += F("    %s.%s = mr.%s;\n", RegDest(r).c_str(), kMask[m], kMask[m]);
             }
             if (ilu) {
-                uint32_t m = k.f(3, 16, 4), ir = mac ? 1 : r;
-                if (m && ir <= 12) s += F("        %s.%s = ir.%s;\n", RegDest(ir).c_str(), kMask[m], kMask[m]);
+                uint32_t m = k.f(3, 16, 4), idst = mac ? 1 : r;
+                if (m && idst <= 12) s += F("    %s.%s = ir.%s;\n", RegDest(idst).c_str(), kMask[m], kMask[m]);
             }
             bool use_ilu = k.f(3, 2, 1) == 1;
             if (omask && k.f(3, 11, 1) && ((use_ilu && ilu) || (!use_ilu && mac && mac != 13))) {
@@ -1204,10 +1219,9 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
                         }
                     }
                     const char* msk = o == 5 ? kLanes[std::popcount(omask)] : kMask[omask];
-                    s += F("        %s.%s = %s.%s;\n", kOut[o], msk, src, msk);
+                    s += F("    %s.%s = %s.%s;\n", kOut[o], msk, src, msk);
                 }
             }
-            s += "    }\n";
         }
         if (k.f(3, 0, 1)) break;  // last instruction
     }
@@ -1248,7 +1262,6 @@ FixedKey MakeFixedKey(const State& s) {
 // D3D's fixed function vertex pipeline: transform, lighting in view space, texture coordinate generation and transforms
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& f) {
     std::string s = Common();
-    s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
     auto v = [&](int r, const char* def) { return (regs >> r) & 1 ? F("i.v%d", r) : std::string(def); };
@@ -1345,7 +1358,13 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.tc3 = oT3;
     o.fogray = float3(0, 0, 0);
     o.fogcoeff = float3(0, 0, 0);
-    o.fogamt = saturate(fogp.w == 4 ? oFog.x : fogfactor(abs(cp.z)));
+    float fog_d = fogp.w == 4.0 ? oFog.x : abs(cp.z);
+    float fog_f = 1.0;
+    if (fogp.w == 4.0) fog_f = fog_d;
+    else if (fogp.w == 3.0) fog_f = (fogp.y - fog_d) / (fogp.y - fogp.x);
+    else if (fogp.w == 1.0) fog_f = exp(-fog_d * fogp.z);
+    else if (fogp.w == 2.0) fog_f = exp(-(fog_d * fogp.z) * (fog_d * fogp.z));
+    o.fogamt = saturate(fog_f);
     return o;
 }
 )";
@@ -1371,6 +1390,7 @@ std::string PixelHlsl(const PixelKey& k) {
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
         s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, t.shadow ? "SamplerComparisonState" : "SamplerState", i, i);
     }
+    for (int i = 0; i < 4; i++) s += StagePsHelpers(k.tex[i], i);
     s += F("float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n");
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
     s += k.two_sided ? "    min16float4 v0 = (min16float4)(front ? i.d0 : i.b0), v1 = (min16float4)(front ? i.d1 : i.b1);\n"
@@ -1446,15 +1466,15 @@ std::string PixelHlsl(const PixelKey& k) {
             std::string uv = TexUv(t, i, raw_uv);
             std::string cube;
             if (t.shadow)
-                body += F("min16float4 t%d = (min16float4)shadow(tex%d, smp%d, ", i, i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
+                body += F("min16float4 t%d = (min16float4)shadow%d(", i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
                         F(", tc%d.z / tc%d.w, %d, i.pos.xy, texsize[%d].xy);\n", i, i, t.shadow, i);
             else if (t.kind == kTex2D && (t.flags & kTexWide))
-                body += F("min16float4 t%d = (min16float4)spreadtap(tex%d, smp%d, %s, spread[%d], %s);\n", i, i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
+                body += F("min16float4 t%d = (min16float4)spreadtap%d(%s, spread[%d], %s);\n", i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
             else if (t.kind == kTex2D && bmask) {
                 const char* bc = (t.flags & kTexBorderWhite) ? "float4(1,1,1,1)"
                                : (t.flags & kTexBorderAlpha) ? "float4(0,0,0,1)"
                                                              : "float4(0,0,0,0)";
-                body += F("min16float4 t%d = (min16float4)border2d(tex%d, smp%d, %s, %uu, %s);\n", i, i, i, uv.c_str(), bmask, bc);
+                body += F("min16float4 t%d = (min16float4)border2d%d(%s, %uu, %s);\n", i, i, uv.c_str(), bmask, bc);
             }
             else if (t.kind == kTex2D) body += F("min16float4 t%d = (min16float4)tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("min16float4 t%d = (min16float4)(%s);\n", i, cube.c_str());

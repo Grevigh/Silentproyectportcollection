@@ -12,10 +12,8 @@ public final class SettingsStore {
         return "shcollection_settings_" + ProjectStorage.getActiveGame();
     }
 
-    // Older builds saved the old false default with every unrelated settings change.
-    // Start SH2 diagnostics enabled once on upgrade, then respect the user's choice.
     private static String verboseKey() {
-        return ProjectStorage.GAME_SH2.equals(ProjectStorage.getActiveGame()) ? "sh2GpuVerbose" : "verboseLog";
+        return "verboseLog";
     }
 
     public static final int PRESET_LOW_END = 0;   // 75% scale, 30fps Full Speed, Auto Skip ON
@@ -71,7 +69,7 @@ public final class SettingsStore {
     // System, Cheats & Logs
     public int consoleLanguage = 1;     // 1=EN, 2=JA, 3=DE, 4=FR, 5=ES, 6=IT
     public boolean showFpsHud = true;
-    public boolean verboseLog = ProjectStorage.GAME_SH2.equals(ProjectStorage.getActiveGame());
+    public boolean verboseLog = false;
     public boolean unlimitedHealth = false;
     public boolean unlimitedMana = false;
 

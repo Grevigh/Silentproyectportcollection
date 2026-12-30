@@ -1606,7 +1606,25 @@ void ReadGuestPoint(uint32_t points, uint32_t i, int32_t& x, int32_t& y) {
 }
 uint32_t ScaleUnsigned(int32_t v, float sc) { return uint32_t(uint32_t(v) * sc); }
 
-uint64_t TargetMapKey(uint32_t data, bool depth) { return uint64_t(data) << 1 | (depth ? 1 : 0); }
+bool NeedsMali11Compat(const VkPhysicalDeviceProperties& p, uint32_t driver, br::gpu_profile::Kind kind) {
+    return kind == br::gpu_profile::Kind::MaliLegacy && p.vendorID == 0x13B5 &&
+           (!driver || driver == VK_DRIVER_ID_ARM_PROPRIETARY) &&
+           p.apiVersion >= VK_API_VERSION_1_1 && p.apiVersion < VK_API_VERSION_1_2 &&
+           p.driverVersion == 0x08001000 && br::gpu_profile::ContainsCI(p.deviceName, "Mali-G57");
+}
+
+bool IsPackedVideo(uint32_t format) { return format == 0x24 || format == 0x25; }
+
+bool TextureModeSamples(uint32_t mode) {
+    return mode && mode != 4u && mode != 5u && mode != 0xAu && mode != 0x11u;
+}
+
+uint64_t ColorTargetKey(uint32_t data) { return uint64_t(data) << 1; }
+
+uint64_t TargetMapKey(uint32_t data, bool depth, uint32_t w, uint32_t h) {
+    if (!depth) return ColorTargetKey(data);
+    return ColorTargetKey(data) | 1ull | (uint64_t(std::max(w, 1u) - 1u) << 33) | (uint64_t(std::max(h, 1u) - 1u) << 48);
+}
 
 // ---- layouts: the stages and accesses an image's layout stands for
 
@@ -1864,6 +1882,8 @@ private:
     bool bc_ = false;
     bool etc2_ok_ = false;
     bool r5g6b5_ok_ = false;
+    bool mali11_compat_ = false;
+    std::array<bool, 256> supported_formats_{};
     br::gpu_profile::Profile profile_{};
     VkFormat depth_fmt_ = VK_FORMAT_D24_UNORM_S8_UINT;
     bool depth_linear_ = false;
@@ -2307,6 +2327,7 @@ bool VulkanBackend::PickDevice() {
             VkPhysicalDeviceFeatures available{};
             vkGetPhysicalDeviceFeatures(pd, &available);
             profile_ = br::gpu_profile::Classify(p.vendorID, driver_id, p.deviceName, available.textureCompressionBC);
+            mali11_compat_ = NeedsMali11Compat(p, driver_id, profile_.kind);
             // Keep 1.1 on render passes and fences. On 1.2 prefer the core
             // render-pass path for stock mobile drivers; Mesa can use KHR.
             using br::gpu_profile::Kind;
@@ -2456,11 +2477,26 @@ bool VulkanBackend::CreateDevice() {
                               : etc2_ok_ ? "HW ETC2/EAC transcoded"
                               : r5g6b5_ok_ ? "CPU decoded (opaque DXT1->R5G6B5)"
                               : "CPU decoded (BGRA8)";
-    LOGR("vulkan: profile=%s, API=%u.%u, rendering=%s, sync=%s, depth=%s, BC=%s, dyn13=%d, store_none=%d, robust=%d",
+    supported_formats_.fill(false);
+    for (uint32_t dxgi : {uint32_t(DXGI_FORMAT_R32G32B32A32_FLOAT), uint32_t(DXGI_FORMAT_R32G32B32_FLOAT),
+                          uint32_t(DXGI_FORMAT_R32G32_FLOAT), uint32_t(DXGI_FORMAT_R32_FLOAT),
+                          uint32_t(DXGI_FORMAT_R32_UINT), uint32_t(DXGI_FORMAT_R16G16B16A16_SNORM),
+                          uint32_t(DXGI_FORMAT_R16G16B16A16_SINT), uint32_t(DXGI_FORMAT_R16G16_SNORM),
+                          uint32_t(DXGI_FORMAT_R16G16_SINT), uint32_t(DXGI_FORMAT_R16_SNORM),
+                          uint32_t(DXGI_FORMAT_R16_SINT), uint32_t(DXGI_FORMAT_R8G8B8A8_UNORM),
+                          uint32_t(DXGI_FORMAT_R8G8_UNORM), uint32_t(DXGI_FORMAT_R8_UNORM),
+                          uint32_t(DXGI_FORMAT_B8G8R8A8_UNORM)}) {
+        VkFormatProperties vfp{};
+        vkGetPhysicalDeviceFormatProperties(pd_, VertexFormat(dxgi), &vfp);
+        if (dxgi < supported_formats_.size())
+            supported_formats_[dxgi] = (vfp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
+    }
+    LOGR("vulkan: profile=%s, API=%u.%u, rendering=%s, sync=%s, depth=%s, BC=%s, dyn13=%d, store_none=%d, robust=%d, compat=%s",
          profile_.name, VK_API_VERSION_MAJOR(api_), VK_API_VERSION_MINOR(api_), dynamic_ ? "dynamic" : "passes",
          timeline_ok_ ? "timeline" : "fences", depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" :
          depth_fmt_ == VK_FORMAT_D32_SFLOAT_S8_UINT ? "D32S8" : "D16S8",
-         bc_mode, int(dyn_state13_), int(store_op_none_), int(feats_.robustBufferAccess));
+         bc_mode, int(dyn_state13_), int(store_op_none_), int(feats_.robustBufferAccess),
+         mali11_compat_ ? "mali-g57-vk11" : "default");
     return true;
 }
 
@@ -3077,7 +3113,8 @@ void VulkanBackend::Submit(bool wait, bool present) {
 }
 
 void VulkanBackend::Transition(Image& im, VkImageLayout to, bool discard) {
-    if (im.layout == to && !discard) return;
+    const bool repeat_write = (im.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (im.layout == to && !discard && !repeat_write) return;
     EndRender();
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     VkPipelineStageFlags src, dst;
@@ -3845,7 +3882,7 @@ Target* VulkanBackend::FindTarget(const Surface& s, bool depth) {
     if (!s.header) return nullptr;
     uint32_t data = mem::VirtualFromPhysical(s.data), gw, gh;
     SurfaceSize(s, gw, gh);
-    auto it = targets_.find(TargetMapKey(data, depth));
+    auto it = targets_.find(TargetMapKey(data, depth, gw, gh));
     if (it == targets_.end() || it->second.gw != gw || it->second.gh != gh) return nullptr;
     return &it->second;
 }
@@ -3863,7 +3900,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     if (!s.header) return nullptr;
     uint32_t data = mem::VirtualFromPhysical(s.data), gw, gh;
     SurfaceSize(s, gw, gh);
-    uint64_t key = TargetMapKey(data, depth);
+    uint64_t key = TargetMapKey(data, depth, gw, gh);
     auto it = targets_.find(key);
     if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) return &it->second;
     if (it != targets_.end()) ReleaseTarget(it);
@@ -3891,9 +3928,11 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
         vkCmdClearColorImage(Cb(), t.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &r);
     }
     t.data = data;
-    t.bytes = depth ? gw * gh * 4 : GuestPitch(gw) * gh;
-    t.epoch = DirtyEpoch(data);
-    t.sig = MemSig(data, t.bytes);
+    if (!depth) {
+        t.bytes = GuestPitch(gw) * gh;
+        t.epoch = DirtyEpoch(data);
+        t.sig = MemSig(data, t.bytes);
+    }
     Target& ref = targets_[key];
     ref = std::move(t);
     target_bloom_ |= TargetBloomBit(key);
@@ -4017,11 +4056,22 @@ Image* VulkanBackend::Feedback(Target& t) {
 // a depth buffer drawn as colour into another depth buffer's memory: copied as depth
 bool VulkanBackend::DepthCopy(const State& s) {
     if (!s.rt.header || !s.textures[0]) return false;
-    auto di = targets_.find(TargetMapKey(mem::VirtualFromPhysical(s.rt.data), true));
+    if (s.ps) {
+        if (!s.ps->pc_bytecode.empty()) return false;
+        if (!TextureModeSamples(s.rs[kRsPsTextureModes] & 0x1Fu)) return false;
+    } else if (s.tss[0][kTssColorOp] <= 1u) {
+        return false;
+    }
+    uint32_t dst_w = 0, dst_h = 0;
+    SurfaceSize(s.rt, dst_w, dst_h);
+    auto di = targets_.find(TargetMapKey(mem::VirtualFromPhysical(s.rt.data), true, dst_w, dst_h));
     if (di == targets_.end()) return false;
     TextureDesc d;
-    if (!Describe(s.textures[0], d) || Format(d.format).depth || d.cube || d.depth != 1) return false;
-    auto si = targets_.find(TargetMapKey(d.data, true));
+    if (!Describe(s.textures[0], d) || Format(d.format).depth || IsPackedVideo(d.format) || d.cube || d.depth != 1) return false;
+#ifdef SH_GAME_SH4
+    if (s.xmv_texture_data && d.data == s.xmv_texture_data) return false;
+#endif
+    auto si = targets_.find(TargetMapKey(d.data, true, d.width, d.height));
     if (si == targets_.end() || di == si) return false;
     Target& dst = di->second;
     Target& src = si->second;
@@ -4224,10 +4274,12 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
     // Use the frame's pre-pass upload_cb whenever this texture has not yet been sampled or uploaded
     // in the current frame: avoids calling EndRender() mid-frame and prevents Mali/Adreno TBDR tile flushes!
     const uint64_t cur_frame = presents_ + 1;
-    const bool use_upload_cb = (tx.sampled_frame != cur_frame && tx.upload_frame != cur_frame);
+    const bool inline_video = mali11_compat_ && IsPackedVideo(d.format);
+    const bool use_upload_cb = !inline_video && (tx.sampled_frame != cur_frame && tx.upload_frame != cur_frame);
     VkCommandBuffer cmd = Cb();
     auto barrier_on = [&](VkCommandBuffer c, Image& im, VkImageLayout to) {
-        if (im.layout == to) return;
+        const bool repeat_write = (im.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (im.layout == to && !repeat_write) return;
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         VkPipelineStageFlags src, dst;
         LayoutMasks(im.layout, src, b.srcAccessMask);
@@ -4360,7 +4412,8 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     TexInfo& info = stages.info[stage];
     StagePalette palette;
     ReadStagePalette(s, stage, d, palette);
-    const uint64_t key = uint64_t(palette.va) << 32 | d.data;
+    const uint32_t slot = (mali11_compat_ && IsPackedVideo(d.format)) ? (1u + uint32_t(frame_ % kFrames)) : palette.va;
+    const uint64_t key = uint64_t(slot) << 32 | d.data;
     auto& tf = tex_fast_[((key >> 5) ^ (key >> 19)) & 63u];
     Tex* tp = (tf.t && tf.key == key) ? tf.t : nullptr;
     if (!tp) {
@@ -4475,17 +4528,21 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
 #else
     info.rect = d.linear;
 #endif
-    const uint64_t tkey = TargetMapKey(d.data, fi.depth);
+    const uint64_t tkey = TargetMapKey(d.data, fi.depth, d.width, d.height);
     const uint64_t tbit = TargetBloomBit(tkey);
-    auto tit = ((target_bloom_ & tbit) == tbit) ? targets_.find(tkey) : targets_.end();
+    bool is_xmv = false;
+#ifdef SH_GAME_SH4
+    is_xmv = (s.xmv_texture_data && d.data == s.xmv_texture_data);
+#endif
+    auto tit = (!is_xmv && (target_bloom_ & tbit) == tbit) ? targets_.find(tkey) : targets_.end();
     if (tit != targets_.end()) {
         // YUY2/UYVY (0x24/0x25) and 8-bit formats cannot be NV2A color render targets; if a freed render
         // target's contiguous address was reused for a Sofdec FMV YUY2 texture, evict the stale Target so
         // UploadTarget/LatchCpuChanges never misinterprets 16bpp YUY2 as 32bpp BGRA8 (green/magenta 2x2 bug).
-        bool non_rt_fmt = (d.format == 0x24 || d.format == 0x25 || d.format == 0x0B || d.format == 0x00 ||
+        bool non_rt_fmt = (IsPackedVideo(d.format) || d.format == 0x0B || d.format == 0x00 ||
                            d.format == 0x13 || d.format == 0x19 || d.format == 0x1F);
         if (non_rt_fmt) {
-            ReleaseTarget(tit);
+            if (&tit->second != draw_rt_) ReleaseTarget(tit);
         } else if (!d.cube && d.depth == 1 && !fi.compressed) {
             return BindTargetTexture(s, stage, d, tit->second, true, stages);
         }
@@ -4582,7 +4639,13 @@ void VulkanBackend::BuildPipelineKey(const State& s, const Assembled& a, const D
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (DepthCopy(s)) return;
     Assembled& a = asm_;
-    if (!Assemble(s, prim, start, count, indices, a)) return;
+    if (!Assemble(s, prim, start, count, indices, a, &supported_formats_)) return;
+    if (mali11_compat_ && a.index_count && a.base_vertex < 0) {
+        // Arm Mali-G57 r32p1 Vulkan 1.1 can fault on negative vkCmdDrawIndexed vertexOffset;
+        // rebase only those draws to local 0-based indices while keeping GPU vertex shading.
+        static const std::array<bool, 256> kForceConvert{};
+        if (!Assemble(s, prim, start, count, indices, a, &kForceConvert)) return;
+    }
 
     // the targets, CPU writes to them first
     Target* rt = EnsureTarget(s.rt, false);
@@ -5156,7 +5219,7 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
 // ---- read-backs
 
 void VulkanBackend::Sync(uint32_t data, uint32_t) {
-    auto it = targets_.find(TargetMapKey(data, false));
+    auto it = targets_.find(ColorTargetKey(data));
     if (it == targets_.end() || !it->second.drawn) return;
     Target& t = it->second;
     Image down;
@@ -5202,7 +5265,7 @@ bool VulkanBackend::DeliverLate(uint32_t data) {
 }
 
 void VulkanBackend::RecordLate(uint32_t data) {
-    auto it = targets_.find(TargetMapKey(data, false));
+    auto it = targets_.find(ColorTargetKey(data));
     if (it == targets_.end()) return;
     Target& t = it->second;
     t.sig = MemSig(t.data, t.bytes);

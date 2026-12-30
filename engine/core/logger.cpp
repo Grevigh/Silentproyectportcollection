@@ -723,7 +723,7 @@ std::string ExportDiagnosticSnapshot() {
     std::ifstream session(ActiveLogPath());
     std::deque<std::string> probes;
     for (std::string line; std::getline(session, line); ) {
-        if (line.find("GPU: ") != std::string::npos || line.find("vulkan: Xbox standalone") != std::string::npos)
+        if (line.find("GPU: ") != std::string::npos || line.find("vulkan: profile=") != std::string::npos)
             out << line << '\n';
         if (line.find("gpu-probe:") != std::string::npos) {
             if (probes.size() == 12) probes.pop_front();

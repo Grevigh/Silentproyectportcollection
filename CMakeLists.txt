@@ -97,17 +97,7 @@ set(COMMON_ENGINE_SOURCES
     ${REPO}/engine/entry/main.cpp
 )
 
-# Xbox uses the standalone renderer. The PC bridge needs the Collection
-# renderer and SM1.x translator; select exactly one set per shared library.
 function(add_sh_recomp_target TARGET_NAME GAME_MACRO CONFIG_TOML GEN_DIR)
-    list(REMOVE_ITEM SDK_RUNTIME_SOURCES ${SDK}/runtime/gpu/shaders.cpp)
-    list(REMOVE_ITEM COMMON_ENGINE_SOURCES
-        ${REPO}/engine/video/gpu_queue.cpp
-        ${REPO}/engine/video/vk_backend.cpp)
-    list(APPEND COMMON_ENGINE_SOURCES
-        ${REPO}/engine/video/xbox/gpu_queue.cpp
-        ${REPO}/engine/video/xbox/shaders.cpp
-        ${REPO}/engine/video/xbox/vk_backend.cpp)
     set(EXTRA_SOURCES ${ARGN})
     if(NOT EXISTS "${GEN_DIR}/x86_func_mapping.cpp")
         message(FATAL_ERROR "Missing recompiled code in ${GEN_DIR}. Run xbe_recomp ${CONFIG_TOML} --xdk sdk/xdk first.")
@@ -128,17 +118,6 @@ function(add_sh_recomp_target TARGET_NAME GAME_MACRO CONFIG_TOML GEN_DIR)
         ${EXTRA_SOURCES}
         ${RECOMP_SOURCES}
     )
-
-    # Each Xbox title owns its own CPU vertex programs. Older generated
-    # trees without them can still use the interpreter in Gradle builds.
-    set(VERTEX_AOT "${GEN_DIR}/nv2a_aot.cpp")
-    if(EXISTS "${VERTEX_AOT}")
-        target_sources(${TARGET_NAME} PRIVATE "${VERTEX_AOT}")
-        target_compile_definitions(${TARGET_NAME} PRIVATE SHC_VERTEX_AOT=1)
-        # Keep dot and MAD rounding identical in both CPU paths.
-        set_source_files_properties("${VERTEX_AOT}" PROPERTIES
-            COMPILE_OPTIONS "-O3;-ffp-contract=off;-ffunction-sections;-fdata-sections")
-    endif()
 
     target_include_directories(${TARGET_NAME} PRIVATE
         ${REPO}/engine
