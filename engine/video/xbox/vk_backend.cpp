@@ -44,6 +44,34 @@ namespace gpu {
 namespace {
 
 constexpr int kFrames = 3;
+constexpr uint32_t kProbeSide = 5;
+constexpr uint32_t kProbeSamples = kProbeSide * kProbeSide;
+
+struct ProbeRange {
+    unsigned low = 255, high = 0, chroma = 0;
+
+    void Add(const uint8_t* p) {
+        unsigned lo = std::min({p[0], p[1], p[2]});
+        unsigned hi = std::max({p[0], p[1], p[2]});
+        low = std::min(low, lo);
+        high = std::max(high, hi);
+        chroma = std::max(chroma, hi - lo);
+    }
+};
+
+VkOffset3D ProbePoint(uint32_t i, uint32_t w, uint32_t h) {
+    return {int32_t(w * (1 + i % kProbeSide) / (kProbeSide + 1)),
+            int32_t(h * (1 + i / kProbeSide) / (kProbeSide + 1)), 0};
+}
+
+// The two affected phones report this exact Arm driver. Vulkan 1.1 alone
+// is not a reason to penalize other devices, including Mesa on the same GPU.
+bool NeedsMali11Compat(const VkPhysicalDeviceProperties& p, uint32_t driver, br::gpu_profile::Kind kind) {
+    return kind == br::gpu_profile::Kind::MaliLegacy && p.vendorID == 0x13B5 &&
+           (!driver || driver == VK_DRIVER_ID_ARM_PROPRIETARY) &&
+           p.apiVersion >= VK_API_VERSION_1_1 && p.apiVersion < VK_API_VERSION_1_2 &&
+           p.driverVersion == 0x08001000 && br::gpu_profile::ContainsCI(p.deviceName, "Mali-G57");
+}
 
 // A lost VkDevice cannot finish outstanding work. Don't return to a caller
 // that would recycle in-flight resources, copy a readback or present a bad frame.
@@ -586,7 +614,12 @@ public:
             out = {};
             if (!Allocate(uint32_t(type), r.size, out.mem)) return false;
             out.size = r.size;
-            if (host) vkMapMemory(dev_, out.mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&out.map));
+            if (host && linear && vkMapMemory(dev_, out.mem, 0, VK_WHOLE_SIZE, 0,
+                                              reinterpret_cast<void**>(&out.map)) != VK_SUCCESS) {
+                vkFreeMemory(dev_, out.mem, nullptr);
+                out = {};
+                return false;
+            }
             return true;
         }
         for (size_t i = 0; i < blocks_.size(); i++) {
@@ -601,7 +634,11 @@ public:
         b.type = uint32_t(type);
         b.linear = linear;
         if (!Allocate(b.type, kBlock, b.mem)) return false;
-        if (host) vkMapMemory(dev_, b.mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&b.map));
+        if (host && linear && vkMapMemory(dev_, b.mem, 0, VK_WHOLE_SIZE, 0,
+                                          reinterpret_cast<void**>(&b.map)) != VK_SUCCESS) {
+            vkFreeMemory(dev_, b.mem, nullptr);
+            return false;
+        }
         b.free[0] = kBlock;
         blocks_.push_back(std::move(b));
         Carve(blocks_.back(), r, out);
@@ -1582,6 +1619,10 @@ private:
         std::array<SetFastSlot, 128> set_fast{};
         uint64_t view_gen = 0;  // matches view_gen_ while cached sets remain valid across frames
         VkSemaphore acquire = VK_NULL_HANDLE;
+        Buffer probe;
+        uint64_t probe_frame = 0;
+        uint32_t probe_video = 0;
+        ProbeRange probe_source;
         VkQueryPool times = VK_NULL_HANDLE;  // disabled on mobile to avoid BOTTOM_OF_PIPE sync stalls
         bool timed = false;
     };
@@ -1708,6 +1749,7 @@ private:
     bool TryAcquireImage(uint32_t& index);
     void CheckSurfaceTransform();
     void DrawFrame(Target* t, uint32_t index);
+    void ProbeCutscene(Image& image);
     void RenderUi();
     void UploadGammaRamp();
     void ReleaseOldTextures();
@@ -1738,6 +1780,11 @@ private:
     std::vector<const char*> dev_exts_;
     bool bc_ = false;
     br::gpu_profile::Profile profile_{};
+    bool mali11_compat_ = false;
+    uint32_t video_format_ = 0;
+    ProbeRange decoded_video_;
+    uint64_t probe_until_ = 0;
+    uint64_t next_probe_ = 0;
     VkFormat depth_fmt_ = VK_FORMAT_D24_UNORM_S8_UINT;
     bool depth_linear_ = false;
     bool r32f_linear_ = false;
@@ -2016,6 +2063,7 @@ bool VulkanBackend::PickDevice() {
             VkPhysicalDeviceFeatures available{};
             vkGetPhysicalDeviceFeatures(pd, &available);
             profile_ = br::gpu_profile::Classify(p.vendorID, driver_id, p.deviceName, available.textureCompressionBC);
+            mali11_compat_ = NeedsMali11Compat(p, driver_id, profile_.kind);
             // Keep 1.1 on render passes and fences. On 1.2 prefer the core
             // render-pass path for stock mobile drivers; Mesa can use KHR.
             using br::gpu_profile::Kind;
@@ -2119,9 +2167,10 @@ bool VulkanBackend::CreateDevice() {
     depth_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R32_SFLOAT, &fp);
     r32f_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    LOGR("vulkan: Xbox standalone 91c501d, profile=%s, rendering=%s, sync=%s, depth=%d, BC=%s, robust=%d",
+    LOGR("vulkan: Xbox standalone 91c501d, profile=%s, rendering=%s, sync=%s, depth=%d, BC=%s, robust=%d, compat=%s",
          profile_.name, dynamic_ ? "dynamic" : "passes", timeline_ok_ ? "timeline" : "fences",
-         int(depth_fmt_), bc_ ? "native" : "BGRA8", int(feats_.robustBufferAccess));
+         int(depth_fmt_), bc_ ? "native" : "BGRA8", int(feats_.robustBufferAccess),
+         mali11_compat_ ? "mali-g57-vk11" : "default");
     return true;
 }
 
@@ -2624,6 +2673,17 @@ void VulkanBackend::ResetFrame(Frame& f) {
     gpu::g_perf_gpu_wait_ns.fetch_add(
         uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wt0).count()),
         std::memory_order_relaxed);
+    if (f.probe_frame) {
+        // The normal frame fence has completed. Only log aggregate RGB ranges,
+        // never the image or a screenshot, and never wait just for diagnostics.
+        ProbeRange target;
+        for (unsigned i = 0; i < kProbeSamples; ++i) target.Add(f.probe.mem.map + 4 * i);
+        const auto& src = f.probe_source;
+        LOGR("gpu-probe: frame=%llu video=%02X decoded_min=%d decoded_max=%d target_min=%u target_max=%u max_chroma=%u",
+             (unsigned long long)f.probe_frame, f.probe_video, src.low <= src.high ? int(src.low) : -1,
+             src.low <= src.high ? int(src.high) : -1, target.low, target.high, target.chroma);
+        f.probe_frame = 0;
+    }
     if (f.timed) {
         f.timed = false;
         uint64_t t[2];
@@ -2717,7 +2777,9 @@ void VulkanBackend::Submit(bool wait, bool present) {
 }
 
 void VulkanBackend::Transition(Image& im, VkImageLayout to) {
-    if (im.layout == to) return;
+    // A newly cleared target can immediately become the destination of
+    // CopyRects or another clear. Same layout still needs write ordering.
+    if (im.layout == to && to != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
     EndRender();
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     VkPipelineStageFlags src, dst;
@@ -2753,7 +2815,10 @@ void VulkanBackend::PrepareAttachments(Image* color, Image* depth) {
     };
     prepare(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     prepare(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    if (stages) vkCmdPipelineBarrier(Cb(), stages, stages, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, nullptr, 0, nullptr);
+    // On the affected Mali stack synchronize reused targets across the
+    // whole framebuffer instead of relying on region-local ordering.
+    if (stages) vkCmdPipelineBarrier(Cb(), stages, stages, mali11_compat_ ? 0 : VK_DEPENDENCY_BY_REGION_BIT,
+                                     1, &mb, 0, nullptr, 0, nullptr);
 }
 
 void VulkanBackend::BeginRender(Image* color, Image* depth) {
@@ -3361,13 +3426,13 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     bool filterable = stages.fmt[i] != VK_FORMAT_R32_SFLOAT || r32f_linear_;
     sd.minFilter = lin(min) && filterable ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sd.magFilter = lin(mag) && filterable ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    sd.mipmapMode = mip == kTexfLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sd.mipmapMode = filterable && mip == kTexfLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     bool anisotropic = min == kTexfAnisotropic || mag == kTexfAnisotropic;
     uint32_t an = anisotropic ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
     uint32_t aniso = app::Get().aniso;
     bool mipped = mip && stages.levels[i] > 1;
     if (aniso && lin(min) && mipped && !stages.info[i].shadow) an = aniso;
-    if (an > 1 && feats_.samplerAnisotropy) {
+    if (filterable && an > 1 && feats_.samplerAnisotropy) {
         sd.anisotropyEnable = VK_TRUE;
         sd.maxAnisotropy = std::min(float(an), props_.limits.maxSamplerAnisotropy);
     }
@@ -3727,13 +3792,14 @@ bool VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
         batch.tex_levels = tx.levels;
     }
 #endif
-    // Use the frame's pre-pass upload_cb whenever this texture has not yet been sampled or uploaded
-    // in the current frame: avoids calling EndRender() mid-frame and prevents Mali/Adreno TBDR tile flushes!
+    // Keep streaming video copies and the consuming draw in the same command
+    // buffer on affected devices. Static textures still use the pre-pass.
     const uint64_t cur_frame = presents_ + 1;
-    const bool use_upload_cb = (tx.sampled_frame != cur_frame && tx.upload_frame != cur_frame);
+    const bool inline_video = mali11_compat_ && (d.format == 0x24 || d.format == 0x25);
+    const bool use_upload_cb = !inline_video && tx.sampled_frame != cur_frame && tx.upload_frame != cur_frame;
     VkCommandBuffer cmd = Cb();
     auto barrier_on = [&](VkCommandBuffer c, Image& im, VkImageLayout to) {
-        if (im.layout == to) return;
+        if (im.layout == to && to != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         VkPipelineStageFlags src, dst;
         LayoutMasks(im.layout, src, b.srcAccessMask);
@@ -3771,6 +3837,16 @@ bool VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
         for (uint32_t l = 0; l < tx.levels; l++) {
             uint32_t pitch;
             DecodeLevel(d, l, f, p, colours, px, pitch);
+            // Compare the CPU's decoded video against the composed GPU target.
+            // -1 in the log means no new video upload on that sampled frame.
+            if (inline_video && !l && !f && presents_ >= next_probe_ && d.width && d.height &&
+                pitch >= size_t(d.width) * 4 && px.size() >= size_t(pitch) * d.height) {
+                decoded_video_ = {};
+                for (uint32_t i = 0; i < kProbeSamples; ++i) {
+                    const auto pt = ProbePoint(i, d.width, d.height);
+                    decoded_video_.Add(px.data() + size_t(pt.y) * pitch + pt.x * 4);
+                }
+            }
             uint32_t mw = std::max(tx.img.w >> l, 1u), mh = std::max(tx.img.h >> l, 1u), md = std::max(tx.img.d >> l, 1u);
             const std::vector<uint8_t>* src = &px;
             if (tx.decode) {
@@ -3868,7 +3944,10 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return VK_NULL_HANDLE;
     stages.tex_w[stage] = d.width;
     stages.tex_h[stage] = d.height;
-    stages.has_fmv |= d.format == 0x24 || d.format == 0x25;
+    if (d.format == 0x24 || d.format == 0x25) {
+        stages.has_fmv = true;
+        video_format_ = d.format;
+    }
     const FormatInfo& fi = Format(d.format);
     info.kind = TextureKind(d);
     info.rect = d.linear;
@@ -4522,6 +4601,33 @@ bool VulkanBackend::TryAcquireImage(uint32_t& index) {
     return false;
 }
 
+// Sample a small grid before presentation on affected drivers. Reuse each
+// frame slot's coherent buffer, including during the FMV -> 3D transition.
+void VulkanBackend::ProbeCutscene(Image& image) {
+    if (presents_ < next_probe_ || image.fmt != kBgra || image.w < kProbeSide || image.h < kProbeSide) return;
+    next_probe_ = presents_ + 120;
+    auto& f = CurrentFrame();
+    VkBufferImageCopy grid[kProbeSamples]{};
+    if (!f.probe.buf && !CreateBuffer(f.probe, kProbeSamples * 4,
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) return;
+    for (uint32_t i = 0; i < kProbeSamples; ++i) {
+        grid[i].bufferOffset = 4 * i;
+        grid[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        grid[i].imageOffset = ProbePoint(i, image.w, image.h);
+        grid[i].imageExtent = {1, 1, 1};
+    }
+    Transition(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vkCmdCopyImageToBuffer(Cb(), image.image, image.layout, f.probe.buf, kProbeSamples, grid);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(Cb(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                         1, &mb, 0, nullptr, 0, nullptr);
+    f.probe_frame = presents_ + 1;
+    f.probe_video = video_format_;
+    f.probe_source = decoded_video_;
+}
+
 void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     EndRender();
     // Logical display dimensions (un-swapped when Android pre-rotation swaps physical swapchain W/H)
@@ -4561,6 +4667,15 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     // Constants may flush a full ring via Submit(true, false). Only the final
     // submission waits for acquire, so record every swap image access after it.
     Alloc cbuf = Constants(c, sizeof(c));
+    if (mali11_compat_ && t) {
+        // Include the scripted 3D scene after playback, even without verbose logging.
+        if (video_format_) probe_until_ = presents_ + 900;
+        bool sample = presents_ < probe_until_;
+#ifdef SH_GAME_SH2
+        sample |= (sh2::trace::guest.load(std::memory_order_relaxed) & 0xC0) != 0;
+#endif
+        if (sample) ProbeCutscene(t->img);
+    }
     VkCommandBuffer cb = Cb();
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -4776,6 +4891,8 @@ void VulkanBackend::Present(const Surface& front) {
         DrawFrame(t, index);
     }
     Submit(false, shown);
+    video_format_ = 0;
+    decoded_video_ = {};
     present_value_[presents_ % (kFrames + 1)].store(value_);
     if (shown) {
         auto pt0 = std::chrono::steady_clock::now();

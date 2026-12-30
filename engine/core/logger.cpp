@@ -6,6 +6,7 @@
 #include "core/logger.h"
 #include "core/config.h"
 #include "core/log.h"
+#include "core/storage.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -492,19 +493,20 @@ void WriteSessionBannerLocked() {
     __system_property_get("ro.board.platform", plat);
     int api = android_get_device_api_level();
     int n = std::snprintf(banner, sizeof(banner),
-        "=== Silent Hill 2: Restless Dreams Android Port (Advanced Diagnostic Log) ===\n"
-        "Build: %s %s | ABI: arm64-v8a | XDK: 3925 (D3D8 3925 / XAPILIB 3911 / DSOUND 3936)\n"
+        "=== %s Android Port (Advanced Diagnostic Log) ===\n"
+        "Build: %s %s | ABI: arm64-v8a | Game: %s\n"
         "Device: %s %s | SoC: %s / %s | Android API: %d\n"
         "Log: %s | CrashLog: %s\n"
         "=============================================================================\n",
-        __DATE__, __TIME__, brand, model, hw, plat, api, g_latest_path.c_str(), g_crash_path.c_str());
+        br::storage::kGameTitle, __DATE__, __TIME__, br::storage::kGameId, brand, model, hw, plat, api,
+        g_latest_path.c_str(), g_crash_path.c_str());
 #else
     int n = std::snprintf(banner, sizeof(banner),
-        "=== Silent Hill 2: Restless Dreams (Advanced Diagnostic Log) ===\n"
-        "Build: %s %s | Host: Linux | XDK: 3925\n"
+        "=== %s (Advanced Diagnostic Log) ===\n"
+        "Build: %s %s | Host: Linux | Game: %s\n"
         "Log: %s | CrashLog: %s\n"
         "================================================================\n",
-        __DATE__, __TIME__, g_latest_path.c_str(), g_crash_path.c_str());
+        br::storage::kGameTitle, __DATE__, __TIME__, br::storage::kGameId, g_latest_path.c_str(), g_crash_path.c_str());
 #endif
     if (n > 0) {
         size_t len = static_cast<size_t>(std::min(n, static_cast<int>(sizeof(banner) - 1)));
@@ -695,14 +697,15 @@ std::string ExportDiagnosticSnapshot() {
     {
         std::lock_guard<std::mutex> lk(g_log_mutex);
         if (g_project_dir.empty()) return "";
-        out_path = g_project_dir / "logs" / "sh2_diag_snapshot.log";
+        out_path = g_project_dir / "logs" / (std::string(br::storage::kGameId) + "_diag_snapshot.log");
     }
     std::ofstream out(out_path);
     if (!out) return "";
 
     const auto& cfg = br::config::Current();
     const auto& tel = br::config::Telemetry();
-    out << "=== SILENT HILL 2: RESTLESS DREAMS DIAGNOSTIC SNAPSHOT ===\n";
+    out << "=== " << br::storage::kGameTitle << " DIAGNOSTIC SNAPSHOT ===\n";
+    out << "Build: " << __DATE__ << ' ' << __TIME__ << " | Game: " << br::storage::kGameId << '\n';
     out << "Stage: " << g_stage_buf << "\n";
     out << "Telemetry: fps=" << tel.fps.load() << " sim_fps=" << tel.sim_fps.load()
         << " frame_ms=" << tel.frame_ms.load() << " presented=" << tel.frames_presented.load()
@@ -716,7 +719,19 @@ std::string ExportDiagnosticSnapshot() {
     out << "LastFile: " << g_last_file_buf << "\n";
     out << "LastGfx:  " << g_last_gfx_buf << "\n\n";
 
-    out << "--- CRASH REPORTS ---\n" << ReadFilteredTail(200, "crash") << "\n\n";
+    // Preserve GPU selection and sparse probes even when startup rolled off the tail.
+    std::ifstream session(ActiveLogPath());
+    std::deque<std::string> probes;
+    for (std::string line; std::getline(session, line); ) {
+        if (line.find("GPU: ") != std::string::npos || line.find("vulkan: Xbox standalone") != std::string::npos)
+            out << line << '\n';
+        if (line.find("gpu-probe:") != std::string::npos) {
+            if (probes.size() == 12) probes.pop_front();
+            probes.push_back(std::move(line));
+        }
+    }
+    for (const auto& probe : probes) out << probe << '\n';
+    out << "\n--- CRASH REPORTS (may include previous sessions) ---\n" << ReadFilteredTail(200, "crash") << "\n\n";
     out << "--- RECENT ERRORS & WARNINGS ---\n" << ReadFilteredTail(100, "err") << "\n\n";
     out << "--- LAST 400 LOG LINES ---\n" << ReadFilteredTail(400, "all") << "\n";
     out.flush();
