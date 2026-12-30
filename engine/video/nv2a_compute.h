@@ -57,10 +57,10 @@ inline std::string Fmt(const char* fmt, ...) {
 
 inline std::string EmitInputLoad(uint8_t r, uint8_t fmt, uint8_t dec) {
     if (fmt == 0) {
-        return Fmt("    float4 v%u = asfloat(in_buf.Load4(pc.vattr_off + %uu));\n", r, uint32_t(r) * 16u);
+        return Fmt("    float4 v%u = asfloat(in_buf.Load4(pc_vattr_off + %uu));\n", r, uint32_t(r) * 16u);
     }
     std::string s = Fmt("    float4 v%u;\n    {\n"
-                        "        uint addr = in_buf.Load(pc.meta_off + %uu) + vid * in_buf.Load(pc.meta_off + %uu);\n",
+                        "        uint addr = in_buf.Load(pc_meta_off + %uu) + vid * in_buf.Load(pc_meta_off + %uu);\n",
                         r, uint32_t(r) * 4u, 64u + uint32_t(r) * 4u);
     switch (fmt) {
         case DXGI_FORMAT_R32G32B32A32_FLOAT:
@@ -152,7 +152,7 @@ inline std::string EmitInputLoad(uint8_t r, uint8_t fmt, uint8_t dec) {
                      r);
             break;
         default:
-            s += Fmt("        v%u = asfloat(in_buf.Load4(pc.vattr_off + %uu));\n", r, uint32_t(r) * 16u);
+            s += Fmt("        v%u = asfloat(in_buf.Load4(pc_vattr_off + %uu));\n", r, uint32_t(r) * 16u);
             break;
     }
     s += "    }\n";
@@ -168,9 +168,9 @@ inline std::string EmitSrcExpr(const neon_vs::DecodedSrc& src) {
         base = Fmt("v%u", src.reg);
     } else {
         if (src.rel) {
-            base = Fmt("asfloat(in_buf.Load4(pc.vsc_off + uint(clamp(a0 + %d, 0, 191)) * 16u))", int(src.reg));
+            base = Fmt("asfloat(in_buf.Load4(pc_vsc_off + uint(clamp(a0 + %d, 0, 191)) * 16u))", int(src.reg));
         } else {
-            base = Fmt("asfloat(in_buf.Load4(pc.vsc_off + %uu))", uint32_t(src.reg) * 16u);
+            base = Fmt("asfloat(in_buf.Load4(pc_vsc_off + %uu))", uint32_t(src.reg) * 16u);
         }
     }
     return Fmt("(%s(%s).%c%c%c%c)", src.neg ? "-" : "", base.c_str(),
@@ -232,19 +232,19 @@ inline std::string GenerateComputeHlsl(const neon_vs::DecodedProgram& dp, const 
 [[vk::binding(0, 0)]] ByteAddressBuffer in_buf;
 [[vk::binding(1, 0)]] RWByteAddressBuffer out_buf;
 [[vk::push_constant]]
-struct Push {
-    uint vertex_count;
-    uint out_off;
-    uint vsc_off;
-    uint vattr_off;
-    uint meta_off;
-    uint pad;
-} pc;
+cbuffer Push {
+    uint pc_vertex_count;
+    uint pc_out_off;
+    uint pc_vsc_off;
+    uint pc_vattr_off;
+    uint pc_meta_off;
+    uint pc_pad;
+};
 
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     uint vid = tid.x;
-    if (vid >= pc.vertex_count) return;
+    if (vid >= pc_vertex_count) return;
 )";
     // Decode only the input registers actually read by this NV2A vertex program
     for (uint8_t ii = 0; ii < dp.num_inputs; ++ii) {
@@ -290,14 +290,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
     }
 
     if (dp.fog_mode != 0 && dp.fog_const < 192u) {
-        s += Fmt("    { float4 fc = asfloat(in_buf.Load4(pc.vsc_off + %uu)); oFog.yzw = float3(fc.x, fc.y, %d.0); }\n",
+        s += Fmt("    { float4 fc = asfloat(in_buf.Load4(pc_vsc_off + %uu)); oFog.yzw = float3(fc.x, fc.y, %d.0); }\n",
                  dp.fog_const * 16u, dp.fog_mode);
     } else if ((dp.out_written_mask >> 3) & 1u) {
         // Ensure oFog.yzw is zero when radial fog is inactive so CompatVertexHlsl never reads stale fogcoeff
         s += "    oFog.yzw = float3(0.0, 0.0, 0.0);\n";
     }
 
-    s += Fmt("    uint dst = pc.out_off + vid * %uu;\n", dp.packed_stride);
+    s += Fmt("    uint dst = pc_out_off + vid * %uu;\n", dp.packed_stride);
     for (uint32_t p = 0; p < dp.packed_count; ++p) {
         const int reg = neon_vs::kCompatOutputs[dp.packed_slots[p]];
         s += Fmt("    out_buf.Store4(dst + %uu, asuint(%s));\n", p * 16u, kOutName[reg]);

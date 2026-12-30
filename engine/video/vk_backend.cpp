@@ -6185,7 +6185,8 @@ void VulkanBackend::Present(const Surface& front) {
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
     const bool want_probe = (vk11_vs_mode_ == Vk11VsMode::Probing) ||
                             (vk11_vs_mode_ == Vk11VsMode::ComputeGpu && cs_probing_);
-    if (mali11_compat_ && want_probe && frame_world_vs_ >= 40u && !frame_has_video_ &&
+    const uint32_t probe_min_vs = (vk11_vs_mode_ == Vk11VsMode::ComputeGpu) ? 4u : 40u;
+    if (mali11_compat_ && want_probe && frame_world_vs_ >= probe_min_vs && !frame_has_video_ &&
         t && t->img.image && t->w >= 64 && t->h >= 64) {
         Frame& cur = CurrentFrame();
         if (!cur.probe_buf.buf) {
