@@ -428,6 +428,13 @@ void VerticalBlank(X86Context& ctx) {
 gpu::State& State() { return g_state; }
 std::recursive_mutex& Lock() { return g_lock; }
 
+// A CPU decoder overwrites the texture. Wait for queued readers to copy its
+// bytes, without syncing an older render target back over the decoded image.
+void WaitTextureReader(uint32_t texture) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (texture && g_backend) g_backend->WaitResource(texture);
+}
+
 void PresentOverlay(uint32_t surf_hdr, uint32_t src_rect, uint32_t dst_rect) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     if (!surf_hdr || !g_backend || !g_buffers[1]) return;

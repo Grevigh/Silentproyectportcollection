@@ -1,5 +1,6 @@
 #include "gpu/shaders.h"
 #include "gpu/vertex.h"
+#include "video/xbox/vertex_compat.h"
 #include "video/xbox/texture_flags.h"
 
 #include <algorithm>
@@ -416,7 +417,7 @@ std::string TexFetch(const PixelKey& k, int i) {
         return F("float dp%d%s = dot(tc%d.xyz, %s);\n", n, coord == n ? "" : "n", coord, DotInput(map, src).c_str());
     };
     auto tex2d = [&](const std::string& uv) {
-        if (t.flags & kTexWide) return F("spreadtap(tex%d, smp%d, %s, spread[%d], %s)", i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
+        if (t.flags & kTexWide) return F("spreadtap%d(%s, spread[%d], %s)", i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
         return F("tex%d.Sample(smp%d, %s)", i, i, uv.c_str());
     };
     auto cube = [&](const std::string& dir) {
@@ -439,7 +440,7 @@ std::string TexFetch(const PixelKey& k, int i) {
         std::string uv = TexUv(t, i, F("%s.xy / %s.w", q, q));
         std::string rest = F(", %s, %d, i.pos.xy, texsize[%d].xy)", ref.c_str(), t.shadow & kShadowFormatMask, i);
         const char* fn = ShadowFunction(t);
-        return put(F("%s(tex%d, smp%d, ", fn, i, i) + uv + rest);
+        return put(F("%s%d(", fn, i) + uv + rest);
     };
     std::string s;
     switch (mode) {
@@ -483,17 +484,19 @@ const char* kPsSbyte = R"(
 // unorm to byte b, less lo under 128 or hi from 128, over d
 float3 sbyte(float3 u, float lo, float hi, float d) { float3 b = u * 255; return (b - (b >= 128 ? hi : lo)) / d; }
 )";
-const char* kPsTail = R"(float4 spreadtap(Texture2D t, SamplerState s, float2 uv, float4 w, float m) {
+const char* kSpread = R"(float4 spreadtap%d(float2 uv, float4 w, float m) {
     float4 c = 0;
     int n = (int)w.z;
     for (int y = 0; y < n; y++)
         for (int x = 0; x < n; x++) {
-            float4 v = t.SampleLevel(s, uv + w.xy * (float2(x, y) - (n - 1) * 0.5), 0);
+            float4 v = tex%d.SampleLevel(smp%d, uv + w.xy * (float2(x, y) - (n - 1) * 0.5), 0);
             c += float4(saturate(v.rgb * m), v.a);
         }
     return c / (n * n);
 }
-void alphatest(float a) {
+)";
+
+const char* kPsTail = R"(void alphatest(float a) {
     int f = (int)misc.y;
     int v = (int)round(a * 255), r = (int)misc.x;
     bool ok = f == 0 ? false : f == 1 ? v < r : f == 2 ? v == r : f == 3 ? v <= r : f == 4 ? v > r : f == 5 ? v != r : f == 6 ? v >= r : true;
@@ -510,23 +513,44 @@ float compareDepth(float d, float r) {
                 op == 4 ? d > r : op == 5 ? d != r : op == 6 ? d >= r : true;
     return passed ? 1.0 : 0.0;
 }
-float4 shadowFloat(Texture2D<float> t, SamplerState s, float2 uv, float z, int fmt, float2 px, float2 size) {
+)";
+const char* kShadowFloatSrc = R"(float4 shadowFloat%d(float2 uv, float z, int fmt, float2 px, float2 size) {
     float r = saturate(z / (fmt == 2 ? 65535.0 : 16777215.0));
-    return compareDepth(t.SampleLevel(s, uv, 0), r).xxxx;
+    return compareDepth(tex%d.SampleLevel(smp%d, uv, 0), r).xxxx;
 }
-float4 shadowBilinear(Texture2D<float> t, SamplerState s, float2 uv, float z, int fmt, float2 px, float2 size) {
+)";
+const char* kShadowBilinearSrc = R"(float4 shadowBilinear%d(float2 uv, float z, int fmt, float2 px, float2 size) {
     float r = saturate(z / (fmt == 2 ? 65535.0 : 16777215.0));
     float2 p = uv * size - 0.5, f = frac(p);
     float2 origin = (floor(p) + 0.5) / size, stepUV = 1.0 / size;
-    float a = compareDepth(t.SampleLevel(s, origin, 0), r);
-    float b = compareDepth(t.SampleLevel(s, origin + float2(stepUV.x, 0), 0), r);
-    float c = compareDepth(t.SampleLevel(s, origin + float2(0, stepUV.y), 0), r);
-    float d = compareDepth(t.SampleLevel(s, origin + stepUV, 0), r);
+    float a = compareDepth(tex%d.SampleLevel(smp%d, origin, 0), r);
+    float b = compareDepth(tex%d.SampleLevel(smp%d, origin + float2(stepUV.x, 0), 0), r);
+    float c = compareDepth(tex%d.SampleLevel(smp%d, origin + float2(0, stepUV.y), 0), r);
+    float d = compareDepth(tex%d.SampleLevel(smp%d, origin + stepUV, 0), r);
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y).xxxx;
 }
 )";
 
-std::string PsHelpers() { return kPsSbyte + Hooks().Shadow() + kPsTail; }
+std::string CompareShadow(int i) {
+    // The reference SDK hook retains its generic signature. Vulkan always
+    // requests a stage and uses the corresponding descriptor globals.
+    const auto name = i < 0 ? "shadow(Texture2D<float> t, SamplerComparisonState s, " : F("shadow%d(", i);
+    const auto read = i < 0 ? "t.SampleCmpLevelZero(s, " : F("tex%d.SampleCmpLevelZero(smp%d, ", i, i);
+    return "float4 " + name + "float2 uv, float z, int fmt, float2 px, float2 size) {\n"
+           "    float mx = fmt == 2 ? 65535.0 : 16777215.0;\n"
+           "    return " + read + "uv, clamp(z, 0, mx) / mx).xxxx;\n}\n";
+}
+
+// glslang -Od can lower HLSL texture/sampler arguments to Function storage
+// and OpStore. Reference the descriptor globals directly (Vulkan 06924).
+// Emit only the helper matching this stage's actual sampler type.
+std::string StageHelpers(const TexInfo& t, int i) {
+    if (t.shadow & kShadowBilinear) return F(kShadowBilinearSrc, i, i, i, i, i, i, i, i, i);
+    if (t.shadow & kShadowFloat) return F(kShadowFloatSrc, i, i, i);
+    if (t.shadow) return CompareShadow(i);
+    if (t.kind == kTex2D && (t.flags & kTexWide)) return F(kSpread, i, i, i);
+    return {};
+}
 
 // fixed function texture stage arguments, D3DTA
 std::string FfArg(uint32_t a, int stage, bool alpha) {
@@ -581,14 +605,7 @@ bool PixelKey::operator==(const PixelKey& o) const { return std::memcmp(this, &o
 
 std::string ShaderHooks::Constants() const { return "    float4 ext;\n"; }
 
-std::string ShaderHooks::Shadow() const {
-    return R"(// the sampler compares, a linear filter blends the four results like the console does
-float4 shadow(Texture2D<float> t, SamplerComparisonState s, float2 uv, float z, int fmt, float2 px, float2 size) {
-    float mx = fmt == 2 ? 65535.0 : 16777215.0;
-    return t.SampleCmpLevelZero(s, uv, clamp(z, 0, mx) / mx).xxxx;
-}
-)";
-}
+std::string ShaderHooks::Shadow() const { return CompareShadow(-1); }
 
 std::string ShaderHooks::Output() const { return "outc.rgb = saturate(outc.rgb);\n"; }
 
@@ -685,13 +702,48 @@ bool ReadsViewportOffset(const std::vector<uint32_t>& prog) {
     return false;
 }
 
+// Decode the same hyperbolic 1/w MAD for both native and CPU vertex paths.
+struct RadialFog {
+    uint32_t index = 0;
+    int mode = 0;
+};
+
+static RadialFog FindRadialFog(const std::vector<uint32_t>& prog) {
+    RadialFog fog;
+    for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        Tok k{&prog[n]};
+        const auto o = k.f(3, 3, 4), omask = k.f(3, 12, 4);
+        if (omask && k.f(3, 11, 1) && !k.f(3, 2, 1) && k.f(1, 21, 4) == 4 &&
+            !k.f(3, 1, 1) && (o == 5 || (o == 4 && omask == 1))) {
+            bool c_cx = (k.f(3, 28, 2) == kMuxConstant && k.f(2, 10, 1) == 0 && k.f(2, 8, 2) == 0);
+            bool a_cy = (k.f(2, 26, 2) == kMuxConstant && k.f(1, 8, 1) == 0 && k.f(1, 6, 2) == 1);
+            bool b_cy = (k.f(2, 11, 2) == kMuxConstant && k.f(2, 25, 1) == 0 && k.f(2, 23, 2) == 1);
+            if (c_cx && (a_cy || b_cy)) fog = {k.f(1, 13, 8), o == 5 ? 1 : 2};
+        }
+        if (k.f(3, 0, 1)) break;
+    }
+    return fog;
+}
+
+std::array<float, 3> RadialFogCoefficients(const State& s) {
+    const auto fog = FindRadialFog(s.vs->program);
+    if (!fog.mode || fog.index >= s.vsc.size()) return {};
+    return {s.vsc[fog.index][0], s.vsc[fog.index][1], float(fog.mode)};
+}
+
+std::string CompatVertexHlsl() {
+    std::string src = Common() + kVsHelpers + VsInputs(kCompatRegs, 0);
+    for (int o : kCompatOutputs) src += F("    float4 %s = i.v%d;\n", kOut[o], o);
+    src += "    float3 fogcoeff = oFog.yzw;\n";
+    return src + kVsEpilogue;
+}
+
 std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode) {
     std::string s = Common();
     s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
-    uint32_t fog_const = 0;
-    int fog_mode = 0;  // 1: per-pixel radial fog into fogin.a (oFog.x), 2: into v1.a (oD1.w)
+    const auto [fog_const, fog_mode] = FindRadialFog(prog);
     for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
         Tok k{&prog[n]};
         uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
@@ -717,18 +769,6 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
                 uint32_t o = k.f(3, 3, 8) & 0xF;
                 const char* src = use_ilu ? "ir" : "mr";
                 if (kOut[o][0]) {
-                    // Detect hyperbolic 1/w fog MAD: oFog.x / oD1.w = c[k].y * (1/w) + c[k].x
-                    // Evaluating this exact formula per-pixel from clip-interpolated eye-space ray eliminates
-                    // coarse-polygon vertex fog popping while walking AND planar-Z edge clear on 20:9 displays.
-                    if (!use_ilu && mac == 4 && !k.f(3, 1, 1) && (o == 5 || (o == 4 && omask == 1))) {
-                        bool c_cx = (k.f(3, 28, 2) == kMuxConstant && k.f(2, 10, 1) == 0 && k.f(2, 8, 2) == 0);
-                        bool a_cy = (k.f(2, 26, 2) == kMuxConstant && k.f(1, 8, 1) == 0 && k.f(1, 6, 2) == 1);
-                        bool b_cy = (k.f(2, 11, 2) == kMuxConstant && k.f(2, 25, 1) == 0 && k.f(2, 23, 2) == 1);
-                        if (c_cx && (a_cy || b_cy)) {
-                            fog_const = k.f(1, 13, 8);
-                            fog_mode = (o == 5) ? 1 : 2;
-                        }
-                    }
                     const char* msk = o == 5 ? kLanes[std::popcount(omask)] : kMask[omask];
                     s += F("        %s.%s = %s.%s;\n", kOut[o], msk, src, msk);
                 }
@@ -880,7 +920,8 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
 
 std::string PixelHlsl(const PixelKey& k) {
     std::string s = Common();
-    s += PsHelpers();
+    s += kPsSbyte;
+    s += kPsTail;
     for (const auto& t : k.tex) {
         if (t.shadow & kShadowFloat) {
             s += kFloatShadow;
@@ -893,6 +934,7 @@ std::string PixelHlsl(const PixelKey& k) {
         const bool compare = t.shadow && !(t.shadow & kShadowFloat);
         s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, compare ? "SamplerComparisonState" : "SamplerState", i, i);
     }
+    for (int i = 0; i < 4; ++i) s += StageHelpers(k.tex[i], i);
     s += F("float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n");
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
     s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
@@ -956,10 +998,10 @@ std::string PixelHlsl(const PixelKey& k) {
             std::string cube;
             if (t.shadow) {
                 const char* fn = ShadowFunction(t);
-                body += F("float4 t%d = %s(tex%d, smp%d, ", i, fn, i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
+                body += F("float4 t%d = %s%d(", i, fn, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
                         F(", tc%d.z / tc%d.w, %d, i.pos.xy, texsize[%d].xy);\n", i, i, t.shadow & kShadowFormatMask, i);
             } else if (t.kind == kTex2D && (t.flags & kTexWide))
-                body += F("float4 t%d = spreadtap(tex%d, smp%d, %s, spread[%d], %s);\n", i, i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
+                body += F("float4 t%d = spreadtap%d(%s, spread[%d], %s);\n", i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
             else if (t.kind == kTex2D) body += F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
             else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);

@@ -4,6 +4,16 @@ Investigation: 2026-12-30. Xbox backend reviewed at `e0a3077`. Scope: SH2 Infini
 
 **First question:** does the first opaque world pass produce geometry? Check that before changing playback, presentation mode, shader precision or performance settings. A working map exercises an in-game 2D path and presentation; Android touch controls alone would be weaker evidence. A game can keep mixing audio, responding to input and submitting draws without ever producing a visible world.
 
+## Follow-up: itel S666LN (MT6789, Arm 08001000)
+
+The 08:28:35 SH2 build sampled a flat intermediate (70–70) and output (72–72) at frames 1459 and 1579 after varied movie samples. SH4 (08:30:54) opened `m_00.xmv` at 20.226 s. Frames 1201 and 1501 had black grids with `video=00`. Those grids alone cannot distinguish a fade from a missing image. The guest creates linear format 0x12 textures around 0x12A77 and 0x12A88. The movie player takes the pair at 0x1F69B, decodes to the texture at player+0x3C and publishes it at +0x38 (0x1F8B2). The old packed-video test missed both.
+
+[Black-Android (MIT)](https://github.com/RanggaCasper/Black-Android/blob/ce1371d95a3482382e33e65460b2c1ce8f448676/native/vk_shader.cpp#L48-L53) and [ShaolinMonks-Android (MIT)](https://github.com/RanggaCasper/ShaolinMonks-Android/blob/2e346bcad9109b795b126ebcc558f036eeb35344/native/vk_shader.cpp) discuss glslang's unoptimized opaque arguments. Four local modules contained Function pointers to images/samplers even though the installed validator passed them. The Xbox generator now emits per-stage descriptor references directly. [CGT-XBERecomp (GPL-3.0)](https://github.com/potatorecomp/CGT-XBERecomp/blob/9b8d0642d82cb98ca6df2307dc7747f65f22dd4e/android/native/vulkan.cpp#L4912-L4925) describes widened three-component vertex fetches. Here the SDK converts the stream if the host fetch goes beyond the stride.
+
+Local llvmpipe checks covered SH2 and SH4 on simulated legacy Mali, generic 1.1, 1.2 and 1.3. A 10-instruction SH2 and 12-instruction SH4 guest vertex program with synthetic inputs exercised varying W, fog, two streams, culling, depth rejection and a programmable combiner; a variant added relative indexing. The largest channel difference against raw GPU input was 1/255 on SH2 and 0 on SH4. Alternating synthetic BGRA frames displaced stale targets. Both new 28-module test sets passed Vulkan 1.1 validation and had no opaque Function pointers. These are not phone captures. See [current selection and probe fields](VULKAN_COMPATIBILITY.md#xbox-world-and-movie-compatibility).
+
+[CI 52711419167](https://github.com/luhaouyu/SilentHillCollection-Android/actions/runs/52711419167) merged both profiles from `f002590` (SH2 3.8M, SH4 2.9M) and selected `USE`. CMake suppresses stale/unprofiled diagnostics; the log cannot prove a match for every function. The next dev test uses `off`. With concurrent renderer changes this is not an isolated PGO comparison.
+
 ## What was measured
 
 The 15.09 s recording contains 251 video frames with variable presentation times. For every decoded frame, crop a central 384×300 region at (448,100) in the 1280×562 image, downsample to 96×75 and inspect 8-bit grayscale. This avoids the touch controls and FPS counter. Inspect the full picture separately to identify the map. Timestamps are the first and last **sampled** frames of each run.

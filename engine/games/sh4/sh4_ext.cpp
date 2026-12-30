@@ -13,6 +13,7 @@
 #include "core/config.h"
 #include "core/log.h"
 #include "input/pad_hub.h"
+#include "gpu/texture.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "xdk/d3d8.h"
@@ -65,6 +66,31 @@ X86_FUNC(sub_001B28DF) {
     ctx.esp = sp + 4 + 12;
 }
 X86_FUNC(sub_001B2903) { ctx.eax = 0; ctx.esp += 4 + 12; }  // IDirectSoundBuffer_SetDopplerFactor
+
+// XMVGetNextFrame receives the level-zero surface of player+0x3c. When a
+// frame completes, 0x1f8b2 publishes that texture at +0x38 and swaps the
+// decode destination. The LIN_A8R8G8B8 pair includes a screen-copy RT.
+X86_EXTERN_FUNC(__imp__sub_0001F860);
+X86_FUNC(sub_0001F860) {
+    const uint32_t player = ctx.ecx;
+    const uint32_t dest = R32(player + 0x3c);
+    const uint32_t frame = R32(player + 0x44);
+    d3d::WaitTextureReader(dest);
+    __imp__sub_0001F860(ctx, base);
+    std::lock_guard lock(d3d::Lock());
+    if (dest && R32(player + 0x44) != frame) gpu::MarkDirty(dest);
+    d3d::State().xmv_texture_data = ctx.eax ? mem::VirtualFromPhysical(R32(ctx.eax + 4)) : 0;
+}
+
+// Close/skip relinquishes both textures to the normal render-target path.
+X86_EXTERN_FUNC(__imp__sub_0001F4C0);
+X86_FUNC(sub_0001F4C0) {
+    {
+        std::lock_guard lock(d3d::Lock());
+        d3d::State().xmv_texture_data = 0;
+    }
+    __imp__sub_0001F4C0(ctx, base);
+}
 
 // -----------------------------------------------------------------------------
 // 3. Silent Hill 4 Free OTS TPP Camera + Custom FOV + Widescreen Culling + 60/90 FPS Sync

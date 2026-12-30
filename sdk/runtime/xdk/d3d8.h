@@ -7,6 +7,7 @@ namespace d3d {
 
 gpu::State& State();
 std::recursive_mutex& Lock();
+void WaitTextureReader(uint32_t texture);
 void PresentOverlay(uint32_t surf_hdr, uint32_t src_rect, uint32_t dst_rect);
 uint32_t GetBackBufferSurface(int32_t index);
 uint32_t SwapFrame(uint32_t flags);

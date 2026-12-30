@@ -193,6 +193,11 @@ struct State {
                                                    {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1},
                                                    {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1},
                                                    {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}}};
+#ifdef SH_GAME_SH4
+    // Carried by the same queue state delta as the viewport, before headers
+    // are copied into the render thread's scratch ring.
+    uint32_t xmv_texture_data = 0;
+#endif
     Viewport viewport;
     Surface rt, zs;
     uint32_t scissor_count = 0;

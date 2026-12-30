@@ -27,10 +27,13 @@
 #include "core/runtime_host.h"
 #include "core/storage.h"
 #include "core/log.h"
+#include "core/logger.h"
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
+#include "gpu/nv2a_vertex.h"
+#include "video/xbox/vertex_compat.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "video/gpu_profile.h"
@@ -49,7 +52,7 @@ constexpr uint32_t kProbeSide = 5;
 constexpr uint32_t kProbeSamples = kProbeSide * kProbeSide;
 
 struct ProbeRange {
-    unsigned low = 255, high = 0, chroma = 0;
+    unsigned low = 255, high = 0, chroma = 0, dark = 255, bright = 0;
 
     void Add(const uint8_t* p) {
         unsigned lo = std::min({p[0], p[1], p[2]});
@@ -57,6 +60,9 @@ struct ProbeRange {
         low = std::min(low, lo);
         high = std::max(high, hi);
         chroma = std::max(chroma, hi - lo);
+        unsigned y = (29u * p[0] + 150u * p[1] + 77u * p[2]) >> 8;
+        dark = std::min(dark, y);
+        bright = std::max(bright, y);
     }
 };
 
@@ -808,7 +814,12 @@ struct DrawTextures {
     uint32_t active_mask = 0;
 };
 
+struct WorldStats {
+    uint32_t draws = 0, programs = 0, cpu = 0, vertices = 0, inside = 0, bad = 0;
+};
+
 struct DrawShaders {
+    bool cpu_vertex = false;
     bool prog = false;
     bool fixed_transform = false;
     FixedKey fk;
@@ -836,8 +847,7 @@ void ReplaceOnce(std::string& src, const std::string& from, const std::string& t
 //    so fighters/arenas are never horizontally stretched ("gepeng") in 16:9 or Fill widescreen
 //  - 2D HUD/menus keep proper 4:3 proportions centered in the frame
 //  - Full-screen fades and RT post-process passes pass ext.x = 1.0 to span the full width
-std::string VertexProgram(const VertexShader& vs, uint16_t regs, uint64_t decode) {
-    std::string src = VertexProgramHlsl(vs.program, regs, decode);
+std::string ClipVertexProgram(std::string src) {
     ReplaceOnce(src, "    p.w = magclamp(p.w);\n",
                 "    p.w = p.w == 0 ? 1 : magclamp(p.w);\n");
     ReplaceOnce(src, kClipX, "    q.x = (p.x * 2 / surf.x - 1) * (ext.x > 0 ? ext.x : 1);\n");
@@ -1328,6 +1338,7 @@ void EnsureProgramHash(const State& s) {
 constexpr uint64_t kDeclarationSalt = 0x10000;
 constexpr uint64_t kPretransformedSalt = 0x5A5A;
 constexpr uint64_t kPointsSalt = 0x9017;
+constexpr uint64_t kCompatVertexKey = 0x4d414c4956503031ull;
 constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
 
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
@@ -1340,7 +1351,8 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
 }
 
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
-    if (sh.prog) return VertexProgram(*s.vs, a.regs, a.decode);
+    if (sh.cpu_vertex) return ClipVertexProgram(CompatVertexHlsl());
+    if (sh.prog) return ClipVertexProgram(VertexProgramHlsl(s.vs->program, a.regs, a.decode));
     std::string src = FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
     if (a.pretransformed) ReplaceOnce(src, kClipX, "    q.x = (p.x * 2 / surf.x - 1) * (ext.x > 0 ? ext.x : 1);\n");
     return src;
@@ -1544,6 +1556,13 @@ uint64_t TargetMapKey(uint32_t data, bool depth, uint32_t w, uint32_t h) {
 
 bool IsPackedVideo(uint32_t format) { return format == 0x24 || format == 0x25; }
 
+bool IsVideoTexture(const State& s, const TextureDesc& d) {
+#ifdef SH_GAME_SH4
+    if (d.format == 0x12 && d.linear && d.data && d.data == s.xmv_texture_data) return true;
+#endif
+    return IsPackedVideo(d.format);
+}
+
 // ---- layouts: the stages and accesses an image's layout stands for
 
 void LayoutMasks(VkImageLayout l, VkPipelineStageFlags& st, VkAccessFlags& ac) {
@@ -1636,7 +1655,8 @@ private:
         VkSemaphore acquire = VK_NULL_HANDLE;
         Buffer probe;
         uint64_t probe_frame = 0, scene_frame = 0;
-        uint32_t probe_video = 0;
+        uint32_t probe_video = 0, probe_slot = 0, probe_image = 0;
+        WorldStats probe_stats;
         ProbeRange probe_source;
         VkQueryPool times = VK_NULL_HANDLE;  // disabled on mobile to avoid BOTTOM_OF_PIPE sync stalls
         bool timed = false;
@@ -1759,7 +1779,7 @@ private:
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                  DrawTextures& stages);
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
-    bool UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
+    bool UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours, bool video);
     void BuildPipelineKey(const State& s, const Assembled& a, const DrawShaders& sh, PsoKey& k);
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
     void ClearTarget(Target& t, const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
@@ -1771,6 +1791,8 @@ private:
     void CheckSurfaceTransform();
     void DrawFrame(Target* t, uint32_t index);
     bool ProbeDue() const;
+    void CheckWorld(const Frame& f, const ProbeRange& scene, const ProbeRange& target);
+    void TransformWorld(const State& s, Assembled& a);
     void ProbeCutscene(Image& image, bool scene = false);
     void RenderUi();
     void UploadGammaRamp();
@@ -1807,6 +1829,13 @@ private:
     ProbeRange decoded_video_;
     uint64_t probe_until_ = 0;
     uint64_t next_probe_ = 0;
+    uint32_t burst_left_ = 0;
+    WorldStats world_;
+    bool cpu_world_ = false;
+    unsigned flat_samples_ = 0;
+    uint64_t first_flat_ = 0, last_flat_ = 0;
+    unsigned flat_level_ = 0;
+    std::vector<nv2a::Vec> cpu_vertices_;
     VkFormat depth_fmt_ = VK_FORMAT_D24_UNORM_S8_UINT;
     std::array<bool, 256> vertex_formats_{};
     bool depth_linear_ = false;
@@ -2182,10 +2211,11 @@ bool VulkanBackend::CreateDevice() {
     depth_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R32_SFLOAT, &fp);
     r32f_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    LOGR("vulkan: Xbox standalone 91c501d, profile=%s, rendering=%s, sync=%s, depth=%d, BC=%s, robust=%d, compat=%s, renderer=%s",
+    LOGR("vulkan: Xbox standalone 91c501d, profile=%s, rendering=%s, sync=%s, depth=%d, BC=%s, robust=%d, compat=%s, renderer=%s, world=%s",
          profile_.name, dynamic_ ? "dynamic" : "passes", timeline_ok_ ? "timeline" : "fences",
          int(depth_fmt_), bc_ ? "native" : "BGRA8", int(feats_.robustBufferAccess),
-         mali11_compat_ ? "mali-g57-vk11" : "default", dynamic_ ? "vk13-sync2" : "vk11");
+         mali11_compat_ ? "mali-g57-vk11" : "default", dynamic_ ? "vk13-sync2" : "vk11",
+         mali11_compat_ ? "float4-auto-v1" : "gpu");
     return true;
 }
 
@@ -2705,10 +2735,15 @@ void VulkanBackend::ResetFrame(Frame& f) {
             for (unsigned i = 0; i < kProbeSamples; ++i) scene.Add(f.probe.mem.map + 4 * (kProbeSamples + i));
         }
         const auto& src = f.probe_source;
-        LOGR("gpu-probe: frame=%llu video=%02X decoded_min=%d decoded_max=%d target_min=%u target_max=%u max_chroma=%u scene_min=%d scene_max=%d",
+        const auto& stats = f.probe_stats;
+        CheckWorld(f, scene, target);
+        LOGR("gpu-probe: frame=%llu video=%02X decoded_min=%d decoded_max=%d target_min=%u target_max=%u max_chroma=%u scene_min=%d scene_max=%d "
+             "luma_span=%u slot=%u image=%u draws=%u world_vs=%u cpu_vs=%u verts=%u inside=%u nonfinite=%u",
              (unsigned long long)f.probe_frame, f.probe_video, src.low <= src.high ? int(src.low) : -1,
              src.low <= src.high ? int(src.high) : -1, target.low, target.high, target.chroma,
-             scene.low <= scene.high ? int(scene.low) : -1, scene.low <= scene.high ? int(scene.high) : -1);
+             scene.low <= scene.high ? int(scene.low) : -1, scene.low <= scene.high ? int(scene.high) : -1,
+             target.bright - target.dark, f.probe_slot, f.probe_image, stats.draws, stats.programs, stats.cpu, stats.vertices,
+             stats.inside, stats.bad);
         f.probe_frame = 0;
     }
     f.scene_frame = 0;
@@ -3385,9 +3420,9 @@ std::filesystem::path VulkanBackend::DriverCachePath() const {
 
 // History contains no driver handles. Bump the schema when changing key semantics.
 std::filesystem::path VulkanBackend::HistoryPath() const {
-    return br::storage::Paths().shader_cache / ("xbox_standalone_v1_" + std::to_string(br::shader::kCacheRevision) +
+    return br::storage::Paths().shader_cache / ("xbox_standalone_v2_" + std::to_string(br::shader::kCacheRevision) +
         "_" + std::to_string(sizeof(PsoKey)) + "_" + std::to_string(depth_fmt_) +
-        (dynamic_ ? "_dyn" : "_rp") + ".bin");
+        (mali11_compat_ ? "_rp_cpu1" : dynamic_ ? "_dyn" : "_rp") + ".bin");
 }
 
 VkShaderModule VulkanBackend::CachedModule(uint64_t hash) {
@@ -3706,7 +3741,7 @@ bool VulkanBackend::DepthCopy(const State& s) {
     // This shortcut consumes the entire draw before BindTexture can reject
     // a stale target. Video, compressed and 8-bit textures are never Z copies.
     const auto& fi = Format(d.format);
-    if (IsPackedVideo(d.format) || fi.depth || fi.compressed || fi.bits < 16 || fi.host == Host::None)
+    if (IsVideoTexture(s, d) || fi.depth || fi.compressed || fi.bits < 16 || fi.host == Host::None)
         return false;
     auto si = targets_.find(TargetMapKey(d.data, true, d.width, d.height));
     if (si == targets_.end() || &si->second == dest) return false;
@@ -3877,7 +3912,7 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
 }
 
 bool VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p,
-                                  const uint32_t* colours) {
+                                  const uint32_t* colours, bool video) {
     gpu::g_perf_tex_up.fetch_add(1, std::memory_order_relaxed);
 #ifdef SH_GAME_SH2
     if (sh2::trace::gpu.recording) {
@@ -3893,7 +3928,7 @@ bool VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
     // Keep streaming video copies and the consuming draw in the same command
     // buffer on affected devices. Static textures still use the pre-pass.
     const uint64_t cur_frame = presents_ + 1;
-    const bool inline_video = mali11_compat_ && IsPackedVideo(d.format);
+    const bool inline_video = mali11_compat_ && video;
     const bool use_upload_cb = !inline_video && tx.sampled_frame != cur_frame && tx.upload_frame != cur_frame;
     VkCommandBuffer cmd = Cb();
     if (use_upload_cb) {
@@ -3968,8 +4003,8 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     TexInfo& info = stages.info[stage];
     StagePalette palette;
     ReadStagePalette(s, stage, d, palette);
-    const bool video = IsPackedVideo(d.format);
-    // YUV has no palette. Use a distinct image per completed frame slot on
+    const bool video = IsVideoTexture(s, d);
+    // Video has no palette. Use a distinct image per completed frame slot on
     // the affected driver so playback never overwrites an in-flight texture.
     const uint32_t slot = video && mali11_compat_ ? 1u + frame_ % kFrames : palette.va;
     const uint64_t key = uint64_t(slot) << 32 | d.data;
@@ -3993,7 +4028,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
                 t.sig = sig;
                 t.stable = 0;
                 if (!UploadTexture(t, d, fi, static_cast<const uint8_t*>(kernel::HostPtr(d.data)),
-                                   palette.va ? palette.colours : nullptr)) {
+                                   palette.va ? palette.colours : nullptr, video)) {
                     // Keep any recorded copies alive but retry the entire texture on next use.
                     Retire(t.img);
                     textures_.erase(key);
@@ -4031,7 +4066,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return VK_NULL_HANDLE;
     stages.tex_w[stage] = d.width;
     stages.tex_h[stage] = d.height;
-    if (IsPackedVideo(d.format)) {
+    if (IsVideoTexture(s, d)) {
         stages.has_fmv = true;
         video_format_ = d.format;
     }
@@ -4040,7 +4075,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     info.rect = d.linear;
     auto tit = targets_.find(TargetMapKey(d.data, fi.depth, d.width, d.height));
     if (tit != targets_.end()) {
-        if (IsPackedVideo(d.format) || (!fi.compressed && fi.bits == 8)) {
+        if (IsVideoTexture(s, d) || (!fi.compressed && fi.bits == 8)) {
             // Retire stale colour targets, but never invalidate the destination
             // of the current draw when the guest has aliased its address.
             if (&tit->second != draw_rt_) ReleaseTarget(tit);
@@ -4131,10 +4166,54 @@ void VulkanBackend::BuildPipelineKey(const State& s, const Assembled& a, const D
     KeyRasterizer(s, a, k);
 }
 
+// The shared NV2A interpreter produces the same screen-space outputs the
+// translated VS feeds to its epilogue. Vulkan still owns clipping, depth,
+// interpolation, pixel combiners and blending. Converted indices are local.
+void VulkanBackend::TransformWorld(const State& s, Assembled& a) {
+    constexpr size_t lanes = std::size(kCompatOutputs);
+    constexpr uint32_t stride = lanes * sizeof(nv2a::Vec);
+    static_assert(sizeof(nv2a::Vec) == 16);
+    cpu_vertices_.resize(size_t(a.vertex_count) * lanes);
+    const auto fog = RadialFogCoefficients(s);
+    const float* input = a.vertices.data();
+    const bool sample = presents_ >= next_probe_;
+    for (uint32_t i = 0; i < a.vertex_count; ++i) {
+        nv2a::VertexProgram vp{s};
+        for (int reg = 0; reg < 16; ++reg) {
+            const bool supplied = (a.regs >> reg) & 1;
+            std::memcpy(vp.in[reg].c, supplied ? input : s.vattr[reg].data(), sizeof(vp.in[reg].c));
+            if (supplied) input += 4;
+        }
+        vp.Run(s.vs->program);
+        std::copy(fog.begin(), fog.end(), vp.out[5].c + 1);
+        auto* output = cpu_vertices_.data() + size_t(i) * lanes;
+        for (size_t j = 0; j < lanes; ++j) output[j] = vp.out[kCompatOutputs[j]];
+        if (sample) {
+            const auto& p = vp.out[0];
+            ++world_.vertices;
+            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || !std::isfinite(p[3]))
+                ++world_.bad;
+            else if (p[3] >= 0 && p[2] >= 0 && p[2] <= s.zscale && p[0] >= 0 && p[1] >= 0 &&
+                     p[0] <= guest_w_ && p[1] <= guest_h_) ++world_.inside;
+        }
+    }
+    a.regs = kCompatRegs;
+    a.buffer_count = 1;
+    a.buffers[0] = {reinterpret_cast<const uint8_t*>(cpu_vertices_.data()), a.vertex_count * stride, stride};
+    for (size_t j = 0; j < lanes; ++j)
+        a.elements[kCompatOutputs[j]] = {DXGI_FORMAT_R32G32B32A32_FLOAT, 0, uint16_t(j * sizeof(nv2a::Vec))};
+}
+
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (DepthCopy(s)) return;
     Assembled& a = asm_;
-    if (!Assemble(s, prim, start, count, indices, a, &vertex_formats_)) return;
+    // r32p1 can show a map while the programmable scene stays at its clear
+    // colour. Use the SDK float4 conversion even on depth-off geometry; keep
+    // short depth-off screen shaders and the movie pixel path native.
+    static constexpr std::array<bool, 256> convert_all{};
+    const bool world = mali11_compat_ && prim >= 5 && (s.vs_handle & 1) && s.vs && !s.vs->program.empty() &&
+                       (s.rs[kRsZEnable] || s.vs->program.size() > 8 * 4 || ReadsViewportOffset(s.vs->program));
+    if (!Assemble(s, prim, start, count, indices, a, world ? &convert_all : &vertex_formats_)) return;
 
     // the targets, CPU writes to them first
     Target* rt = EnsureTarget(s.rt, false);
@@ -4176,21 +4255,17 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     draw_ds_ = ds;
 
     DrawShaders sh = ClassifyShaders(s, a);
-    if (sh.prog) EnsureProgramHash(s);
-    sh.vkey = VertexKey(s, a, sh);
-    EnsureVertexShader(s, a, sh);
-
     DrawTextures stages;
-    if (!BindStageTextures(s, stages) || !draw_rt_ && !draw_ds_) return;
+    if (!BindStageTextures(s, stages) || (!draw_rt_ && !draw_ds_)) return;
+    const bool world_program = world && !stages.has_fmv;
+    sh.cpu_vertex = world_program && cpu_world_;
+    if (sh.prog && !sh.cpu_vertex) EnsureProgramHash(s);
+    sh.vkey = sh.cpu_vertex ? kCompatVertexKey : VertexKey(s, a, sh);
+    EnsureVertexShader(s, a, sh);
     PixelKey pk = MakePixelKey(s, stages.info);
     sh.pkey = Hash(&pk, sizeof(pk));
     EnsurePixelShader(pk, sh);
-    if (!sh.vs || !sh.ps) return;
-
-    PsoKey k;
-    BuildPipelineKey(s, a, sh, k);
-    VkPipeline pipe = EnsurePipeline(k, sh.vs, sh.ps);
-    if (!pipe) return;
+    if ((!sh.vs && !world_program) || !sh.ps) return;
 
     // Only flush the upload ring if the two UBOs themselves would overflow f->upload.buf;
     // vertex/index buffers spill safely into per-frame staging buffers without stalling the GPU!
@@ -4213,8 +4288,28 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     std::memcpy(c.vattr, s.vattr.data(), sizeof(c.vattr));
     VkDeviceSize vc_off = 0;
-    if (!sh.prog) {
-        // Fixed-function vertex shaders don't read b0 (s.vsc): avoid copying 3KB into uncached upload RAM!
+    // Flatten and sampler policy must inspect the input, not the transformed outputs.
+    bool clamp = (!a.pretransformed && a.vertex_count > 32) ? false : (AnyStageWraps(s) && UnitTexcoords(a));
+    if (sh.cpu_vertex) TransformWorld(s, a);
+    PsoKey k;
+    BuildPipelineKey(s, a, sh, k);
+    VkPipeline pipe = sh.vs ? EnsurePipeline(k, sh.vs, sh.ps) : VK_NULL_HANDLE;
+    // If the driver explicitly rejects the programmable pipeline, retry the
+    // same draw immediately. A failed draw never reaches the frame probes.
+    if (!pipe && world_program && !sh.cpu_vertex) {
+        LOGR("vulkan: world=cpu-nv2a-v1 reason=vertex-pipeline");
+        sh.cpu_vertex = true;
+        sh.vkey = kCompatVertexKey;
+        EnsureVertexShader(s, a, sh);
+        if (!sh.vs) return;
+        TransformWorld(s, a);
+        BuildPipelineKey(s, a, sh, k);
+        pipe = EnsurePipeline(k, sh.vs, sh.ps);
+        if (pipe) cpu_world_ = true;
+    }
+    if (!pipe) return;
+    if (!sh.prog || sh.cpu_vertex) {
+        // Fixed-function and compatibility vertex shaders don't read b0 (s.vsc): avoid copying 3KB into uncached upload RAM!
         if (!dummy_vsc_valid_) {
             Alloc dv = Constants(s.vsc.data(), 16);
             dummy_vsc_off_ = dv.off;
@@ -4269,7 +4364,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         if (!ib.cpu) return;
         std::memcpy(ib.cpu, a.index_src, ibytes);
     }
-    bool clamp = (!a.pretransformed && a.vertex_count > 32) ? false : (AnyStageWraps(s) && UnitTexcoords(a));
     VkSampler samplers[4];
     for (int i = 0; i < 4; i++)
         samplers[i] = (((stages.active_mask >> i) & 1u) && s.textures[size_t(i)]) ? StageSampler(s, i, stages, clamp) : point_;
@@ -4330,6 +4424,11 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vkCmdDrawIndexed(Cb(), a.index_count, 1, 0, a.base_vertex, 0);
     } else {
         vkCmdDraw(Cb(), a.draw_count, 1, 0, 0);
+    }
+    if (mali11_compat_) {
+        ++world_.draws;
+        if (world_program) ++world_.programs;
+        if (sh.cpu_vertex) ++world_.cpu;
     }
     gpu::g_perf_draws.fetch_add(1, std::memory_order_relaxed);
 #ifdef SH_GAME_SH2
@@ -4686,8 +4785,38 @@ bool VulkanBackend::TryAcquireImage(uint32_t& index) {
     return false;
 }
 
+// Test the game image at the existing fence, never block the CPU for a probe.
+// Require repeated flat geometry frames, not one black fade, a blank video,
+// a UI-only frame, or a varied scene underneath a full-screen fade. Latch
+// once per session: toggling VS precision between frames can itself flicker.
+void VulkanBackend::CheckWorld(const Frame& f, const ProbeRange& scene, const ProbeRange& target) {
+    if (!mali11_compat_ || cpu_world_) return;
+    const bool scene_sampled = scene.low <= scene.high;
+    // The scene can be flat behind subtitles or a HUD. If sampled, use that
+    // earlier surface instead of letting a visible overlay hide the failure.
+    const auto& rgb = scene_sampled ? scene : target;
+    if (f.probe_video || f.probe_stats.programs < 3 || rgb.bright - rgb.dark > 2 || rgb.chroma > 2) {
+        flat_samples_ = 0;
+        return;
+    }
+    if (!flat_samples_ || f.probe_frame > last_flat_ + 90 || std::abs(int(flat_level_) - int(rgb.dark)) > 2) {
+        first_flat_ = f.probe_frame;
+        flat_level_ = rgb.dark;
+        flat_samples_ = 0;
+    }
+    last_flat_ = f.probe_frame;
+    if (++flat_samples_ >= 3 && f.probe_frame >= first_flat_ + 24) {
+        cpu_world_ = true;
+        LOGR("vulkan: world=cpu-nv2a-v1 reason=flat-3d frame=%llu", (unsigned long long)f.probe_frame);
+    }
+    next_probe_ = std::min(next_probe_, presents_ + (cpu_world_ ? 1 : 10));
+}
+
 bool VulkanBackend::ProbeDue() const {
-    if (video_format_ || presents_ < probe_until_) return true;
+    // Include ordinary gameplay/map transitions. A 120-frame stride always
+    // samples the same parity and recording slot, masking periodic flicker.
+    if ((!cpu_world_ && world_.programs >= 3) || burst_left_ || br::logger::IsVerbose() ||
+        video_format_ || presents_ < probe_until_) return true;
 #ifdef SH_GAME_SH2
     return (sh2::trace::guest.load(std::memory_order_relaxed) & 0xC0) != 0;
 #else
@@ -4700,7 +4829,7 @@ bool VulkanBackend::ProbeDue() const {
 // frame slot's coherent buffer, including during the FMV -> 3D transition.
 void VulkanBackend::ProbeCutscene(Image& image, bool scene) {
     if (presents_ < next_probe_ || image.fmt != kBgra || image.w < kProbeSide || image.h < kProbeSide) return;
-    if (!scene) next_probe_ = presents_ + 120;
+
     auto& f = CurrentFrame();
     VkBufferImageCopy grid[kProbeSamples]{};
     if (!f.probe.buf && !CreateBuffer(f.probe, 2 * kProbeSamples * 4,
@@ -4722,6 +4851,14 @@ void VulkanBackend::ProbeCutscene(Image& image, bool scene) {
         f.scene_frame = presents_ + 1;
         return;
     }
+    if (!burst_left_) burst_left_ = br::logger::IsVerbose() ? 6 : 1;
+    // Non-verbose operation still checks gameplay. Use a stride coprime to
+    // both frame-slot count and double-buffered target parity.
+    const unsigned stride = !cpu_world_ && !br::logger::IsVerbose() ? 29 : 120;
+    next_probe_ = presents_ + (--burst_left_ ? 1 : stride);
+    f.probe_slot = uint32_t(frame_ % kFrames);
+    f.probe_image = present_index_;
+    f.probe_stats = world_;
     f.probe_frame = presents_ + 1;
     f.probe_video = video_format_;
     f.probe_source = decoded_video_;
@@ -4988,6 +5125,7 @@ void VulkanBackend::Present(const Surface& front) {
     Submit(false, shown);
     video_format_ = 0;
     decoded_video_ = {};
+    world_ = {};
     present_value_[presents_ % (kFrames + 1)].store(value_);
     if (shown) {
         auto pt0 = std::chrono::steady_clock::now();

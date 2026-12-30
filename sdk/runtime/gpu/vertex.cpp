@@ -291,6 +291,11 @@ bool RawReadable(const State& s, const Inputs& inputs, const std::array<bool, 25
         HostElement he = HostFormat(in.type);
         uint32_t stride = StrideOf(s, inputs.layout, in);
         if (supported_formats && !(*supported_formats)[he.format]) return false;
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+        // Three-component shorts/bytes are fetched as four. Don't fetch past
+        // the uploaded range at the last vertex (including spill buffers).
+        if (in.offset > stride || he.bytes > stride - in.offset) return false;
+#endif
         bool readable = he.format && stride && stride % kStrideAlign == 0 && in.offset < kElementOffsetEnd &&
                         in.offset % std::min<uint32_t>(he.bytes, 4) == 0;
         if (!readable) {
