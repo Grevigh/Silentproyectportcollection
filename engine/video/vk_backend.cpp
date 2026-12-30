@@ -1622,6 +1622,16 @@ bool NeedsMali11Compat(const VkPhysicalDeviceProperties& p, uint32_t driver, br:
            p.apiVersion >= VK_API_VERSION_1_1 && p.apiVersion < VK_API_VERSION_1_2;
 }
 
+bool IsMaliG57R32p1(const VkPhysicalDeviceProperties& p, uint32_t driver, br::gpu_profile::Kind kind) {
+    // Proven on Infinix/Helio G96/G99/G100 Mali-G57 MC2 r32p1 (08001000, Vulkan 1.1.177):
+    // GPU NV2A vertex shaders fault with VK_ERROR_DEVICE_LOST (-4) when robustBufferAccess=0,
+    // and drop 3D world draws to flat solid color when robustBufferAccess=1.
+    // Pairing robustBufferAccess=1 with our 4-wide ARM64 NEON + 3-thread evaluator eliminates both.
+    return NeedsMali11Compat(p, driver, kind) &&
+           p.driverVersion == 0x08001000 &&
+           br::gpu_profile::ContainsCI(p.deviceName, "Mali-G57");
+}
+
 bool IsPackedVideo(uint32_t format) { return format == 0x24 || format == 0x25; }
 
 bool TextureModeSamples(uint32_t mode) {
@@ -1898,6 +1908,7 @@ private:
     bool etc2_ok_ = false;
     bool r5g6b5_ok_ = false;
     bool mali11_compat_ = false;
+    bool mali_g57_r32p1_ = false;
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
     // Dual-path Vulkan 1.1 vertex selector: starts GPU-native; probes 16x16 center RT pixels asynchronously
     // on real 3D frames and auto-switches to 4-wide ARM64 NEON if the driver drops 3D programmable draws.
@@ -2354,8 +2365,11 @@ bool VulkanBackend::PickDevice() {
             vkGetPhysicalDeviceFeatures(pd, &available);
             profile_ = br::gpu_profile::Classify(p.vendorID, driver_id, p.deviceName, available.textureCompressionBC);
             mali11_compat_ = NeedsMali11Compat(p, driver_id, profile_.kind);
+            mali_g57_r32p1_ = IsMaliG57R32p1(p, driver_id, profile_.kind);
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-            vk11_vs_mode_ = mali11_compat_ ? Vk11VsMode::Probing : Vk11VsMode::GpuVerified;
+            vk11_vs_mode_ = mali_g57_r32p1_ ? Vk11VsMode::NeonFallback
+                          : mali11_compat_  ? Vk11VsMode::Probing
+                                            : Vk11VsMode::GpuVerified;
 #endif
             // Keep 1.1 on render passes and fences. On 1.2 prefer the core
             // render-pass path for stock mobile drivers; Mesa can use KHR.
@@ -2415,9 +2429,12 @@ bool VulkanBackend::CreateDevice() {
     feats_.fillModeNonSolid = f2.features.fillModeNonSolid;
     feats_.textureCompressionBC = f2.features.textureCompressionBC;
     feats_.textureCompressionETC2 = f2.features.textureCompressionETC2;
-    // Keep robustBufferAccess disabled on Arm Mali Vulkan 1.1: Valhall r32p1 (Mali-G57 08001000)
-    // miscompiles bounds-checked dynamic UBO arrays (c[192]) when robustBufferAccess=1, dropping 3D draws.
-    // Our shaders already clamp c[clamp(a0 + N, 0, 191)] and RawReadable validates vertex buffer bounds.
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    // On Mali-G57 MC2 r32p1 (08001000), robustBufferAccess=1 prevents VK_ERROR_DEVICE_LOST (-4)
+    // while our 4-wide ARM64 NEON evaluator bypasses its broken NV2A vertex shader compiler.
+    if (mali_g57_r32p1_)
+        feats_.robustBufferAccess = f2.features.robustBufferAccess;
+#endif
     bc_ = feats_.textureCompressionBC && !profile_.prefer_etc2;
     VkPhysicalDeviceFeatures2 on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain()};
     on.features = feats_;
@@ -2523,7 +2540,7 @@ bool VulkanBackend::CreateDevice() {
          timeline_ok_ ? "timeline" : "fences", depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" :
          depth_fmt_ == VK_FORMAT_D32_SFLOAT_S8_UINT ? "D32S8" : "D16S8",
          bc_mode, int(dyn_state13_), int(store_op_none_), int(feats_.robustBufferAccess),
-         mali11_compat_ ? "mali-vk11" : "default");
+         mali_g57_r32p1_ ? "mali-g57-r32p1-neon" : (mali11_compat_ ? "mali-vk11" : "default"));
     return true;
 }
 
@@ -3073,11 +3090,12 @@ void VulkanBackend::ResetFrame(Frame& f) {
                 if (hi - lo > max_c) max_c = hi - lo;
             }
             const uint32_t span = (max_y >= min_y) ? (max_y - min_y) : 0u;
-            if (span > 4u || max_c > 4u) {
+            // Require real color chroma (not monochrome white-on-black loading/subtitle text!) to verify 3D GPU-native.
+            if (span > 8u && max_c > 8u) {
                 vk11_vs_mode_ = Vk11VsMode::GpuVerified;
                 LOGR("vulkan: vk11 auto-select -> GPU-native verified (world_vs=%u, luma=%u..%u, chroma=%u)",
                      f.probe_world_vs, min_y, max_y, max_c);
-            } else if (++vk11_flat_streak_ >= 12u) {
+            } else if (span <= 2u && max_c <= 2u && ++vk11_flat_streak_ >= 12u) {
                 vk11_vs_mode_ = Vk11VsMode::NeonFallback;
                 LOGR("vulkan: vk11 auto-select -> ARM64 NEON vertex path (flat GPU world %u frames, world_vs=%u, luma=%u..%u)",
                      vk11_flat_streak_, f.probe_world_vs, min_y, max_y);
@@ -4746,12 +4764,16 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     DrawShaders sh = ClassifyShaders(s, a);
     if (sh.prog) EnsureProgramHash(s);
+    const Assembled* flatten_a = &a;
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    Assembled pre_neon_a;
     if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::NeonFallback && sh.prog) {
         if (a.index_count && a.base_vertex != 0) {
             static const std::array<bool, 256> kForceConvert{};
             if (!Assemble(s, prim, start, count, indices, a, &kForceConvert)) return;
         }
+        pre_neon_a = a;
+        flatten_a = &pre_neon_a;
         nv2a_neon_.Transform(s, a, neon_vertices_);
         sh.neon_vs = true;
     }
@@ -4834,7 +4856,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
 #endif
-    c.ext[0] = Flatten(s, a, stages, sh.prog, size.w, size.h, guest_w_, guest_h_, display_aspect, overlays_);
+    c.ext[0] = Flatten(s, *flatten_a, stages, sh.prog, size.w, size.h, guest_w_, guest_h_, display_aspect, overlays_);
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c, c.ext[0] > 0.0f ? c.ext[0] : 1.0f);
         FillLightConstants(s, sh.fk, c);
@@ -5742,7 +5764,7 @@ void VulkanBackend::Present(const Surface& front) {
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-    if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::Probing && frame_world_vs_ >= 10u && !frame_has_video_ &&
+    if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::Probing && frame_world_vs_ >= 40u && !frame_has_video_ &&
         t && t->img.image && t->w >= 64 && t->h >= 64) {
         Frame& cur = CurrentFrame();
         if (!cur.probe_buf.buf) {

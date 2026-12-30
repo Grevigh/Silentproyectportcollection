@@ -673,6 +673,8 @@ void Sh3BuildCameraMatrix(float pitch, float yaw, const float eye[3], float m[16
     std::memcpy(m, rows, sizeof(rows));
 }
 
+uint32_t g_sh3_player_idle_frames = 100;
+
 void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
     bool run = g_sh3_ots.player_ticked && br::config::Current().camera_mode == 1u && Sh3InGameplay();
     g_sh3_ots.player_ticked = false;
@@ -684,9 +686,10 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
         g_sh3_ots.active = false;
         g_sh3_ots.prev_l2 = false;
         ++g_sh3_ots.inactive_frames;
-        // Re-enable touch swipe -> Right Stick ONLY during Classic gameplay / Search View;
-        // keep raw touch-drag deltas during non-gameplay puzzles/menus so the virtual cursor glides 1:1!
-        br::pad::SetSwipeToRightStick(Sh3InGameplay());
+        // Re-enable touch swipe -> Right Stick ONLY during Classic free walking;
+        // keep raw touch-drag deltas during non-walking puzzles/menus so the virtual cursor glides 1:1!
+        const bool free_walk = (g_sh3_player_idle_frames <= 3) && Sh3InGameplay();
+        br::pad::SetSwipeToRightStick(free_walk);
         return;
     }
 
@@ -884,10 +887,11 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
 
 }  // namespace
 
-// Track when Heather's player update runs (gates OTS camera to active gameplay only)
+// Track when Heather's player update runs (gates OTS camera & puzzle cursor to active walking only)
 X86_FUNC(sub_004A17C0) {
     __imp__sub_004A17C0(ctx, base);
     g_sh3_ots.player_ticked = true;
+    g_sh3_player_idle_frames = 0;
 }
 
 // Camera commit hook: when called from cameraTail (0x00471860 -> ret 0x0047186A),
@@ -1142,9 +1146,14 @@ X86_FUNC(sub_00600B30) {
 
 X86_FUNC(sub_00600920) {
     ++g_sh3_cursor.frame_tick;
-    const bool in_gameplay = Sh3InGameplay();
+    if (g_sh3_player_idle_frames < 1000u) ++g_sh3_player_idle_frames;
+    const bool puzzle_hitbox = (g_sh3_cursor.last_request_tick > 0) &&
+                               (g_sh3_cursor.frame_tick - g_sh3_cursor.last_request_tick <= 8);
+    // Only consider SH3 to be in 3D free walking when Heather is actively ticking AND no hitbox screen is open.
+    // Close-up puzzles (Employee Room Keypad, Shakespeare Books) stop player walking or request hitboxes!
+    const bool free_walk = !puzzle_hitbox && (g_sh3_ots.active || (g_sh3_player_idle_frames <= 3u && Sh3InGameplay()));
 
-    if (in_gameplay) {
+    if (free_walk) {
         if (g_sh3_cursor.active) {
             g_sh3_cursor.active = false;
             win32::SetVirtualCursorActive(false);
