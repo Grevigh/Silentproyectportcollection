@@ -759,8 +759,7 @@ void FillKeyboardFromPad(uint8_t* keys, const input::Pad& pad) {
     press(0x2A, pad.analog[7] > 40);  // Left Shift: strafe
     press(0x1C, pad.buttons & 0x10);  // Enter: pause
     press(0xCF, pad.buttons & 0x20);  // End: map
-    press(0x11, (pad.buttons & 0x80) || std::abs(int(pad.rx)) > threshold ||
-                std::abs(int(pad.ry)) > threshold);  // W: camera view
+    press(0x11, (pad.buttons & 0x80) != 0);  // W: reset camera behind Sieg (R3 only; swipe/right-stick orbits freely)
 #else
     // SH3 uses the joystick directly; keyboard emulation would double-step menus.
     (void)pad;
@@ -831,14 +830,17 @@ void FillJoyStateFromPad(uint8_t* dst, uint32_t cb, const input::Pad& pad, const
     //   pad.analog: [0]=A, [1]=B, [2]=X, [3]=Y, [4]=RB/R1, [5]=LB/L1, [6]=LT/L2, [7]=RT/R2
     //   pad.buttons: 0x01=Up, 0x02=Down, 0x04=Left, 0x08=Right, 0x10=Start, 0x20=Back, 0x40=L3, 0x80=R3
     if (cb >= 48 + 16) {
-        dst[48 + 0]  = pad.analog[3] > 40 ? 0x80 : 0;   // BTN[0]  -> Map (Y)
-        dst[48 + 1]  = pad.analog[0] > 40 ? 0x80 : 0;   // BTN[1]  -> Action / Enter (A)
-        dst[48 + 2]  = pad.analog[2] > 40 ? 0x80 : 0;   // BTN[2]  -> Dash/Run / Cancel (X)
-        dst[48 + 3]  = pad.analog[1] > 40 ? 0x80 : 0;   // BTN[3]  -> Flashlight (B)
-        dst[48 + 4]  = pad.analog[6] > 40 ? 0x80 : 0;   // BTN[4]  -> Search View / Camera (L2/LT)
-        dst[48 + 5]  = pad.analog[7] > 40 ? 0x80 : 0;   // BTN[5]  -> Ready Weapon / Aim (R2/RT)
-        dst[48 + 6]  = pad.analog[5] > 40 ? 0x80 : 0;   // BTN[6]  -> Strafe Left / Step L (L1/LB)
-        dst[48 + 7]  = pad.analog[4] > 40 ? 0x80 : 0;   // BTN[7]  -> Strafe Right / Step R (R1/RB)
+        // When SH3's virtual mouse cursor owns a puzzle/UI screen, A/X/B/R1 drive VK_LBUTTON/VK_RBUTTON
+        // cleanly without simultaneously firing DirectInput gamepad confirm/cancel (prevents double-clicks).
+        const bool vcursor = win32::IsVirtualCursorActive();
+        dst[48 + 0]  = pad.analog[3] > 40 ? 0x80 : 0;                    // BTN[0]  -> Map (Y)
+        dst[48 + 1]  = (!vcursor && pad.analog[0] > 40) ? 0x80 : 0;      // BTN[1]  -> Action / Enter (A)
+        dst[48 + 2]  = (!vcursor && pad.analog[2] > 40) ? 0x80 : 0;      // BTN[2]  -> Dash/Run / Cancel (X)
+        dst[48 + 3]  = (!vcursor && pad.analog[1] > 40) ? 0x80 : 0;      // BTN[3]  -> Flashlight (B)
+        dst[48 + 4]  = pad.analog[6] > 40 ? 0x80 : 0;                    // BTN[4]  -> Search View / Camera (L2/LT)
+        dst[48 + 5]  = pad.analog[7] > 40 ? 0x80 : 0;                    // BTN[5]  -> Ready Weapon / Aim (R2/RT)
+        dst[48 + 6]  = pad.analog[5] > 40 ? 0x80 : 0;                    // BTN[6]  -> Strafe Left / Step L (L1/LB)
+        dst[48 + 7]  = (!vcursor && pad.analog[4] > 40) ? 0x80 : 0;      // BTN[7]  -> Strafe Right / Step R (R1/RB)
         dst[48 + 8]  = (pad.buttons & 0x20) ? 0x80 : 0; // BTN[8]  -> Item / Inventory / Skip (Back/Select)
         dst[48 + 9]  = (pad.buttons & 0x10) ? 0x80 : 0; // BTN[9]  -> Pause (Start)
         dst[48 + 10] = (pad.buttons & 0x40) ? 0x80 : 0; // BTN[10] -> Sub Equip / Block / Reload (L3)

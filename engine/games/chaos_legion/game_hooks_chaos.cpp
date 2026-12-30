@@ -1,18 +1,27 @@
 // Game-specific hooks & configuration for Chaos Legion (PC Windows PE32, Bonus Game)
 // Reuses our unified x86 -> ARM64 + Win32/D3D8/DSound8/DInput8 -> Vulkan 1.1+ runtime.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "app/app.h"
 #include "core/config.h"
 #include "core/log.h"
 #include "core/perf_hint.h"
+#include "core/input.h"
 #include "input/pad_hub.h"
+#include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "x86_recomp_shared.h"
 
 X86_EXTERN_FUNC(__imp__sub_0055C3F0);
 X86_EXTERN_FUNC(__imp__sub_0042DD60);
+X86_EXTERN_FUNC(__imp__sub_004DE3C0);  // Per-entity projected shadow RT pass (rp 70 -> rp ~5 when skipped)
+X86_EXTERN_FUNC(__imp__sub_004E43F0);  // Gameplay camera controller tick (active when [0x00ACAD58] == 0)
+X86_EXTERN_FUNC(__imp__sub_004FB130);  // Camera matrix builder (eye=[cam+0x10], at=[cam+0x20] -> view/yaw/pitch)
 
 // D3DX8's bundled libjpeg/libpng image format probers use MSVC _setjmp3/longjmp (0x0057E6E8/0x0057E66C)
 // whenever probing non-JPEG/non-PNG files (all 2,445 Chaos Legion textures are TGA). Returning E_FAIL
@@ -97,6 +106,184 @@ X86_FUNC(sub_0042DD60) {
     __imp__sub_0042DD60(ctx, base);
 }
 
+// Optional Performance Hook: Per-entity projected shadow render-target pass (sub_004DE3C0).
+// Chaos Legion renders a separate shadow RT ([0x00A5D3D8]) for every spawned enemy and Legion
+// (60-70 Vulkan render passes per frame on mobile Mali TBDR -> 20-27ms frame stalls).
+// Controlled by the Realtime Shadows toggle in Pause Menu (shadow_quality >= 2 = Off by default).
+X86_FUNC(sub_004DE3C0) {
+    if (br::config::Current().shadow_quality >= 2u) {
+        ctx.esp += 4u;  // cdecl ret (004DEA10)
+        return;
+    }
+    __imp__sub_004DE3C0(ctx, base);
+}
+
+// Free 360-degree Touch-Swipe & Right-Stick Camera Orbit for Chaos Legion:
+// During active 3D gameplay ([0x00ACAD58] == 0), sub_004E43F0 computes Sieg's follow camera and calls
+// sub_004FB130(cam) to build yaw/pitch/orientation/view/invView/viewProj from eye ([cam+0x10]) & at ([cam+0x20]).
+// We rotate eye smoothly around at by user touch-swipe / Right Stick orbit angles, and restore the game's
+// un-orbited eye at the start of the next sub_004E43F0 tick so the native camera integrator never feedback-spins.
+namespace {
+constexpr float kChaosPi = 3.14159265358979323846f;
+
+struct ChaosOrbitCamera {
+    float yaw_off = 0.0f;
+    float pitch_off = 0.0f;
+    bool has_saved_eye = false;
+    uint32_t saved_cam_va = 0;
+    float saved_eye[3] = {0.0f, 0.0f, 0.0f};
+    float last_at[3] = {0.0f, 0.0f, 0.0f};
+    bool has_last_at = false;
+    bool prev_reset = false;
+    float recentre_time = 0.0f;
+    std::chrono::steady_clock::time_point prev_tp{};
+    bool has_tp = false;
+} g_chaos_cam;
+
+inline float ChaosReadF32(uint32_t va) {
+    uint32_t bits = kernel::R32(va);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+inline void ChaosWriteF32(uint32_t va, float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4);
+    kernel::W32(va, bits);
+}
+inline float ChaosWrapAngle(float a) {
+    while (a > kChaosPi) a -= 2.0f * kChaosPi;
+    while (a < -kChaosPi) a += 2.0f * kChaosPi;
+    return a;
+}
+}  // namespace
+
+X86_FUNC(sub_004E43F0) {
+    // Restore original un-orbited eye before Chaos Legion integrates the next frame's follow camera
+    if (g_chaos_cam.has_saved_eye && g_chaos_cam.saved_cam_va &&
+        mem::IsCommitted(g_chaos_cam.saved_cam_va + 0x1Cu)) {
+        ChaosWriteF32(g_chaos_cam.saved_cam_va + 0x10u, g_chaos_cam.saved_eye[0]);
+        ChaosWriteF32(g_chaos_cam.saved_cam_va + 0x14u, g_chaos_cam.saved_eye[1]);
+        ChaosWriteF32(g_chaos_cam.saved_cam_va + 0x18u, g_chaos_cam.saved_eye[2]);
+        g_chaos_cam.has_saved_eye = false;
+    }
+    __imp__sub_004E43F0(ctx, base);
+}
+
+X86_FUNC(sub_004FB130) {
+    const uint32_t cam = X86_MEM32(ctx.esp + 4u);
+    const bool gameplay = mem::IsCommitted(0x00ACAD58u) && (kernel::R32(0x00ACAD58u) == 0u);
+    if (!gameplay || !cam || !mem::IsCommitted(cam + 0x30u)) {
+        g_chaos_cam.yaw_off = 0.0f;
+        g_chaos_cam.pitch_off = 0.0f;
+        g_chaos_cam.has_last_at = false;
+        g_chaos_cam.has_saved_eye = false;
+        g_chaos_cam.recentre_time = 0.0f;
+        __imp__sub_004FB130(ctx, base);
+        return;
+    }
+
+    // Ensure touch-screen right-side swipe sends crisp raw deltas to ConsumeCameraInput
+    br::pad::SetSwipeToRightStick(false);
+
+    auto now = std::chrono::steady_clock::now();
+    float dt = 1.0f / 60.0f;
+    if (g_chaos_cam.has_tp) {
+        dt = std::clamp(std::chrono::duration<float>(now - g_chaos_cam.prev_tp).count(), 0.001f, 0.05f);
+    }
+    g_chaos_cam.prev_tp = now;
+    g_chaos_cam.has_tp = true;
+
+    const float ex = ChaosReadF32(cam + 0x10u);
+    const float ey = ChaosReadF32(cam + 0x14u);
+    const float ez = ChaosReadF32(cam + 0x18u);
+    const float ax = ChaosReadF32(cam + 0x20u);
+    const float ay = ChaosReadF32(cam + 0x24u);
+    const float az = ChaosReadF32(cam + 0x28u);
+
+    if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez) ||
+        !std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az)) {
+        __imp__sub_004FB130(ctx, base);
+        return;
+    }
+
+    // Reset orbit cleanly on stage transitions / big teleports
+    if (g_chaos_cam.has_last_at) {
+        float jump = std::hypot(ax - g_chaos_cam.last_at[0], az - g_chaos_cam.last_at[2]);
+        if (jump > 1500.0f) {
+            g_chaos_cam.yaw_off = 0.0f;
+            g_chaos_cam.pitch_off = 0.0f;
+            g_chaos_cam.recentre_time = 0.0f;
+        }
+    }
+    g_chaos_cam.last_at[0] = ax;
+    g_chaos_cam.last_at[1] = ay;
+    g_chaos_cam.last_at[2] = az;
+    g_chaos_cam.has_last_at = true;
+
+    float drag_dx = 0.0f, drag_dy = 0.0f, rx = 0.0f, ry = 0.0f;
+    bool l2_held = false;
+    br::pad::ConsumeCameraInput(drag_dx, drag_dy, rx, ry, l2_held);
+
+    const input::Pad pad = input::Poll(0);
+    const bool r3_reset = (pad.buttons & 0x80) != 0;
+    const bool manual_look = (std::hypot(drag_dx, drag_dy) > 0.5f) || (std::hypot(rx, ry) > 0.10f);
+
+    constexpr float kTouchYawSens    = 0.0052f;
+    constexpr float kTouchPitchSens  = 0.0036f;
+    constexpr float kStickYawSpeed   = 2.60f;
+    constexpr float kStickPitchSpeed = 1.65f;
+    const float sx = rx * std::fabs(rx);
+    const float sy = ry * std::fabs(ry);
+
+    // D3D left-handed (+X right, +Y up, +Z forward):
+    // Swiping right (+drag_dx) orbits eye counter-clockwise (-yaw_off) so camera turns right.
+    // Swiping down (+drag_dy) raises eye (+pitch_off) so camera tilts down.
+    g_chaos_cam.yaw_off   = ChaosWrapAngle(g_chaos_cam.yaw_off - drag_dx * kTouchYawSens - sx * kStickYawSpeed * dt);
+    g_chaos_cam.pitch_off = std::clamp(g_chaos_cam.pitch_off + drag_dy * kTouchPitchSens - sy * kStickPitchSpeed * dt,
+                                       -0.55f, 0.75f);
+
+    if (r3_reset && !g_chaos_cam.prev_reset) {
+        g_chaos_cam.recentre_time = 0.25f;
+    }
+    g_chaos_cam.prev_reset = r3_reset;
+    if (manual_look) {
+        g_chaos_cam.recentre_time = 0.0f;
+    }
+    if (g_chaos_cam.recentre_time > 0.0f) {
+        float t = std::min(1.0f, dt / g_chaos_cam.recentre_time);
+        g_chaos_cam.yaw_off = ChaosWrapAngle(g_chaos_cam.yaw_off * (1.0f - t));
+        g_chaos_cam.pitch_off *= (1.0f - t);
+        g_chaos_cam.recentre_time = std::max(0.0f, g_chaos_cam.recentre_time - dt);
+    }
+
+    const float ox = ex - ax;
+    const float oy = ey - ay;
+    const float oz = ez - az;
+    const float dist = std::sqrt(ox * ox + oy * oy + oz * oz);
+    if (dist > 1.0f && (std::fabs(g_chaos_cam.yaw_off) > 0.0005f || std::fabs(g_chaos_cam.pitch_off) > 0.0005f)) {
+        g_chaos_cam.saved_cam_va = cam;
+        g_chaos_cam.saved_eye[0] = ex;
+        g_chaos_cam.saved_eye[1] = ey;
+        g_chaos_cam.saved_eye[2] = ez;
+        g_chaos_cam.has_saved_eye = true;
+
+        const float base_horiz = std::hypot(ox, oz);
+        const float base_yaw = std::atan2(ox, oz);
+        const float base_pitch = std::atan2(oy, base_horiz);
+
+        const float new_yaw = ChaosWrapAngle(base_yaw + g_chaos_cam.yaw_off);
+        const float new_pitch = std::clamp(base_pitch + g_chaos_cam.pitch_off, 0.06f, 1.12f);
+        const float new_horiz = dist * std::cos(new_pitch);
+
+        ChaosWriteF32(cam + 0x10u, ax + new_horiz * std::sin(new_yaw));
+        ChaosWriteF32(cam + 0x14u, ay + dist * std::sin(new_pitch));
+        ChaosWriteF32(cam + 0x18u, az + new_horiz * std::cos(new_yaw));
+    }
+
+    __imp__sub_004FB130(ctx, base);
+}
+
 namespace app {
 
 uint32_t ConsoleLanguage() {
@@ -118,8 +305,8 @@ const GameInfo kGame = {
     []() {
         br::config::Load();
         br::perf::JoinThread();
-        // Touch-screen right-side swipe pans camera (Right Stick) cleanly in Chaos Legion
-        br::pad::SetSwipeToRightStick(true);
+        // Route touch-screen right-side swipe to our free 360-degree orbit camera hook (sub_004FB130)
+        br::pad::SetSwipeToRightStick(false);
         LOGI("game: Chaos Legion (PC Native Vulkan Bonus) initialized [lang=%u, scale=%u%%, fps=%u, aspect=%u]",
              br::config::Current().console_language,
              br::config::Current().render_scale,

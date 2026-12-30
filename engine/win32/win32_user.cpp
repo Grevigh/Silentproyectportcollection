@@ -1,6 +1,8 @@
 // Win32 USER32 bridge for Silent Hill 3 (PC) -> SDL3 / Android window & event loop
 #include "win32/win32_bridge.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -24,6 +26,11 @@ std::thread::id g_gui_tid{};
 uint32_t g_win_w = 1024;
 uint32_t g_win_h = 768;
 bool g_quit = false;
+
+std::atomic<int32_t> g_cursor_x{-1};
+std::atomic<int32_t> g_cursor_y{-1};
+std::atomic<uint32_t> g_cursor_btns{0};
+std::atomic<bool> g_cursor_active{false};
 
 struct Msg {
     uint32_t hwnd, msg, wparam, lparam;
@@ -78,6 +85,30 @@ uint32_t MainWindowWidth() { return g_win_w; }
 uint32_t MainWindowHeight() { return g_win_h; }
 void SetMainWindowSize(uint32_t w, uint32_t h) {
     if (w > 0 && h > 0) { g_win_w = w; g_win_h = h; }
+}
+
+void SetVirtualCursorPos(int32_t x, int32_t y) {
+    int32_t max_x = std::max<int32_t>(1, int32_t(g_win_w)) - 1;
+    int32_t max_y = std::max<int32_t>(1, int32_t(g_win_h)) - 1;
+    g_cursor_x.store(std::clamp(x, 0, max_x), std::memory_order_relaxed);
+    g_cursor_y.store(std::clamp(y, 0, max_y), std::memory_order_relaxed);
+}
+void GetVirtualCursorPos(int32_t& x, int32_t& y) {
+    int32_t cx = g_cursor_x.load(std::memory_order_relaxed);
+    int32_t cy = g_cursor_y.load(std::memory_order_relaxed);
+    x = (cx >= 0) ? cx : int32_t(g_win_w / 2);
+    y = (cy >= 0) ? cy : int32_t(g_win_h / 2);
+}
+void SetVirtualCursorButtons(bool lbutton, bool rbutton, bool mbutton) {
+    uint32_t m = (lbutton ? 1u : 0u) | (rbutton ? 2u : 0u) | (mbutton ? 4u : 0u);
+    g_cursor_btns.store(m, std::memory_order_relaxed);
+}
+void SetVirtualCursorActive(bool active) {
+    g_cursor_active.store(active, std::memory_order_relaxed);
+    if (!active) g_cursor_btns.store(0u, std::memory_order_relaxed);
+}
+bool IsVirtualCursorActive() {
+    return g_cursor_active.load(std::memory_order_relaxed);
 }
 
 WIN32_STDCALL(RegisterClassA, 1) {
@@ -180,13 +211,27 @@ WIN32_STDCALL(SendMessageA, 4) {
 WIN32_STDCALL(ClientToScreen, 2) { return 1u; }
 WIN32_STDCALL(ScreenToClient, 2) { return 1u; }
 WIN32_STDCALL(GetCursorPos, 1) {
-    if (a[0]) { W32(a[0], g_win_w / 2); W32(a[0] + 4, g_win_h / 2); }
+    if (a[0]) {
+        int32_t cx = 0, cy = 0;
+        GetVirtualCursorPos(cx, cy);
+        W32(a[0], uint32_t(cx));
+        W32(a[0] + 4, uint32_t(cy));
+    }
     return 1u;
 }
-WIN32_STDCALL(SetCursorPos, 2) { return 1u; }
+WIN32_STDCALL(SetCursorPos, 2) {
+    SetVirtualCursorPos(int32_t(a[0]), int32_t(a[1]));
+    return 1u;
+}
 WIN32_STDCALL(SetCursor, 1) { return 0u; }
 WIN32_STDCALL(ClipCursor, 1) { return 1u; }
-WIN32_STDCALL(GetKeyState, 1) { return 0u; }
+WIN32_STDCALL(GetKeyState, 1) {
+    uint32_t btns = g_cursor_btns.load(std::memory_order_relaxed);
+    if (a[0] == 1u) return (btns & 1u) ? 0x8000u : 0u;  // VK_LBUTTON
+    if (a[0] == 2u) return (btns & 2u) ? 0x8000u : 0u;  // VK_RBUTTON
+    if (a[0] == 4u) return (btns & 4u) ? 0x8000u : 0u;  // VK_MBUTTON
+    return 0u;
+}
 WIN32_STDCALL(GetSystemMetrics, 1) {
     switch (a[0]) {
         case 0: return g_win_w;  // SM_CXSCREEN

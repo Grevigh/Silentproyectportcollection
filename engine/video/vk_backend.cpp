@@ -1607,10 +1607,11 @@ void ReadGuestPoint(uint32_t points, uint32_t i, int32_t& x, int32_t& y) {
 uint32_t ScaleUnsigned(int32_t v, float sc) { return uint32_t(uint32_t(v) * sc); }
 
 bool NeedsMali11Compat(const VkPhysicalDeviceProperties& p, uint32_t driver, br::gpu_profile::Kind kind) {
+    // Cover all Arm proprietary Vulkan 1.1 Mali GPUs (Helio G100/G99/G96/G88/G85/G80, Mali-G57/G52/G76/G72).
+    // Uses per-slot streaming video isolation, inline FMV upload, negative base_vertex rebasing, and safe Vulkan 1.1 sync.
     return kind == br::gpu_profile::Kind::MaliLegacy && p.vendorID == 0x13B5 &&
            (!driver || driver == VK_DRIVER_ID_ARM_PROPRIETARY) &&
-           p.apiVersion >= VK_API_VERSION_1_1 && p.apiVersion < VK_API_VERSION_1_2 &&
-           p.driverVersion == 0x08001000 && br::gpu_profile::ContainsCI(p.deviceName, "Mali-G57");
+           p.apiVersion >= VK_API_VERSION_1_1 && p.apiVersion < VK_API_VERSION_1_2;
 }
 
 bool IsPackedVideo(uint32_t format) { return format == 0x24 || format == 0x25; }
@@ -1838,9 +1839,10 @@ private:
     VkImageView BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                   DrawTextures& stages);
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
-                                 DrawTextures& stages);
+                                 DrawTextures& stages, bool streaming_video = false);
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key, bool use_r5g6b5 = false);
-    void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
+    void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours,
+                       bool streaming_video = false);
     void BuildPipelineKey(const State& s, const Assembled& a, const DrawShaders& sh, PsoKey& k);
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
     void ClearTarget(Target& t, const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
@@ -2496,7 +2498,7 @@ bool VulkanBackend::CreateDevice() {
          timeline_ok_ ? "timeline" : "fences", depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" :
          depth_fmt_ == VK_FORMAT_D32_SFLOAT_S8_UINT ? "D32S8" : "D16S8",
          bc_mode, int(dyn_state13_), int(store_op_none_), int(feats_.robustBufferAccess),
-         mali11_compat_ ? "mali-g57-vk11" : "default");
+         mali11_compat_ ? "mali-vk11" : "default");
     return true;
 }
 
@@ -4258,7 +4260,7 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
 }
 
 void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p,
-                                  const uint32_t* colours) {
+                                  const uint32_t* colours, bool streaming_video) {
     gpu::g_perf_tex_up.fetch_add(1, std::memory_order_relaxed);
 #ifdef SH_GAME_SH2
     if (sh2::trace::gpu.recording) {
@@ -4274,7 +4276,7 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
     // Use the frame's pre-pass upload_cb whenever this texture has not yet been sampled or uploaded
     // in the current frame: avoids calling EndRender() mid-frame and prevents Mali/Adreno TBDR tile flushes!
     const uint64_t cur_frame = presents_ + 1;
-    const bool inline_video = mali11_compat_ && IsPackedVideo(d.format);
+    const bool inline_video = mali11_compat_ && (IsPackedVideo(d.format) || streaming_video);
     const bool use_upload_cb = !inline_video && (tx.sampled_frame != cur_frame && tx.upload_frame != cur_frame);
     VkCommandBuffer cmd = Cb();
     auto barrier_on = [&](VkCommandBuffer c, Image& im, VkImageLayout to) {
@@ -4408,11 +4410,12 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
 }
 
 VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
-                                            DrawTextures& stages) {
+                                            DrawTextures& stages, bool streaming_video) {
     TexInfo& info = stages.info[stage];
     StagePalette palette;
     ReadStagePalette(s, stage, d, palette);
-    const uint32_t slot = (mali11_compat_ && IsPackedVideo(d.format)) ? (1u + uint32_t(frame_ % kFrames)) : palette.va;
+    const bool is_video = IsPackedVideo(d.format) || streaming_video;
+    const uint32_t slot = (mali11_compat_ && is_video) ? (1u + uint32_t(frame_ % kFrames)) : palette.va;
     const uint64_t key = uint64_t(slot) << 32 | d.data;
     auto& tf = tex_fast_[((key >> 5) ^ (key >> 19)) & 63u];
     Tex* tp = (tf.t && tf.key == key) ? tf.t : nullptr;
@@ -4447,7 +4450,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         // instead of re-hashing RAM frequently on mobile memory buses.
         // Streaming YUV video textures (YUY2=0x24, UYVY=0x25) are updated every frame via guest LockRect
         // without MarkDirty, so always check their signature to avoid 1-second freezes after black intro frames.
-        bool streaming_yuv = (d.format == 0x24 || d.format == 0x25);
+        bool streaming_yuv = is_video;
 #if defined(SH_GAME_SH3_PC) || defined(SH_GAME_CHAOS)
         // PC Direct3D8 writes textures exclusively via LockRect/UnlockRect/UpdateTexture (which bump DirtyEpoch),
         // so once a static texture is uploaded, skip periodic full-RAM MemSig re-hashing to avoid mobile bus spikes.
@@ -4478,7 +4481,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
                 }
                 t.sig = sig;
                 t.stable = 0;
-                UploadTexture(t, d, fi, raw_p, palette.va ? palette.colours : nullptr);
+                UploadTexture(t, d, fi, raw_p, palette.va ? palette.colours : nullptr, is_video);
             } else if (t.stable < 16) {
                 t.stable++;
             }
@@ -4547,7 +4550,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
             return BindTargetTexture(s, stage, d, tit->second, true, stages);
         }
     }
-    return BindGuestTexture(s, stage, d, fi, stages);
+    return BindGuestTexture(s, stage, d, fi, stages, is_xmv);
 }
 
 bool VulkanBackend::BindStageTextures(const State& s, DrawTextures& stages) {

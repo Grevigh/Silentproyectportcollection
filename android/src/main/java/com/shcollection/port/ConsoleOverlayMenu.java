@@ -330,14 +330,15 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 settings.aspectMode = (settings.aspectMode + (dir == 0 ? 1 : dir) + aspects.length) % aspects.length;
             });
 
-            if (!"sh4".equals(ProjectStorage.getActiveGame())) {
+            final String activeGame = ProjectStorage.getActiveGame();
+            if (!ProjectStorage.GAME_SH4.equals(activeGame) && !ProjectStorage.GAME_CHAOS.equals(activeGame)) {
                 addToggleRow("Film Grain / Noise", () -> settings.filmGrain, v -> {
                     settings.filmGrain = v;
                     settings.perfPreset = SettingsStore.PRESET_CUSTOM;
                 });
             }
 
-            if (ProjectStorage.GAME_SH3.equals(ProjectStorage.getActiveGame())) {
+            if (ProjectStorage.GAME_SH3.equals(activeGame) || ProjectStorage.GAME_CHAOS.equals(activeGame)) {
                 addToggleRow("Realtime Shadows", () -> settings.shadowQuality < 2, v -> {
                     settings.shadowQuality = v ? 0 : 2;
                     settings.perfPreset = SettingsStore.PRESET_CUSTOM;

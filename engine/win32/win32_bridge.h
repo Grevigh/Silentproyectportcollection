@@ -41,6 +41,13 @@ uint32_t MainWindowWidth();
 uint32_t MainWindowHeight();
 void SetMainWindowSize(uint32_t w, uint32_t h);
 
+// Virtual mouse cursor (used by SH3 PC puzzles such as Shakespeare books and keypads)
+void SetVirtualCursorPos(int32_t x, int32_t y);
+void GetVirtualCursorPos(int32_t& x, int32_t& y);
+void SetVirtualCursorButtons(bool lbutton, bool rbutton, bool mbutton = false);
+void SetVirtualCursorActive(bool active);
+bool IsVirtualCursorActive();
+
 // Subsystem registrars (called by ResolvePeImports)
 void RegisterKernelImports();
 void RegisterUserImports();
