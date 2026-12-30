@@ -23,6 +23,9 @@ X86_EXTERN_FUNC(__imp__sub_0042DD60);
 X86_EXTERN_FUNC(__imp__sub_004DE3C0);  // Per-entity projected shadow RT pass
 X86_EXTERN_FUNC(__imp__sub_00488780);  // PS2 GS framebuffer-feedback post-effect dispatcher
 X86_EXTERN_FUNC(__imp__sub_004E2E30);  // Official PC RenderTarget / Multi-RT capability probe ([0x005D635C])
+X86_EXTERN_FUNC(__imp__sub_00542EC0);  // D3D8 projection matrix builder (w, h, zNear, zFar)
+X86_EXTERN_FUNC(__imp__sub_005471A0);  // D3D8 per-mesh 8-corner AABB frustum culler (reads 0x01B4E528)
+X86_EXTERN_FUNC(__imp__sub_004EC9D0);  // PS2-port entity/stage 6-plane frustum culler (reads 0x00AD2A38)
 X86_EXTERN_FUNC(__imp__sub_004316B0);  // Master DualShock2 pad packet builder (buttons + 360-deg analog sticks)
 X86_EXTERN_FUNC(__imp__sub_004E43F0);  // Gameplay camera controller tick (native wall collision + RS orbit)
 
@@ -201,6 +204,81 @@ X86_FUNC(sub_00488780) {
         if (mem::IsCommitted(0x00AD638Cu)) X86_MEM16(0x00AD638Cu) = 0u;
     }
     __imp__sub_00488780(ctx, base);
+}
+
+// Keep full PC draw distance (zFar = 1024.0f) in Direct-to-Backbuffer mode ([0x005D635C] == 0):
+// sub_004E7360 normally passes zFar=1024.0f when [0x005D635C]==1, but shrinks zFar to
+// int([0x00AD9D34] + 32.0f) on its 2003 low-spec fallback path, clipping mid-ground archways
+// and buildings into white sky whenever the camera backs up.
+X86_FUNC(sub_00542EC0) {
+    if (mem::IsCommitted(0x005D635Cu) && X86_MEM32(0x005D635Cu) == 0u) {
+        const uint32_t zn_bits = X86_MEM32(ctx.esp + 0x0Cu);
+        const uint32_t zf_bits = X86_MEM32(ctx.esp + 0x10u);
+        float zn = 0.0f, zf = 0.0f;
+        std::memcpy(&zn, &zn_bits, 4);
+        std::memcpy(&zf, &zf_bits, 4);
+        if (std::fabs(zn - 2.0f) < 0.01f && std::isfinite(zf) && zf > 0.0f && zf < 1024.0f) {
+            constexpr float kNormalPcFar = 1024.0f;
+            uint32_t out_bits = 0;
+            std::memcpy(&out_bits, &kNormalPcFar, 4);
+            X86_MEM32(ctx.esp + 0x10u) = out_bits;
+        }
+    }
+    __imp__sub_00542EC0(ctx, base);
+}
+
+namespace {
+inline float ChaosCullXScale() {
+    const uint32_t am = br::config::Current().aspect_mode;
+    if (am == 2u) return 0.50f;  // Fill / 20:9-24:9 ultrawide (matches Hor+ Flatten() + margin)
+    if (am == 1u) return 0.68f;  // 16:9 widescreen + margin
+    return 1.0f;                 // Original 4:3
+}
+}  // namespace
+
+// Widescreen-aware CPU frustum culling (D3D8 8-corner AABB culler, reads View*Proj at 0x01B4E528):
+// Temporarily scales column 0 (clip.x) of 0x01B4E528 so stage tiles & buildings at the left/right
+// edges of 16:9 and 20:9 ultrawide displays are not culled by the game's original 4:3 frustum.
+X86_FUNC(sub_005471A0) {
+    const float sx = ChaosCullXScale();
+    if (sx < 0.99f && mem::IsCommitted(0x01B4E564u)) {
+        uint32_t saved[4];
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t va = 0x01B4E528u + uint32_t(i) * 0x10u;
+            saved[i] = X86_MEM32(va);
+            float v = 0.0f;
+            std::memcpy(&v, &saved[i], 4);
+            v *= sx;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            X86_MEM32(va) = bits;
+        }
+        __imp__sub_005471A0(ctx, base);
+        for (int i = 0; i < 4; ++i) {
+            X86_MEM32(0x01B4E528u + uint32_t(i) * 0x10u) = saved[i];
+        }
+        return;
+    }
+    __imp__sub_005471A0(ctx, base);
+}
+
+// Widescreen-aware CPU frustum culling (PS2-port 6-plane culler, reads diagonal clip proj 0x00AD2A38):
+// Temporarily scales [0x00AD2A38] (M[0][0], horizontal clip scale) to match 16:9 / 20:9 Hor+ width.
+X86_FUNC(sub_004EC9D0) {
+    const float sx = ChaosCullXScale();
+    if (sx < 0.99f && mem::IsCommitted(0x00AD2A38u)) {
+        const uint32_t saved = X86_MEM32(0x00AD2A38u);
+        float v = 0.0f;
+        std::memcpy(&v, &saved, 4);
+        v *= sx;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, 4);
+        X86_MEM32(0x00AD2A38u) = bits;
+        __imp__sub_004EC9D0(ctx, base);
+        X86_MEM32(0x00AD2A38u) = saved;
+        return;
+    }
+    __imp__sub_004EC9D0(ctx, base);
 }
 
 // True 360-degree Analog Left Stick + Native Right Stick Camera + Wall-Safe Touch Orbit for Chaos Legion:
