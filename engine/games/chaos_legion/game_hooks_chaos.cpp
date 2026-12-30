@@ -21,6 +21,7 @@ X86_EXTERN_FUNC(__imp__sub_0055C3F0);
 X86_EXTERN_FUNC(__imp__sub_0056F300);  // libvorbis floor1_inverse2 (guard FLOOR1_fromdB_LOOKUP[256] OOB)
 X86_EXTERN_FUNC(__imp__sub_0042DD60);
 X86_EXTERN_FUNC(__imp__sub_004DE3C0);  // Per-entity projected shadow RT pass
+X86_EXTERN_FUNC(__imp__sub_00488780);  // PS2 GS framebuffer-feedback post-effect dispatcher
 X86_EXTERN_FUNC(__imp__sub_004E2E30);  // Official PC RenderTarget / Multi-RT capability probe ([0x005D635C])
 X86_EXTERN_FUNC(__imp__sub_004316B0);  // Master DualShock2 pad packet builder (buttons + 360-deg analog sticks)
 X86_EXTERN_FUNC(__imp__sub_004E43F0);  // Gameplay camera controller tick (native wall collision + RS orbit)
@@ -185,6 +186,21 @@ X86_FUNC(sub_004DE3C0) {
         return;
     }
     __imp__sub_004DE3C0(ctx, base);
+}
+
+// Guard PS2 GS framebuffer-feedback post-effects (Ultimate radial blur / screen glow) in
+// Direct-to-Backbuffer mode ([0x005D6348] == 0): without offscreen RT#1, modes 1..7 bind a
+// NULL texture and draw full-screen additive solid-white quads that bleach the stage white.
+X86_FUNC(sub_00488780) {
+    if (mem::IsCommitted(0x005D6348u) && X86_MEM32(0x005D6348u) == 0u) {
+        if (mem::IsCommitted(0x0069D271u)) {
+            X86_MEM8(0x0069D270u) = 0u;
+            X86_MEM8(0x0069D271u) = 0u;
+        }
+        if (mem::IsCommitted(0x0069D891u)) X86_MEM8(0x0069D891u) = 0u;
+        if (mem::IsCommitted(0x00AD638Cu)) X86_MEM16(0x00AD638Cu) = 0u;
+    }
+    __imp__sub_00488780(ctx, base);
 }
 
 // True 360-degree Analog Left Stick + Native Right Stick Camera + Wall-Safe Touch Orbit for Chaos Legion:
