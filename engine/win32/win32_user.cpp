@@ -227,9 +227,10 @@ WIN32_STDCALL(SetCursor, 1) { return 0u; }
 WIN32_STDCALL(ClipCursor, 1) { return 1u; }
 WIN32_STDCALL(GetKeyState, 1) {
     uint32_t btns = g_cursor_btns.load(std::memory_order_relaxed);
-    if (a[0] == 1u) return (btns & 1u) ? 0x8000u : 0u;  // VK_LBUTTON
-    if (a[0] == 2u) return (btns & 2u) ? 0x8000u : 0u;  // VK_RBUTTON
-    if (a[0] == 4u) return (btns & 4u) ? 0x8000u : 0u;  // VK_MBUTTON
+    // Return 0xFF80 (sets both bit 15 and bit 7): SH3's sub_00600920 tests `al & 0x80` (bit 7)!
+    if (a[0] == 1u) return (btns & 1u) ? 0xFF80u : 0u;  // VK_LBUTTON
+    if (a[0] == 2u) return (btns & 2u) ? 0xFF80u : 0u;  // VK_RBUTTON
+    if (a[0] == 4u) return (btns & 4u) ? 0xFF80u : 0u;  // VK_MBUTTON
     return 0u;
 }
 WIN32_STDCALL(GetSystemMetrics, 1) {

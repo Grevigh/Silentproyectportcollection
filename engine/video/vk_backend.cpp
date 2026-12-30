@@ -881,8 +881,6 @@ void ReplaceOnce(std::string& src, const std::string& from, const std::string& t
 //  - Full-screen fades and RT post-process passes pass ext.x = 1.0 to span the full width
 std::string VertexProgram(const VertexShader& vs, uint16_t regs, uint64_t decode) {
     std::string src = VertexProgramHlsl(vs.program, regs, decode);
-    ReplaceOnce(src, "    p.w = magclamp(p.w);\n",
-                "    p.w = p.w == 0 ? 1 : magclamp(p.w);\n");
     ReplaceOnce(src, kClipX, "    q.x = (p.x * 2 / surf.x - 1) * (ext.x > 0 ? ext.x : 1);\n");
     return src;
 }
@@ -2388,11 +2386,9 @@ bool VulkanBackend::CreateDevice() {
     feats_.fillModeNonSolid = f2.features.fillModeNonSolid;
     feats_.textureCompressionBC = f2.features.textureCompressionBC;
     feats_.textureCompressionETC2 = f2.features.textureCompressionETC2;
-#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-    // Bound vertex and uniform fetches on older Mali drivers running guest draws.
-    if (profile_.kind == br::gpu_profile::Kind::MaliLegacy && api_ < VK_API_VERSION_1_2)
-        feats_.robustBufferAccess = f2.features.robustBufferAccess;
-#endif
+    // Keep robustBufferAccess disabled on Arm Mali Vulkan 1.1: Valhall r32p1 (Mali-G57 08001000)
+    // miscompiles bounds-checked dynamic UBO arrays (c[192]) when robustBufferAccess=1, dropping 3D draws.
+    // Our shaders already clamp c[clamp(a0 + N, 0, 191)] and RawReadable validates vertex buffer bounds.
     bc_ = feats_.textureCompressionBC && !profile_.prefer_etc2;
     VkPhysicalDeviceFeatures2 on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain()};
     on.features = feats_;

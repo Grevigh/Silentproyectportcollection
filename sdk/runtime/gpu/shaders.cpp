@@ -203,10 +203,10 @@ std::string VsInputs(uint16_t regs, uint64_t decode) {
 
 const char* kVsEpilogue = R"(
     VOut o;
-    precise float4 p = oPos;
+    float4 p = oPos;
     float pw_m = clamp(abs(p.w), 5.42101e-20, 1.84467e+19);
-    p.w = p.w < 0.0 ? -pw_m : pw_m;
-    precise float4 q;
+    p.w = p.w == 0.0 ? 1.0 : (p.w < 0.0 ? -pw_m : pw_m);
+    float4 q;
     // full screen passes drawn half a pixel up-left for the console's integer pixel centers stop half a pixel short
     // of the far edges on D3D12's, which upscaled leaves the last host columns and rows undrawn
     // surf.w set: a point, which stays put since pulled out it would leave the target
@@ -242,7 +242,7 @@ const char* kVsEpilogue = R"(
 const char* kVsPrologue = R"(
     int a0 = 0;
     float4 R0 = 0, R1 = 0, R2 = 0, R3 = 0, R4 = 0, R5 = 0, R6 = 0, R7 = 0, R8 = 0, R9 = 0, R10 = 0, R11 = 0;
-    precise float4 oPos = 0;
+    float4 oPos = 0;
     float4 mr = 0, ir = 0;
     float ilu_t = 0.0, ilu_m = 0.0, ilu_e = 0.0;
     float4 oD0 = float4(0, 0, 0, 1), oD1 = float4(0, 0, 0, 1), oB0 = float4(0, 0, 0, 1), oB1 = float4(0, 0, 0, 1), oFog = float4(1, 0, 0, 0), oPts = 1;

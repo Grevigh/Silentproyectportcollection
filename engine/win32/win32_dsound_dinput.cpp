@@ -830,9 +830,12 @@ void FillJoyStateFromPad(uint8_t* dst, uint32_t cb, const input::Pad& pad, const
     //   pad.analog: [0]=A, [1]=B, [2]=X, [3]=Y, [4]=RB/R1, [5]=LB/L1, [6]=LT/L2, [7]=RT/R2
     //   pad.buttons: 0x01=Up, 0x02=Down, 0x04=Left, 0x08=Right, 0x10=Start, 0x20=Back, 0x40=L3, 0x80=R3
     if (cb >= 48 + 16) {
-        // When SH3's virtual mouse cursor owns a puzzle/UI screen, A/X/B/R1 drive VK_LBUTTON/VK_RBUTTON
-        // cleanly without simultaneously firing DirectInput gamepad confirm/cancel (prevents double-clicks).
-        const bool vcursor = win32::IsVirtualCursorActive();
+        // When SH3's virtual mouse cursor owns a puzzle/UI screen (and user is NOT actively pressing
+        // D-Pad/Left Stick), A/X/B/R1 drive VK_LBUTTON/VK_RBUTTON cleanly without double-clicking.
+        const bool dpad_or_ls = ((pad.buttons & 0x0Fu) != 0) ||
+                                (std::abs(int(pad.lx)) > 10000) ||
+                                (std::abs(int(pad.ly)) > 10000);
+        const bool vcursor = !dpad_or_ls && win32::IsVirtualCursorActive();
         dst[48 + 0]  = pad.analog[3] > 40 ? 0x80 : 0;                    // BTN[0]  -> Map (Y)
         dst[48 + 1]  = (!vcursor && pad.analog[0] > 40) ? 0x80 : 0;      // BTN[1]  -> Action / Enter (A)
         dst[48 + 2]  = (!vcursor && pad.analog[2] > 40) ? 0x80 : 0;      // BTN[2]  -> Dash/Run / Cancel (X)

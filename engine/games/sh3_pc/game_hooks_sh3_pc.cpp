@@ -684,11 +684,9 @@ void Sh3UpdateOtsCamera(const X86Context& ctx, uint8_t* base) {
         g_sh3_ots.active = false;
         g_sh3_ots.prev_l2 = false;
         ++g_sh3_ots.inactive_frames;
-        // Re-enable touch swipe -> Right Stick when in Classic mode or native Search View,
-        // unless the puzzle virtual cursor currently owns raw touch-swipe deltas.
-        if (!win32::IsVirtualCursorActive()) {
-            br::pad::SetSwipeToRightStick(true);
-        }
+        // Re-enable touch swipe -> Right Stick ONLY during Classic gameplay / Search View;
+        // keep raw touch-drag deltas during non-gameplay puzzles/menus so the virtual cursor glides 1:1!
+        br::pad::SetSwipeToRightStick(Sh3InGameplay());
         return;
     }
 
@@ -1120,18 +1118,20 @@ X86_FUNC(sub_00436180) {
 }
 
 // Virtual Mouse Cursor for SH3 PC Puzzles (Shakespeare Anthology books, Bakery/Hospital keypads,
-// Tarot cards, etc.): SH3 hides its native 2D hand/arrow cursor (sub_004DD300) unless GetCursorPos
-// moves and sub_00600B30 enables clickable hitboxes ([0x070E641A] = 1). Drive the native cursor via
-// right-side touch swipe (trackpad style) or Right Stick + A/R1 = Left Click, X/B = Right Click.
-// Pressing D-Pad / Left Stick yields immediately back to native console navigation with zero conflicts.
+// Tarot cards, menus): SH3 polls GetCursorPos & GetKeyState in sub_00600920 and renders its native
+// 2D hand/arrow cursor (sub_004DD300) when mouse movement sets [0x070E6410] >= 3 and hitboxes are active.
+// By default, D-Pad / Left Stick + A/X/B run 100% natively with zero delay. The moment the player swipes
+// the right screen or moves Right Stick on any non-gameplay screen (puzzles/menus), the native cursor
+// appears immediately and tracks 1:1 with A/R1 = Left Click, X/B = Right Click; touching D-Pad/Left Stick
+// yields instantaneously back to native gamepad navigation.
 namespace {
 struct Sh3VirtualCursorState {
     uint64_t frame_tick = 0;
     uint64_t last_request_tick = 0;
     bool active = false;
-    bool auto_shown_puzzle = false;
-    float x = 512.0f;
-    float y = 384.0f;
+    bool initialized = false;
+    float x = 320.0f;
+    float y = 240.0f;
 } g_sh3_cursor;
 }  // namespace
 
@@ -1143,25 +1143,30 @@ X86_FUNC(sub_00600B30) {
 X86_FUNC(sub_00600920) {
     ++g_sh3_cursor.frame_tick;
     const bool in_gameplay = Sh3InGameplay();
-    const bool hitbox_screen = !in_gameplay &&
-                               (g_sh3_cursor.last_request_tick > 0) &&
-                               (g_sh3_cursor.frame_tick - g_sh3_cursor.last_request_tick <= 6);
 
-    if (!hitbox_screen) {
+    if (in_gameplay) {
         if (g_sh3_cursor.active) {
             g_sh3_cursor.active = false;
             win32::SetVirtualCursorActive(false);
         }
-        g_sh3_cursor.auto_shown_puzzle = false;
+        g_sh3_cursor.initialized = false;
         __imp__sub_00600920(ctx, base);
         return;
     }
 
-    // Route touch swipe directly to raw drag deltas so finger movement glides the cursor 1:1.
+    // Read SH3's actual internal viewport dimensions ([0x0072C780] x [0x0072C784], e.g. 640x480 after Reset)
+    // so cursor coordinates map accurately into SH3's [0..512] virtual space without clipping off-screen!
+    uint32_t sh3_w = (mem::IsCommitted(0x0072C780u) && kernel::R32(0x0072C780u) >= 320u)
+        ? kernel::R32(0x0072C780u) : std::max<uint32_t>(640u, win32::MainWindowWidth());
+    uint32_t sh3_h = (mem::IsCommitted(0x0072C784u) && kernel::R32(0x0072C784u) >= 240u)
+        ? kernel::R32(0x0072C784u) : std::max<uint32_t>(480u, win32::MainWindowHeight());
+    const float win_w = float(sh3_w);
+    const float win_h = float(sh3_h);
+
+    // Keep raw touch-drag deltas routed to ConsumeCameraInput whenever not in 3D gameplay
+    // so swiping on any puzzle screen immediately wakes and glides the SH3 mouse cursor.
     br::pad::SetSwipeToRightStick(false);
 
-    const float win_w = float(std::max<uint32_t>(320u, win32::MainWindowWidth()));
-    const float win_h = float(std::max<uint32_t>(240u, win32::MainWindowHeight()));
     const float dt = g_sh3_custom_dt_valid ? std::clamp(g_sh3_last_dt_sec, 0.004f, 0.05f) : (1.0f / 60.0f);
 
     float drag_dx = 0.0f, drag_dy = 0.0f, rx = 0.0f, ry = 0.0f;
@@ -1174,27 +1179,14 @@ X86_FUNC(sub_00600920) {
                                 (std::abs(int(pad.ly)) > 10000);
     const bool moved_cursor = (std::hypot(drag_dx, drag_dy) > 0.5f) || (std::hypot(rx, ry) > 0.12f);
 
-    // When entering a close-up puzzle (event_id != -1, not paused), immediately show the native cursor
-    // centered on screen so players immediately see the pointer on Shakespeare books / keypads.
-    const int32_t event_id = mem::IsCommitted(kSh3EventIdAddr) ? int32_t(kernel::R32(kSh3EventIdAddr)) : -1;
-    const uint8_t paused = mem::IsCommitted(kSh3PauseActiveAddr) ? Sh3ReadU8(kSh3PauseActiveAddr) : 0u;
-    if (event_id != -1 && paused == 0u && !g_sh3_cursor.auto_shown_puzzle) {
-        g_sh3_cursor.x = win_w * 0.5f;
-        g_sh3_cursor.y = win_h * 0.5f;
-        win32::SetVirtualCursorPos(int32_t(g_sh3_cursor.x), int32_t(g_sh3_cursor.y));
-        g_sh3_cursor.active = true;
-        g_sh3_cursor.auto_shown_puzzle = true;
-    }
-
     if (dpad_or_lstick && !moved_cursor) {
-        // Yield seamlessly to D-Pad / Left Stick menu & keypad navigation
+        // Yield immediately to D-Pad / Left Stick with zero delay
         g_sh3_cursor.active = false;
     } else if (moved_cursor) {
-        if (!g_sh3_cursor.active) {
-            int32_t cx = 0, cy = 0;
-            win32::GetVirtualCursorPos(cx, cy);
-            g_sh3_cursor.x = float(cx);
-            g_sh3_cursor.y = float(cy);
+        if (!g_sh3_cursor.initialized) {
+            g_sh3_cursor.x = win_w * 0.5f;
+            g_sh3_cursor.y = win_h * 0.5f;
+            g_sh3_cursor.initialized = true;
         }
         g_sh3_cursor.active = true;
         const float touch_scale = (win_w / 720.0f) * 1.15f;
@@ -1219,9 +1211,11 @@ X86_FUNC(sub_00600920) {
 
     __imp__sub_00600920(ctx, base);
 
-    // Keep SH3's native 2D hand/arrow cursor (sub_004DD300) visible while aiming on puzzle hitboxes
-    if (g_sh3_cursor.active && mem::IsCommitted(0x070E6410u)) {
-        kernel::W32(0x070E6410u, 3u);
+    // While actively aiming with touch swipe / Right Stick, keep SH3's native 2D hand/arrow cursor
+    // (sub_004DD300) awake and unhidden so sub_00600B50() returns true and sub_00600BF0 renders it!
+    if (g_sh3_cursor.active) {
+        if (mem::IsCommitted(0x070E6410u)) kernel::W32(0x070E6410u, 3u);
+        if (mem::IsCommitted(0x070E6419u)) Sh3WriteU8(0x070E6419u, 0u);
     }
 }
 

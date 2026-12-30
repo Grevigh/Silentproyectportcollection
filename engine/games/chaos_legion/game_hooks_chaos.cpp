@@ -230,18 +230,18 @@ X86_FUNC(sub_004FB130) {
     const bool manual_look = (std::hypot(drag_dx, drag_dy) > 0.5f) || (std::hypot(rx, ry) > 0.10f);
 
     constexpr float kTouchYawSens    = 0.0052f;
-    constexpr float kTouchPitchSens  = 0.0036f;
+    constexpr float kTouchPitchSens  = 0.0046f;
     constexpr float kStickYawSpeed   = 2.60f;
-    constexpr float kStickPitchSpeed = 1.65f;
+    constexpr float kStickPitchSpeed = 1.85f;
     const float sx = rx * std::fabs(rx);
     const float sy = ry * std::fabs(ry);
 
-    // D3D left-handed (+X right, +Y up, +Z forward):
-    // Swiping right (+drag_dx) orbits eye counter-clockwise (-yaw_off) so camera turns right.
-    // Swiping down (+drag_dy) raises eye (+pitch_off) so camera tilts down.
-    g_chaos_cam.yaw_off   = ChaosWrapAngle(g_chaos_cam.yaw_off - drag_dx * kTouchYawSens - sx * kStickYawSpeed * dt);
+    // Swiping right (+drag_dx) turns camera view right (+yaw_off);
+    // swiping down (+drag_dy) tilts view down (raises eye elevation);
+    // swiping up (-drag_dy) tilts view up (lowers eye elevation).
+    g_chaos_cam.yaw_off   = ChaosWrapAngle(g_chaos_cam.yaw_off + drag_dx * kTouchYawSens + sx * kStickYawSpeed * dt);
     g_chaos_cam.pitch_off = std::clamp(g_chaos_cam.pitch_off + drag_dy * kTouchPitchSens - sy * kStickPitchSpeed * dt,
-                                       -0.55f, 0.75f);
+                                       -0.75f, 0.90f);
 
     if (r3_reset && !g_chaos_cam.prev_reset) {
         g_chaos_cam.recentre_time = 0.25f;
@@ -271,9 +271,13 @@ X86_FUNC(sub_004FB130) {
         const float base_horiz = std::hypot(ox, oz);
         const float base_yaw = std::atan2(ox, oz);
         const float base_pitch = std::atan2(oy, base_horiz);
+        // Handle both Y-up (base_pitch >= 0) and Y-down (base_pitch < 0) without clamping pitch flat!
+        const float y_sign = (base_pitch < -0.02f) ? -1.0f : 1.0f;
+        const float base_elev = std::fabs(base_pitch);
 
         const float new_yaw = ChaosWrapAngle(base_yaw + g_chaos_cam.yaw_off);
-        const float new_pitch = std::clamp(base_pitch + g_chaos_cam.pitch_off, 0.06f, 1.12f);
+        const float new_elev = std::clamp(base_elev + g_chaos_cam.pitch_off, -0.35f, 1.18f);
+        const float new_pitch = y_sign * new_elev;
         const float new_horiz = dist * std::cos(new_pitch);
 
         ChaosWriteF32(cam + 0x10u, ax + new_horiz * std::sin(new_yaw));
