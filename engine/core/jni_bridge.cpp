@@ -117,6 +117,12 @@ JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeSetTouchPad
                            int16_t(lx), int16_t(ly), int16_t(rx), int16_t(ry));
 }
 
+JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeSetHardwareTriggers(
+    JNIEnv*, jclass, jint lt, jint rt) {
+    br::pad::SetHardwareTriggers(uint8_t(std::clamp(int(lt), 0, 255)),
+                                 uint8_t(std::clamp(int(rt), 0, 255)));
+}
+
 JNIEXPORT void JNICALL Java_com_shcollection_port_NativeEngine_nativeSetOverlayOpen(
     JNIEnv*, jclass, jboolean open) {
     br::pad::SetOverlayActive(open == JNI_TRUE);

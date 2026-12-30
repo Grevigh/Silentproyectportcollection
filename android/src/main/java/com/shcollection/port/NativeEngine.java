@@ -53,6 +53,8 @@ public final class NativeEngine {
 
     public static native void nativeSetTouchPad(int buttons, int analogMask, int lx, int ly, int rx, int ry);
 
+    public static native void nativeSetHardwareTriggers(int lt, int rt);
+
     public static native void nativeSetOverlayOpen(boolean open);
 
     public static native void nativeAddCameraDelta(float dx, float dy);

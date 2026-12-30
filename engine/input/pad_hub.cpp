@@ -29,6 +29,8 @@ std::array<SDL_Gamepad*, 4> g_gamepads{};
 
 std::atomic<uint32_t> g_touch_buttons{0};
 std::atomic<uint32_t> g_touch_analog{0};
+std::atomic<uint8_t> g_hw_lt{0};
+std::atomic<uint8_t> g_hw_rt{0};
 std::atomic<int32_t> g_touch_lx{0};
 std::atomic<int32_t> g_touch_ly{0};
 std::atomic<int32_t> g_touch_rx{0};
@@ -104,9 +106,16 @@ void SetTouchState(uint32_t buttons, uint32_t analog_mask, int16_t lx, int16_t l
     g_touch_ry.store(ry, std::memory_order_relaxed);
 }
 
+void SetHardwareTriggers(uint8_t lt, uint8_t rt) {
+    g_hw_lt.store(lt, std::memory_order_relaxed);
+    g_hw_rt.store(rt, std::memory_order_relaxed);
+}
+
 void ClearTouchState() {
     g_touch_buttons.store(0, std::memory_order_relaxed);
     g_touch_analog.store(0, std::memory_order_relaxed);
+    g_hw_lt.store(0, std::memory_order_relaxed);
+    g_hw_rt.store(0, std::memory_order_relaxed);
     g_touch_lx.store(0, std::memory_order_relaxed);
     g_touch_ly.store(0, std::memory_order_relaxed);
     g_touch_rx.store(0, std::memory_order_relaxed);
@@ -279,9 +288,15 @@ Pad Poll(int port) {
         }
     }
 
-    // Port 0 always stays connected on touch devices & merges Liquid Glass + 3D Stick input
+    // Port 0 always stays connected on touch devices & merges Liquid Glass + 3D Stick + Android HW trigger input
     if (port == 0) {
         p.connected = true;
+        if (!br::pad::IsOverlayActive()) {
+            const uint8_t hw_lt = br::pad::g_hw_lt.load(std::memory_order_relaxed);
+            const uint8_t hw_rt = br::pad::g_hw_rt.load(std::memory_order_relaxed);
+            if (hw_lt > p.analog[6]) p.analog[6] = hw_lt;
+            if (hw_rt > p.analog[7]) p.analog[7] = hw_rt;
+        }
         p.buttons |= static_cast<uint16_t>(br::pad::g_touch_buttons.load(std::memory_order_relaxed));
         uint32_t am = br::pad::g_touch_analog.load(std::memory_order_relaxed);
         for (int i = 0; i < 8; ++i) {

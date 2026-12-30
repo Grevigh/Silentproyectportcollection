@@ -7,6 +7,7 @@ namespace br::pad {
 // Merges physical SDL3 gamepad state + Android Liquid Glass touch/3D stick overlay.
 void Init();
 void SetTouchState(uint32_t buttons, uint32_t analog_mask, int16_t lx, int16_t ly, int16_t rx, int16_t ry);
+void SetHardwareTriggers(uint8_t lt, uint8_t rt);
 void ClearTouchState();
 void SetOverlayActive(bool active);
 bool IsOverlayActive();

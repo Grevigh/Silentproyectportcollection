@@ -12,7 +12,9 @@ import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -57,6 +59,12 @@ public abstract class GameActivity extends SDLActivity {
     private static final long MACRO_TAP_DOWN_MS = 55;
     private static final long MACRO_TAP_INTERVAL_MS = 110;
     private boolean hudRunning = false;
+    private int hwLtAnalog = 0;
+    private int hwRtAnalog = 0;
+    private int hwLtDigital = 0;
+    private int hwRtDigital = 0;
+    private int lastHwLt = 0;
+    private int lastHwRt = 0;
 
     protected abstract String getGameId();
     protected abstract String getGameDisplayName();
@@ -557,10 +565,60 @@ public abstract class GameActivity extends SDLActivity {
         }, 120);
     }
 
+    private static int triggerAxisToByte(float v) {
+        if (v < 0.05f) return 0;
+        return Math.min(255, Math.round(v * 255f));
+    }
+
+    private void pushHardwareTriggers() {
+        int lt = Math.max(hwLtAnalog, hwLtDigital);
+        int rt = Math.max(hwRtAnalog, hwRtDigital);
+        if (lt == lastHwLt && rt == lastHwRt) return;
+        lastHwLt = lt;
+        lastHwRt = rt;
+        try {
+            NativeEngine.nativeSetHardwareTriggers(lt, rt);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void resetHardwareTriggers() {
+        hwLtAnalog = hwRtAnalog = hwLtDigital = hwRtDigital = 0;
+        pushHardwareTriggers();
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        int src = event.getSource();
+        if (event.getAction() == MotionEvent.ACTION_MOVE
+                && (((src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)
+                || ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD))) {
+            // Capture Android analog triggers across Xbox, DualSense/DS4, Gamesir, Backbone, Odin/Retroid
+            // (which report triggers on AXIS_LTRIGGER/RTRIGGER or AXIS_BRAKE/GAS).
+            float lt = Math.max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                    event.getAxisValue(MotionEvent.AXIS_BRAKE));
+            float rt = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+                    event.getAxisValue(MotionEvent.AXIS_GAS));
+            hwLtAnalog = triggerAxisToByte(lt);
+            hwRtAnalog = triggerAxisToByte(rt);
+            pushHardwareTriggers();
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int code = event.getKeyCode();
         int action = event.getAction();
+
+        if (code == KeyEvent.KEYCODE_BUTTON_L2 || code == KeyEvent.KEYCODE_BUTTON_R2) {
+            int val = (action == KeyEvent.ACTION_DOWN) ? 255 : (action == KeyEvent.ACTION_UP ? 0 : -1);
+            if (val >= 0) {
+                if (code == KeyEvent.KEYCODE_BUTTON_L2) hwLtDigital = val;
+                else hwRtDigital = val;
+                pushHardwareTriggers();
+            }
+        }
 
         if (isMacroFaceKey(code) && overlayMenu != null && overlayMenu.getVisibility() != View.VISIBLE
                 && (padView == null || !padView.isEditMode())) {
@@ -612,7 +670,14 @@ public abstract class GameActivity extends SDLActivity {
     }
 
     @Override
+    protected void onPause() {
+        resetHardwareTriggers();
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        resetHardwareTriggers();
         hudRunning = false;
         if (bootOverlay != null) bootOverlay.stop();
         macroKeyHandler.removeCallbacksAndMessages(null);
