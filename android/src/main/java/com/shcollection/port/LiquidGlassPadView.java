@@ -123,17 +123,17 @@ public class LiquidGlassPadView extends View {
     private int camLookPointer = -1;
     private float camLastX = 0f, camLastY = 0f;
 
-    // SH3 explicit manual Mouse Mode toggle button + always-visible pointer cursor
+    // SH3 explicit manual Mouse Mode toggle button (relative touchpad drag + tap-to-click)
     private boolean sh3MouseMode = false;
     private float sh3MouseNx = 0.5f, sh3MouseNy = 0.5f;
     private int sh3MousePointer = -1;
     private float sh3MouseDownX = 0f, sh3MouseDownY = 0f;
+    private float sh3MouseLastX = 0f, sh3MouseLastY = 0f;
     private long sh3MouseDownMs = 0L;
     private boolean sh3MouseMoved = false;
     private boolean sh3MouseTapClick = false;
     private final RectF mouseBtnRect = new RectF();
     private final RectF gameViewRect = new RectF();
-    private final Path cursorArrowPath = new Path();
     private final Paint mouseFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mouseStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mouseTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -391,12 +391,13 @@ public class LiquidGlassPadView extends View {
         }
     }
 
-    private void updateSh3MouseFromScreen(float x, float y) {
+    private void moveSh3MouseByDelta(float dx, float dy) {
         getGameViewportRect(gameViewRect);
         float vw = Math.max(1f, gameViewRect.width());
         float vh = Math.max(1f, gameViewRect.height());
-        sh3MouseNx = clamp((x - gameViewRect.left) / vw, 0f, 1f);
-        sh3MouseNy = clamp((y - gameViewRect.top) / vh, 0f, 1f);
+        // Smooth laptop-touchpad relative motion so touching anywhere never teleports the cursor
+        sh3MouseNx = clamp(sh3MouseNx + (dx / vw) * 1.15f, 0f, 1f);
+        sh3MouseNy = clamp(sh3MouseNy + (dy / vh) * 1.15f, 0f, 1f);
         pushVirtualMouseToNative();
     }
 
@@ -606,15 +607,16 @@ public class LiquidGlassPadView extends View {
             }
         }
 
-        // When SH3 manual Mouse Mode is ON, touching anywhere on open screen directly aims & taps cursor!
+        // When SH3 manual Mouse Mode is ON, use open screen as a relative touchpad (never teleports cursor!)
         if (isSh3Active() && sh3MouseMode) {
             if (sh3MousePointer == -1) {
                 sh3MousePointer = pid;
                 sh3MouseDownX = x;
                 sh3MouseDownY = y;
+                sh3MouseLastX = x;
+                sh3MouseLastY = y;
                 sh3MouseDownMs = SystemClock.uptimeMillis();
                 sh3MouseMoved = false;
-                updateSh3MouseFromScreen(x, y);
             }
             return;
         }
@@ -634,10 +636,16 @@ public class LiquidGlassPadView extends View {
 
     private void onMove(int pid, float x, float y) {
         if (pid == sh3MousePointer) {
-            if (Math.hypot(x - sh3MouseDownX, y - sh3MouseDownY) > 16f) {
+            float dx = x - sh3MouseLastX;
+            float dy = y - sh3MouseLastY;
+            sh3MouseLastX = x;
+            sh3MouseLastY = y;
+            if (Math.hypot(x - sh3MouseDownX, y - sh3MouseDownY) > 14f) {
                 sh3MouseMoved = true;
             }
-            updateSh3MouseFromScreen(x, y);
+            if (dx != 0f || dy != 0f) {
+                moveSh3MouseByDelta(dx, dy);
+            }
             return;
         }
         if (pid == stickPointer) {
@@ -965,42 +973,6 @@ public class LiquidGlassPadView extends View {
         mouseTextPaint.setColor(sh3MouseMode ? Color.WHITE : Color.argb(225, 225, 235, 245));
         float textY = mouseBtnRect.centerY() - (mouseTextPaint.descent() + mouseTextPaint.ascent()) * 0.5f;
         c.drawText(sh3MouseMode ? "MOUSE ON" : "MOUSE", mouseBtnRect.centerX(), textY, mouseTextPaint);
-
-        // Always-visible crisp pointer arrow when Mouse Mode is ON
-        if (sh3MouseMode) {
-            getGameViewportRect(gameViewRect);
-            float px = gameViewRect.left + sh3MouseNx * gameViewRect.width();
-            float py = gameViewRect.top + sh3MouseNy * gameViewRect.height();
-            float s = clamp(getHeight() * 0.044f, 22f, 44f);
-
-            // Subtle tap-click glow ring at tip
-            mouseStrokePaint.setStyle(Paint.Style.STROKE);
-            mouseStrokePaint.setStrokeWidth(Math.max(2f, s * 0.08f));
-            mouseStrokePaint.setColor(sh3MouseTapClick
-                    ? Color.argb(240, 255, 220, 90)
-                    : Color.argb(180, 110, 238, 255));
-            c.drawCircle(px, py, sh3MouseTapClick ? s * 0.42f : s * 0.24f, mouseStrokePaint);
-
-            // Classic crisp pointer arrow with dark outline
-            cursorArrowPath.reset();
-            cursorArrowPath.moveTo(px, py);
-            cursorArrowPath.lineTo(px, py + s);
-            cursorArrowPath.lineTo(px + s * 0.28f, py + s * 0.74f);
-            cursorArrowPath.lineTo(px + s * 0.48f, py + s * 1.08f);
-            cursorArrowPath.lineTo(px + s * 0.62f, py + s * 1.00f);
-            cursorArrowPath.lineTo(px + s * 0.42f, py + s * 0.66f);
-            cursorArrowPath.lineTo(px + s * 0.74f, py + s * 0.66f);
-            cursorArrowPath.close();
-
-            mouseFillPaint.setStyle(Paint.Style.FILL);
-            mouseFillPaint.setColor(Color.WHITE);
-            c.drawPath(cursorArrowPath, mouseFillPaint);
-
-            mouseStrokePaint.setStyle(Paint.Style.STROKE);
-            mouseStrokePaint.setStrokeWidth(Math.max(2f, s * 0.075f));
-            mouseStrokePaint.setColor(Color.argb(235, 10, 16, 24));
-            c.drawPath(cursorArrowPath, mouseStrokePaint);
-        }
     }
 
     // -------------------------------------------------------- Layout persistence

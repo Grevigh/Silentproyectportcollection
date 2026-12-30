@@ -9,6 +9,12 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if (defined(SH_GAME_SH2) || defined(SH_GAME_SH4)) && (defined(__aarch64__) || defined(__ARM_NEON))
+#include <arm_neon.h>
+#define BR_ETC2_NEON 1
+#else
+#define BR_ETC2_NEON 0
+#endif
 
 namespace br::etc2 {
 
@@ -97,6 +103,47 @@ inline void ClampDiff5(int& a, int& b) {
 }
 
 inline void EncodeEacAlpha(const uint8_t src16[16], uint8_t dst[8]) {
+#if BR_ETC2_NEON
+    const uint8x16_t vsrc = vld1q_u8(src16);
+    const uint8_t vmin = vminvq_u8(vsrc);
+    const uint8_t vmax = vmaxvq_u8(vsrc);
+    if (vmin == vmax) {
+        dst[0] = vmin;
+        dst[1] = 13u;  // mult=0, tbl=13 (mod[4]=0 -> exact base)
+        dst[2] = 0x92u; dst[3] = 0x49u; dst[4] = 0x24u;
+        dst[5] = 0x92u; dst[6] = 0x49u; dst[7] = 0x24u;
+        return;
+    }
+    const int span = int(vmax) - int(vmin);
+    const int tbl = (span >= 120) ? 0 : 11;
+    const int neg_min = kEacMod[tbl][3];
+    const int pos_max = kEacMod[tbl][7];
+    const int tbl_span = pos_max - neg_min;
+    const int mult = std::clamp((span + tbl_span - 1) / tbl_span, 1, 15);
+    const int base = Clamp8(int(vmin) - neg_min * mult);
+
+    uint8x16_t best_err = vdupq_n_u8(255u);
+    uint8x16_t best_m = vdupq_n_u8(0u);
+    for (int m = 0; m < 8; ++m) {
+        const uint8x16_t vdec = vdupq_n_u8(uint8_t(Clamp8(base + kEacMod[tbl][m] * mult)));
+        const uint8x16_t err = vabdq_u8(vsrc, vdec);
+        const uint8x16_t better = vcltq_u8(err, best_err);
+        best_err = vbslq_u8(better, err, best_err);
+        best_m = vbslq_u8(better, vdupq_n_u8(uint8_t(m)), best_m);
+    }
+    alignas(16) uint8_t idx16[16];
+    vst1q_u8(idx16, best_m);
+    uint64_t bits = 0ull;
+    for (int x = 0; x < 4; ++x) {
+        for (int y = 0; y < 4; ++y) {
+            const int p = x * 4 + y;
+            bits |= uint64_t(idx16[y * 4 + x]) << (45 - 3 * p);
+        }
+    }
+    dst[0] = uint8_t(base);
+    dst[1] = uint8_t((mult << 4) | tbl);
+    for (int i = 0; i < 6; ++i) dst[2 + i] = uint8_t((bits >> (40 - 8 * i)) & 0xFFu);
+#else
     uint8_t vmin = 255u, vmax = 0u;
     for (int i = 0; i < 16; ++i) {
         if (src16[i] < vmin) vmin = src16[i];
@@ -137,6 +184,7 @@ inline void EncodeEacAlpha(const uint8_t src16[16], uint8_t dst[8]) {
     dst[0] = uint8_t(base);
     dst[1] = uint8_t((mult << 4) | tbl);
     for (int i = 0; i < 6; ++i) dst[2 + i] = uint8_t((bits >> (40 - 8 * i)) & 0xFFu);
+#endif
 }
 
 // Khronos DFS 1.3 Differential/Individual + Punchthrough Differential encoder.
@@ -247,6 +295,61 @@ inline void EncodeEtc2Color(const uint8_t px[16][4], bool punchthrough, bool has
 
         uint16_t msb16 = 0, lsb16 = 0;
         uint32_t err = 0;
+#if BR_ETC2_NEON
+        if (!transp_mode) {
+            // Vectorized 8-pixel subblock scoring (2x8 NEON passes instead of 64 scalar RGB error loops)
+            static constexpr uint8_t kSubOrder[2][16] = {
+                {0, 1, 4, 5, 8, 9, 12, 13,  2, 3, 6, 7, 10, 11, 14, 15},   // flip=0 (left/right 2x4)
+                {0, 1, 2, 3, 4, 5, 6, 7,    8, 9, 10, 11, 12, 13, 14, 15}, // flip=1 (top/bottom 4x2)
+            };
+            static constexpr uint8_t kBitPos[2][16] = {
+                {0, 4, 1, 5, 2, 6, 3, 7,    8, 12, 9, 13, 10, 14, 11, 15},
+                {0, 4, 8, 12, 1, 5, 9, 13,  2, 6, 10, 14, 3, 7, 11, 15},
+            };
+            for (int sub = 0; sub < 2; ++sub) {
+                alignas(16) uint8_t sr[8], sg[8], sb[8];
+                for (int k = 0; k < 8; ++k) {
+                    const int s = kSubOrder[flip][sub * 8 + k];
+                    sr[k] = px[s][0];
+                    sg[k] = px[s][1];
+                    sb[k] = px[s][2];
+                }
+                const int16x8_t vr = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(sr)));
+                const int16x8_t vg = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(sg)));
+                const int16x8_t vb = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(sb)));
+                uint32x4_t best_lo = vdupq_n_u32(0xFFFFFFFFu);
+                uint32x4_t best_hi = vdupq_n_u32(0xFFFFFFFFu);
+                uint16x8_t best_id = vdupq_n_u16(0u);
+                const int br = base[sub][0], bg = base[sub][1], bb = base[sub][2];
+                for (int idx = 0; idx < 4; ++idx) {
+                    const int m = mod_tbl[cw[sub]][idx];
+                    const int16x8_t dr = vsubq_s16(vdupq_n_s16(int16_t(Clamp8(br + m))), vr);
+                    const int16x8_t dg = vsubq_s16(vdupq_n_s16(int16_t(Clamp8(bg + m))), vg);
+                    const int16x8_t db = vsubq_s16(vdupq_n_s16(int16_t(Clamp8(bb + m))), vb);
+                    const uint32x4_t e_lo = vreinterpretq_u32_s32(vmlal_s16(vmlal_s16(
+                        vmull_s16(vget_low_s16(dr), vget_low_s16(dr)),
+                        vget_low_s16(dg), vget_low_s16(dg)), vget_low_s16(db), vget_low_s16(db)));
+                    const uint32x4_t e_hi = vreinterpretq_u32_s32(vmlal_s16(vmlal_s16(
+                        vmull_s16(vget_high_s16(dr), vget_high_s16(dr)),
+                        vget_high_s16(dg), vget_high_s16(dg)), vget_high_s16(db), vget_high_s16(db)));
+                    const uint32x4_t m_lo = vcltq_u32(e_lo, best_lo);
+                    const uint32x4_t m_hi = vcltq_u32(e_hi, best_hi);
+                    best_lo = vbslq_u32(m_lo, e_lo, best_lo);
+                    best_hi = vbslq_u32(m_hi, e_hi, best_hi);
+                    const uint16x8_t m16 = vcombine_u16(vmovn_u32(m_lo), vmovn_u32(m_hi));
+                    best_id = vbslq_u16(m16, vdupq_n_u16(uint16_t(idx)), best_id);
+                }
+                err += vaddvq_u32(vaddq_u32(best_lo, best_hi));
+                alignas(16) uint16_t ids[8];
+                vst1q_u16(ids, best_id);
+                for (int k = 0; k < 8; ++k) {
+                    const uint16_t bit = uint16_t(1u << kBitPos[flip][sub * 8 + k]);
+                    if (ids[k] & 2u) msb16 |= bit;
+                    if (ids[k] & 1u) lsb16 |= bit;
+                }
+            }
+        } else
+#endif
         for (int x = 0; x < 4; ++x) {
             for (int y = 0; y < 4; ++y) {
                 int s = y * 4 + x;

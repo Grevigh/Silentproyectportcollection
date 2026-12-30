@@ -1500,6 +1500,7 @@ public final class LauncherActivity extends Activity {
         for (Sh3Mods.Pack p : packs) if (p.id.equals(selected)) active = selected;
 
         LinearLayout box = new LinearLayout(this);
+        box.setPadding(0, dp(8), 0, dp(2));
         LinearLayout header = toolHeader("Mods", "SILENT HILL 3");
         Dialog dialog = toolDialog(header, box);
         TextView add = toolAction(importingSh3Mod ? "Mengimpor…" : "+ Impor ZIP", v -> {
@@ -1519,40 +1520,77 @@ public final class LauncherActivity extends Activity {
             ProgressBar loading = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
             loading.setIndeterminate(true);
             loading.setIndeterminateTintList(ColorStateList.valueOf(0xFFFFFFFF));
-            box.addView(loading, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)));
+            LinearLayout.LayoutParams lpLoad = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
+            lpLoad.bottomMargin = dp(8);
+            box.addView(loading, lpLoad);
         }
-        for (Sh3Mods.Pack pack : packs) {
+        for (int i = 0; i < packs.size(); i++) {
+            Sh3Mods.Pack pack = packs.get(i);
             boolean checked = pack.id.equals(active);
-            LinearLayout row = new LinearLayout(this);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            RadioButton choice = new RadioButton(this);
-            choice.setMinHeight(dp(48));
-            choice.setChecked(checked);
-            choice.setText(pack.title);
-            choice.setMaxLines(2);
-            choice.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            choice.setTextColor(checked ? 0xFFFFFFFF : 0xFFBDBDBD);
-            choice.setTypeface(checked ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            choice.setButtonTintList(ColorStateList.valueOf(checked ? 0xFFFFFFFF : 0xFF858585));
-            choice.setTextSize(14f);
-            choice.setPadding(dp(6), dp(8), dp(6), dp(8));
-            choice.setOnClickListener(v -> {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setMinimumHeight(dp(48));
+            card.setPadding(dp(14), dp(11), dp(12), dp(11));
+            GradientDrawable cardBg = new GradientDrawable();
+            cardBg.setCornerRadius(dp(11));
+            cardBg.setColor(checked ? 0xFF1A1E24 : 0xFF121212);
+            cardBg.setStroke(dp(1), checked ? 0x90FFFFFF : 0x1EFFFFFF);
+            card.setBackground(new RippleDrawable(ColorStateList.valueOf(0x28FFFFFF), cardBg, null));
+            card.setFocusable(true);
+            card.setClickable(true);
+            card.setOnClickListener(v -> {
                 try {
                     if (!checked) mods.select(pack.id);
                     dialog.dismiss();
                 } catch (IOException e) {
-                    choice.setChecked(false);
                     Toast.makeText(this, "Gagal memilih mod: " + e.getMessage(), Toast.LENGTH_LONG).show();
                 }
             });
-            row.addView(choice, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            if (!checked && !pack.id.equals(Sh3Mods.OFF) && !pack.id.equals(Sh3Mods.MANUAL)) {
-                TextView remove = toolAction("Hapus", v -> confirmRemoveMod(mods, pack));
-                remove.setTextColor(0xFFCCCCCC);
+
+            TextView title = toolText(pack.title, 14f, checked ? 0xFFFFFFFF : 0xFFD0D0D0);
+            title.setTypeface(checked ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            title.setMaxLines(2);
+            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            card.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (checked) {
+                TextView badge = toolText("Aktif", 10.5f, 0xFFFFFFFF);
+                badge.setTypeface(Typeface.DEFAULT_BOLD);
+                badge.setGravity(Gravity.CENTER);
+                badge.setPadding(dp(9), dp(3), dp(9), dp(3));
+                GradientDrawable badgeBg = new GradientDrawable();
+                badgeBg.setCornerRadius(dp(8));
+                badgeBg.setColor(0x2AFFFFFF);
+                badge.setBackground(badgeBg);
+                LinearLayout.LayoutParams lpBadge = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lpBadge.leftMargin = dp(10);
+                card.addView(badge, lpBadge);
+            } else if (!pack.id.equals(Sh3Mods.OFF) && !pack.id.equals(Sh3Mods.MANUAL)) {
+                TextView remove = toolText("Hapus", 11.5f, 0xFFE59898);
+                remove.setTypeface(Typeface.DEFAULT_BOLD);
+                remove.setGravity(Gravity.CENTER);
+                remove.setPadding(dp(10), dp(5), dp(10), dp(5));
+                remove.setMinHeight(dp(32));
+                GradientDrawable rmBg = new GradientDrawable();
+                rmBg.setCornerRadius(dp(8));
+                rmBg.setColor(0xFF1D1515);
+                rmBg.setStroke(dp(1), 0x30FF8A8A);
+                remove.setBackground(new RippleDrawable(ColorStateList.valueOf(0x30FF8A8A), rmBg, null));
                 remove.setContentDescription("Hapus " + pack.title);
-                row.addView(remove);
+                remove.setOnClickListener(v -> confirmRemoveMod(mods, pack));
+                LinearLayout.LayoutParams lpRm = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lpRm.leftMargin = dp(10);
+                card.addView(remove, lpRm);
             }
-            box.addView(row);
+
+            LinearLayout.LayoutParams lpCard = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i + 1 < packs.size()) lpCard.bottomMargin = dp(8);
+            box.addView(card, lpCard);
         }
         if (modsDialog != null) modsDialog.dismiss();
         modsDialog = dialog;
@@ -1562,12 +1600,20 @@ public final class LauncherActivity extends Activity {
     private void confirmRemoveMod(Sh3Mods mods, Sh3Mods.Pack pack) {
         LinearLayout header = toolHeader("Hapus mod?", "SILENT HILL 3");
         LinearLayout body = new LinearLayout(this);
+        body.setPadding(0, dp(8), 0, dp(4));
         Dialog confirm = toolDialog(header, body);
-        header.addView(toolAction("Batal", v -> confirm.dismiss()));
         TextView name = toolText(pack.title, 14f, 0xFFF5F5F5);
-        name.setPadding(0, dp(10), 0, dp(16));
+        name.setPadding(0, dp(4), 0, dp(16));
         body.addView(name);
-        TextView delete = toolAction("Hapus paket", v -> {
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END);
+        TextView cancel = toolAction("Batal", v -> confirm.dismiss());
+        LinearLayout.LayoutParams lpCancel = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpCancel.rightMargin = dp(8);
+        actions.addView(cancel, lpCancel);
+        TextView delete = toolAction("Hapus", v -> {
             confirm.dismiss();
             try {
                 mods.remove(pack.id);
@@ -1577,10 +1623,13 @@ public final class LauncherActivity extends Activity {
             }
         });
         delete.setTextColor(0xFFFF9999);
-        body.addView(delete);
+        actions.addView(delete);
+        body.addView(actions);
         Dialog parent = modsDialog;
-        parent.setOnDismissListener(d -> confirm.dismiss());
-        confirm.setOnDismissListener(d -> parent.setOnDismissListener(null));
+        if (parent != null) parent.setOnDismissListener(d -> confirm.dismiss());
+        confirm.setOnDismissListener(d -> {
+            if (parent != null) parent.setOnDismissListener(null);
+        });
         confirm.show();
     }
 

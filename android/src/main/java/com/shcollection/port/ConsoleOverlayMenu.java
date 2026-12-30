@@ -378,8 +378,8 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 });
             }
             if (ProjectStorage.GAME_SH2.equals(cameraGame) || ProjectStorage.GAME_SH3.equals(cameraGame)
-                    || ProjectStorage.GAME_SH4.equals(cameraGame)) {
-                addToggleRow("Auto Follow (Free TPP)", () -> settings.cameraFollow, v -> settings.cameraFollow = v);
+                    || ProjectStorage.GAME_SH4.equals(cameraGame) || ProjectStorage.GAME_CHAOS.equals(cameraGame)) {
+                addToggleRow("Auto Follow (Camera)", () -> settings.cameraFollow, v -> settings.cameraFollow = v);
             }
 
             final int[] fovVals = {0, 45, 55, 65, 75, 85, 95};

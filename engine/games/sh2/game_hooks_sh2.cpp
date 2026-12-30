@@ -1,5 +1,6 @@
 // Silent Hill 2: Restless Dreams (USA) game descriptor and runtime hooks.
 #include <cmath>
+#include <cstdint>
 #include "app/app.h"
 #include "core/config.h"
 #include "core/input.h"
@@ -11,6 +12,22 @@
 
 X86_EXTERN_FUNC(__imp__sub_000ED490);  // SH2 full-screen Film Grain / Noise overlay draw pass
 X86_EXTERN_FUNC(__imp__sub_000ED6C0);  // SH2 per-frame CPU GFSR521 DXT1 128x128 noise texture generator
+
+// Native ARM64 fast-path for MSVC _ftol (0x00180EF4 — 1,330 call sites in SH2).
+// Pops ST(0) and truncates toward zero into EDX:EAX, skipping ~45 lines of x87 stack/carry emulation.
+X86_FUNC(sub_00180EF4) {
+    const double d = X87_ST(0);
+    x87_pop(ctx);
+    int64_t r;
+    if (!std::isfinite(d) || d >= 9223372036854775808.0 || d < -9223372036854775808.0) {
+        r = INT64_MIN;
+    } else {
+        r = static_cast<int64_t>(d);
+    }
+    ctx.eax = static_cast<uint32_t>(static_cast<uint64_t>(r));
+    ctx.edx = static_cast<uint32_t>(static_cast<uint64_t>(r) >> 32);
+    ctx.esp += 4u;
+}
 
 // Optional Performance Hook: SH2 Film Grain / Noise Filter toggle (default On).
 // When Off, skips the full-screen noise draw pass (sub_000ED490) AND skips per-frame CPU PRNG/DXT1

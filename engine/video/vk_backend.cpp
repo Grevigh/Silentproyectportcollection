@@ -24,6 +24,7 @@
 
 #include "app/app.h"
 #include "core/config.h"
+#include "core/logger.h"
 #include "core/runtime_host.h"
 #include "core/storage.h"
 #include "core/log.h"
@@ -858,6 +859,7 @@ struct DrawShaders {
     bool prog = false;
     bool fixed_transform = false;
     bool neon_vs = false;
+    uint16_t neon_mask = 0;
     FixedKey fk;
     uint64_t vkey = 0, vh = 0, pkey = 0, ph = 0;
     VkShaderModule vs = VK_NULL_HANDLE, ps = VK_NULL_HANDLE;
@@ -1157,7 +1159,7 @@ float Flatten(const State& s, const Assembled& a, const DrawTextures& stages, bo
                 float thiy = has_ndc ? nhiy : hiy * sy;
                 if (overlays.TrackAndCheck(okey, tlo, thi, tloy, thiy)) return 1.0f;
             }
-            if (is_2d_pipe && blend_on) {
+            if (is_2d_pipe && blend_on && br::logger::IsVerbose()) {
                 LOG_FIRST(24, "flatten-2d-kept: prog=%d insns=%u pre=%d ortho=%d vc=%u fmt=%u x=[%.2f..%.2f] y=[%.2f..%.2f] tex=%d(%ux%u) zen=%u zw=%u",
                           int(prog), vs_insns, int(a.pretransformed), int(is_fixed_ortho), total_v, uint32_t(e.format),
                           has_ndc ? nlo : lo, has_ndc ? nhi : hi, has_ndc ? nloy : loy, has_ndc ? nhiy : hiy,
@@ -1400,7 +1402,10 @@ constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
 
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-    if (sh.neon_vs) return (a.topology == Topology::Points) ? (neon_vs::kCompatVsKey ^ kPointsSalt) : neon_vs::kCompatVsKey;
+    if (sh.neon_vs) {
+        const uint64_t k = neon_vs::kCompatVsKey ^ (uint64_t(sh.neon_mask) << 16);
+        return (a.topology == Topology::Points) ? (k ^ kPointsSalt) : k;
+    }
 #endif
     uint64_t seed = sh.prog ? s.vs->hash ^ a.regs : FastKeyHash(&s.vs_handle, 4, a.regs | kDeclarationSalt);
     uint64_t vkey = FastKeyHash(&a.decode, 8, seed);
@@ -1412,7 +1417,7 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
 
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
-    if (sh.neon_vs) return neon_vs::CompatVertexHlsl();
+    if (sh.neon_vs) return neon_vs::CompatVertexHlsl(sh.neon_mask);
 #endif
     if (sh.prog) return VertexProgram(*s.vs, a.regs, a.decode);
     std::string src = FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
@@ -1918,7 +1923,6 @@ private:
     uint32_t frame_world_vs_ = 0;
     bool frame_has_video_ = false;
     neon_vs::Evaluator nv2a_neon_;
-    std::vector<float> neon_vertices_;
 #endif
     std::array<bool, 256> supported_formats_{};
     br::gpu_profile::Profile profile_{};
@@ -3232,12 +3236,16 @@ void VulkanBackend::PrepareAttachments(Image* color, Image* depth, bool discard_
     if (stages) vkCmdPipelineBarrier(Cb(), stages, stages, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
-// Continue the current pass unless changing attachments or upgrading read-only depth.
+// Continue the current pass unless changing attachments.
+// Never speculatively mark depth STORE_OP_NONE mid-frame: on mobile TBDR GPUs (Mali/Adreno),
+// starting a pass on a ZWrite=0 draw and immediately splitting on the next ZWrite=1 draw forces
+// dozens of full-screen tile flush+reload cycles (e.g. Chaos Legion rp 49 -> rp ~6).
 void VulkanBackend::BeginRender(Image* color, Image* depth, bool depth_writes) {
-    if (rendering_ && color == rend_color_ && depth == rend_depth_ && (!depth || !depth_writes || !rend_depth_ro_)) return;
+    (void)depth_writes;
+    if (rendering_ && color == rend_color_ && depth == rend_depth_ && (!depth || !rend_depth_ro_)) return;
     EndRender();
     PrepareAttachments(color, depth, false, false);
-    const bool depth_ro = depth && !depth_writes && store_op_none_;
+    const bool depth_ro = false;
     rendering_ = true;
     gpu::g_perf_passes.fetch_add(1, std::memory_order_relaxed);
 #ifdef SH_GAME_SH2
@@ -4539,6 +4547,14 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
             UploadTexture(t, d, fi, raw_p, palette.va ? palette.colours : nullptr);
         } else
 #endif
+#if defined(SH_GAME_SH4)
+        // SH4 XMV FMVs call gpu::MarkDirty explicitly when XMVGetNextFrame completes a new 640x480 frame;
+        // skip hashing 1.2 MB of guest RAM via MemSig on every single video frame!
+        if (streaming_video && same && !pal_changed && ep_changed) {
+            t.stable = 0;
+            UploadTexture(t, d, fi, raw_p, palette.va ? palette.colours : nullptr, true);
+        } else
+#endif
         if (check_mem) {
             uint64_t sig = MemSig(d.data, TotalSize(d)) ^ de ^ palette.hash;
             if (sig != t.sig || !same) {
@@ -4725,12 +4741,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     Target* rt = EnsureTarget(s.rt, false);
     bool want_ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable];
     Target* ds = want_ds ? EnsureTarget(s.zs, true) : nullptr;
-    // Mobile TBDR optimization: if we are already inside a (color, depth) render pass and this draw has
-    // ZEnable=0 & StencilEnable=0 (e.g. particles/HUD), keep depth attached so we don't break the tile pass
-    // and force a full-screen DRAM flush/reload on Mali/Adreno! (Only skip if depth is being sampled as texture.)
-    if (!ds && rt && rendering_ && rend_color_ == &rt->img && rend_depth_ && s.zs.header) {
+    // Mobile TBDR optimization: if this draw has ZEnable=0 & StencilEnable=0 (e.g. particles/trails/HUD),
+    // keep the active depth target attached (both inside an existing pass AND when starting a new pass) so
+    // interleaved ZEnable=0 / ZEnable=1 draws stay in ONE tile pass without full-screen DRAM flushes!
+    if (!ds && rt && s.zs.header) {
         Target* cur_ds = FindTarget(s.zs, true);
-        if (cur_ds && &cur_ds->img == rend_depth_ && cur_ds->w >= rt->w && cur_ds->h >= rt->h) {
+        if (cur_ds && cur_ds->w >= rt->w && cur_ds->h >= rt->h &&
+            (!rendering_ || (rend_color_ == &rt->img && rend_depth_ == &cur_ds->img))) {
             bool zs_sampled = false;
             for (uint32_t tex_hdr : s.textures) {
                 if (tex_hdr && mem::VirtualFromPhysical(kernel::R32(tex_hdr + 4)) == cur_ds->data) {
@@ -4767,6 +4784,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     const Assembled* flatten_a = &a;
 #if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
     Assembled pre_neon_a;
+    uint32_t neon_bytes = 0;
     if (mali11_compat_ && vk11_vs_mode_ == Vk11VsMode::NeonFallback && sh.prog) {
         if (a.index_count && a.base_vertex != 0) {
             static const std::array<bool, 256> kForceConvert{};
@@ -4774,7 +4792,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
         pre_neon_a = a;
         flatten_a = &pre_neon_a;
-        nv2a_neon_.Transform(s, a, neon_vertices_);
+        sh.neon_mask = nv2a_neon_.PrepareLayout(s, a, neon_bytes);
         sh.neon_vs = true;
     }
 #endif
@@ -4925,6 +4943,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     VkBuffer vbufs[16];
     VkDeviceSize voffs[16];
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    if (sh.neon_vs) {
+        Alloc v = Upload(std::max<uint32_t>(neon_bytes, 16u), 16);
+        if (!v.cpu) return;
+        nv2a_neon_.TransformInto(s, pre_neon_a, reinterpret_cast<float*>(v.cpu));
+        vbufs[0] = v.buf;
+        voffs[0] = v.off;
+    } else
+#endif
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         bool is_temp = !a.vertices.empty() || (!a.gathered[i].empty() && b.src == a.gathered[i].data()) || sh.neon_vs;
