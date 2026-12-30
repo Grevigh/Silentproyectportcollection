@@ -97,7 +97,17 @@ set(COMMON_ENGINE_SOURCES
     ${REPO}/engine/entry/main.cpp
 )
 
+# Xbox uses the standalone renderer. The PC bridge needs the Collection
+# renderer and SM1.x translator; select exactly one set per shared library.
 function(add_sh_recomp_target TARGET_NAME GAME_MACRO CONFIG_TOML GEN_DIR)
+    list(REMOVE_ITEM SDK_RUNTIME_SOURCES ${SDK}/runtime/gpu/shaders.cpp)
+    list(REMOVE_ITEM COMMON_ENGINE_SOURCES
+        ${REPO}/engine/video/gpu_queue.cpp
+        ${REPO}/engine/video/vk_backend.cpp)
+    list(APPEND COMMON_ENGINE_SOURCES
+        ${REPO}/engine/video/xbox/gpu_queue.cpp
+        ${REPO}/engine/video/xbox/shaders.cpp
+        ${REPO}/engine/video/xbox/vk_backend.cpp)
     set(EXTRA_SOURCES ${ARGN})
     if(NOT EXISTS "${GEN_DIR}/x86_func_mapping.cpp")
         message(FATAL_ERROR "Missing recompiled code in ${GEN_DIR}. Run xbe_recomp ${CONFIG_TOML} --xdk sdk/xdk first.")
