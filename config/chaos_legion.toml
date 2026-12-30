@@ -63,6 +63,11 @@ at = 0x004EEE9E
 call = "ChaosPacOffsetTag"
 
 [[hook]]
+at = 0x00555A2D
+call = "ChaosInvalidMeshLayout"
+on_true = 0x555df8
+
+[[hook]]
 at = 0x00555C38
 call = "ChaosInvalidMesh"
 on_true = 0x555df8

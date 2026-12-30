@@ -1383,8 +1383,12 @@ std::string PixelHlsl(const PixelKey& k) {
         for (int i = 0; i < 4; i++) {
             uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
             bool fetch = m && m != 4 && m != 5 && m != 0xA && m != 0x11;
-            if (fetch && (k.tex[i].flags & kTexCutout)) body += F("if (t%d.a < 0.25) discard;\n", i);
-            else if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
+#ifdef SH_GAME_SH2
+            // All samples precede discard so later stages have valid UV derivatives.
+            if (m == 1 && k.tex[i].kind == kTex2D && !k.tex[i].rect && !k.tex[i].shadow)
+                body += F("if (t%d.a < bumplum[%d].z) discard;\n", i, i);
+#endif
+            if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
         }
         uint32_t mode0 = k.tex_modes & 0x1F;
         body += F("min16float4 r0 = min16float4(0, 0, 0, %s), r1 = (min16float4)0;\n", mode0 ? "(min16float)t0.a" : "(min16float)1");
@@ -1446,8 +1450,7 @@ std::string PixelHlsl(const PixelKey& k) {
             else if (t.kind) body += F("min16float4 t%d = (min16float4)tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
             else body += F("min16float4 t%d = min16float4(1,1,1,1);\n", i);
             body += Hooks().Fetched(t, i);
-            if (t.flags & kTexCutout) body += F("if (t%d.a < 0.25) discard;\n", i);
-            else if ((k.alphakill >> i) & 1) body += F("if (t%d.a == (min16float)0) discard;\n", i);
+            if ((k.alphakill >> i) & 1) body += F("if (t%d.a == (min16float)0) discard;\n", i);
             const char* dst = f[8] == 5 ? "tmp" : "cur";
             std::string rgb = FfOp(f[0], FfArg(f[1], i, false), FfArg(f[2], i, false), FfArg(f[3], i, false), i, false);
             std::string a = f[4] <= 1 ? std::string("cur.a") : FfOp(f[4], FfArg(f[5], i, true), FfArg(f[6], i, true), FfArg(f[7], i, true), i, true);
@@ -1458,6 +1461,13 @@ std::string PixelHlsl(const PixelKey& k) {
                 body += t.kind ? "cur = min16float4(0, 0, 0, t0.a);\n" : "cur = min16float4(0, 0, 0, 1);\n";
             }
         }
+#ifdef SH_GAME_SH2
+        for (int i = 0; i < 4 && k.ff[i][0] > 1; ++i) {
+            const auto& t = k.tex[i];
+            if (t.kind == kTex2D && !t.rect && !t.shadow)
+                body += F("if (t%d.a < bumplum[%d].z) discard;\n", i, i);
+        }
+#endif
         body += "cur.rgb = saturate(cur.rgb + v1.rgb);\n";
         body += "min16float4 outc = min16float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }

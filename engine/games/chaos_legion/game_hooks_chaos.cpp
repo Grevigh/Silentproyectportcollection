@@ -154,6 +154,48 @@ bool MeshRange(uint64_t start, uint64_t size) {
     return true;
 }
 
+// 555A2D..555C28 relocates the object and child arrays before the group
+// check. In particular 555B74 writes through the computed child cursor.
+// Walk the packed counts with 64-bit offsets before modifying the resource.
+bool CheckMeshLayout(uint8_t* base, uint32_t resource) {
+    if (!resource || !MeshRange(resource, 0x58)) return false;
+    uint64_t cursor = uint64_t(resource) + 0x58;
+    auto take = [&](uint64_t size) {
+        if (!MeshRange(cursor, size)) return false;
+        cursor += size;
+        return true;
+    };
+    auto count = [&](uint32_t offset) -> uint64_t { return X86_MEM32(resource + offset); };
+    const uint32_t objects = uint32_t(cursor);
+    if (!take(232 * count(4) + 4 * count(0x0c) + 136 * count(0x1c))) return false;
+    const uint32_t links = uint32_t(cursor);
+    if (!take(144 * count(0x24))) return false;
+    for (uint32_t i = 0; i < count(0x24); ++i) {
+        if (!take(2ull * X86_MEM32(links + 144 * i + 0x84))) return false;
+    }
+    const uint32_t tracks = uint32_t(cursor);
+    if (!take(28 * count(0x14) + 384 * count(0x2c) + 676 * count(0x34) + 404 * count(0x3c) +
+              196 * count(0x44) + 236 * count(0x4c) + 464 * count(0x54))) return false;
+    for (uint32_t i = 0; i < count(4); ++i) {
+        const uint32_t object = objects + 232 * i;
+        const uint32_t children = X86_MEM32(object + 0x8c);
+        const uint32_t first = uint32_t(cursor);
+        if (!take(172ull * children)) return false;
+        for (uint32_t j = 0; j < children; ++j) {
+            const uint32_t child = first + 172 * j;
+            if (!take(60ull * X86_MEM32(child + 0x50) + 128ull * X86_MEM32(child + 0x58) +
+                      32ull * X86_MEM32(child + 0x60) + 32ull * X86_MEM32(child + 0x68))) return false;
+        }
+        if (!take(4ull * X86_MEM32(object + 0x98))) return false;
+    }
+    for (uint32_t i = 0; i < count(0x14); ++i) {
+        const uint32_t track = tracks + 28 * i;
+        const uint64_t stride = int32_t(X86_MEM32(track + 8)) < 0 ? 8 : 36;
+        if (!take(stride * X86_MEM32(track + 4))) return false;
+    }
+    return true;
+}
+
 bool CheckMeshGroups(uint8_t* base, uint32_t header, uint32_t data) {
     if (!header || !data || !MeshRange(header, 0x130)) return false;
     const uint32_t groups = X86_MEM32(header + 0x12C);
@@ -189,6 +231,13 @@ bool CheckMeshGroups(uint8_t* base, uint32_t header, uint32_t data) {
     return true;
 }
 }  // namespace
+
+bool ChaosInvalidMeshLayout(X86Context& ctx, uint8_t* base) {
+    if (CheckMeshLayout(base, ctx.esi)) return false;
+    LOGW("Chaos: rejected mesh layout before relocation resource=%08X", ctx.esi);
+    ctx.eax = 0;  // 555DF8 unwinds the complete prologue; 551C03 propagates failure.
+    return true;
+}
 
 bool ChaosInvalidMesh(X86Context& ctx, uint8_t* base) {
     if (CheckMeshGroups(base, ctx.edx, ctx.eax)) return false;

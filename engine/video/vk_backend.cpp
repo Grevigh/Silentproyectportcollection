@@ -792,6 +792,7 @@ struct Tex {
     bool transcode_etc2 = false;  // DXT1/2/3/4/5 transcoded O(1) to mobile hardware ETC2/EAC
 #if defined(SH_GAME_SH2)
     bool cutout_atlas = false;
+    uint32_t logged_cutout_passes = 0;
 #endif
     uint32_t levels = 1;
     uint64_t sig = 0;
@@ -844,7 +845,8 @@ struct DrawTextures {
     bool small = false;  // a stage reads a target smaller than the frame
     bool has_fmv = false;
 #if defined(SH_GAME_SH2)
-    bool cutout_atlas = false;
+    bool cutout[4] = {};
+    uint32_t log_cutout[4] = {};
 #endif
     uint32_t active_mask = 0;
 };
@@ -1344,20 +1346,18 @@ bool Sh2CutoutAtlas(const uint8_t* data, uint32_t width, uint32_t height) {
     return empty >= samples / 32 && edges >= samples / 16 && edges > soft;
 }
 
-bool Sh2MapCutout(const State& s, const PixelKey& pk) {
-    if (!s.rs[kRsZEnable] || pk.tex[0].kind != kTex2D || pk.tex[0].shadow) return false;
-    if (pk.programmable ? (pk.tex_modes & 31u) != 1u : pk.ff[0][0] <= 1u) return false;
-    // The depth-only pass needs the same silhouette as the fogged color pass.
-    // Leave inverse masks (including alpha == 0), stencil-only and additive effects alone.
+bool Sh2MapCutout(const State& s, const PixelKey& pk, int stage) {
+    const auto& t = pk.tex[stage];
+    if (t.kind != kTex2D || t.rect || t.shadow) return false;
+    if (pk.programmable ? ((pk.tex_modes >> (stage * 5)) & 31u) != 1u : pk.ff[stage][0] <= 1u) return false;
+    // Color, fog and depth passes need the same silhouette even when they use
+    // different blend factors. Preserve guest inverse masks and stencil-only draws.
     if (pk.alpha_test) {
         const auto func = SimpleState(s, kMAlphaFunc);
         if (func != 0x204 && func != 0x206 && !(func == 0x205 && !(SimpleState(s, kMAlphaRef) & 255u))) return false;
     }
-    const bool write_z = SimpleState(s, kMZWriteEnable) != 0;
-    if (!(SimpleState(s, kMColorWriteEnable) & 0x00010101u)) return write_z;
-    if (!SimpleState(s, kMBlendEnable)) return true;
-    const auto src = SimpleState(s, kMSrcBlend), dst = SimpleState(s, kMDestBlend);
-    return (src == 1 && dst == 0) || (src == 0x302 && dst == 0x303) || (write_z && !src && dst == 1);
+    return (SimpleState(s, kMColorWriteEnable) & 0x00010101u) ||
+           (s.rs[kRsZEnable] && SimpleState(s, kMZWriteEnable));
 }
 #endif
 
@@ -1746,6 +1746,7 @@ private:
     void PollFences();
     void ResetFrame(Frame& f);
     void Transition(Image& im, VkImageLayout to, bool discard = false);
+    void PrepareAttachments(Image* color, Image* depth, bool discard_color, bool discard_depth);
     void BeginRender(Image* color, Image* depth, bool depth_writes = true);
     void BeginRenderClear(Image* color, Image* depth, bool clear_c, bool clear_z, bool clear_s,
                           const float rgba[4], float z, uint32_t stencil);
@@ -1769,6 +1770,7 @@ private:
     VkDescriptorSet Set(const VkImageView views[4], const VkSampler samplers[4]);
     VkDescriptorSet AllocateSet(Frame& f);
     void BindSet(VkDescriptorSet set, VkDeviceSize vc, VkDeviceSize dc);
+    void BindBlitPipeline(VkPipeline pipe);
 
     // shaders and pipelines
     VkShaderModule Module(const std::string& src, const char* entry, br::shader::Stage stage, uint64_t& hash);
@@ -1835,6 +1837,7 @@ private:
     VkPhysicalDevice pd_ = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties props_{};
     VkPhysicalDeviceFeatures feats_{};
+    uint32_t instance_api_ = VK_API_VERSION_1_1;
     uint32_t api_ = VK_API_VERSION_1_1;
     uint32_t qfam_ = 0;
     VkDevice dev_ = VK_NULL_HANDLE;
@@ -1890,6 +1893,8 @@ private:
     bool vsync_ = true;
     bool memory_budget_ = false;
     bool swap_stale_ = false;
+    unsigned acquire_timeouts_ = 0;
+    bool fifo_fallback_ = false;
     VkSurfaceTransformFlagBitsKHR surface_transform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     std::chrono::steady_clock::time_point next_transform_check_{};
     bool surface_lost_ = false;  // the driver said the window is gone: the surface is made again too
@@ -2055,7 +2060,6 @@ private:
     }
 #endif
     uint64_t view_gen_ = 1;  // bumped only when a sampled VkImageView is destroyed
-    bool pass_wrote_attachments_ = false;  // avoids redundant GMEM flush barriers on Adreno/Mali TBDR
     bool store_op_none_ = false;           // VK_ATTACHMENT_STORE_OP_NONE for read-only depth passes (DXVK 2.6.1 TBDR opt)
     bool rend_depth_ro_ = false;           // current pass opened with read-only depth (STORE_OP_NONE)
 
@@ -2167,12 +2171,17 @@ bool VulkanBackend::CreateInstance() {
     uint32_t n = 0;
     const char* const* sdl = SDL_Vulkan_GetInstanceExtensions(&n);
     std::vector<const char*> exts(sdl, sdl + n);
-    uint32_t loader = VK_API_VERSION_1_1;
-    vkEnumerateInstanceVersion(&loader);
+    uint32_t loader = VK_API_VERSION_1_0;
+    VK_CHECK(vkEnumerateInstanceVersion(&loader));
+    if (loader < VK_API_VERSION_1_1) {
+        LOGE("vulkan: the system loader must support Vulkan 1.1");
+        return false;
+    }
+    instance_api_ = std::min<uint32_t>(loader, VK_API_VERSION_1_3);
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.pApplicationName = app::kGame.log;
     ai.pEngineName = "XboxXBE-Recomp";
-    ai.apiVersion = std::min<uint32_t>(loader, VK_API_VERSION_1_3);
+    ai.apiVersion = instance_api_;
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &ai;
     ci.enabledExtensionCount = uint32_t(exts.size());
@@ -2227,11 +2236,27 @@ bool VulkanBackend::PickDevice() {
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &en, nullptr);
         std::vector<VkExtensionProperties> ext(en);
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &en, ext.data());
-        uint32_t api = std::min<uint32_t>(p.apiVersion, VK_API_VERSION_1_3);
+        uint32_t api = std::min(p.apiVersion, instance_api_);
         bool swapchain = HasExtension(ext, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-        bool dynamic = api >= VK_API_VERSION_1_3 || HasExtension(ext, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
         if (!swapchain) {
             LOGE("vulkan: %s lacks swapchain", p.deviceName);
+            continue;
+        }
+        // EnsureTarget also samples and copies depth. Attachment support alone
+        // does not make a format usable for that complete combination of flags.
+        VkFormat depth = VK_FORMAT_UNDEFINED;
+        for (VkFormat fmt : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D16_UNORM_S8_UINT}) {
+            VkImageFormatProperties image{};
+            constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            if (vkGetPhysicalDeviceImageFormatProperties(pd, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                        usage, 0, &image) == VK_SUCCESS) {
+                depth = fmt;
+                break;
+            }
+        }
+        if (depth == VK_FORMAT_UNDEFINED) {
+            LOGE("vulkan: %s lacks a sampleable, copyable depth/stencil format", p.deviceName);
             continue;
         }
         uint32_t qn = 0;
@@ -2245,21 +2270,36 @@ bool VulkanBackend::PickDevice() {
             pd_ = pd;
             props_ = p;
             api_ = api;
+            depth_fmt_ = depth;
             qfam_ = q;
             time_bits_ = qs[q].timestampValidBits;
             memory_budget_ = HasExtension(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             dev_exts_ = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
             if (memory_budget_) dev_exts_.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-            auto want = [&](const char* name) {
-                if (HasExtension(ext, name)) dev_exts_.push_back(name);
-            };
-            if (api < VK_API_VERSION_1_3) {
-                want(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
-                want(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
-                want(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+            uint32_t driver_id = 0;
+            if (api >= VK_API_VERSION_1_2 || HasExtension(ext, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
+                VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+                VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
+                vkGetPhysicalDeviceProperties2(pd, &p2);
+                driver_id = uint32_t(dp.driverID);
+                LOGR("vulkan: driver=%s id=%u", dp.driverName, driver_id);
             }
-            bool store_none = (api >= VK_API_VERSION_1_3);
-            if (!store_none) {
+            VkPhysicalDeviceFeatures available{};
+            vkGetPhysicalDeviceFeatures(pd, &available);
+            profile_ = br::gpu_profile::Classify(p.vendorID, driver_id, p.deviceName, available.textureCompressionBC);
+            // Keep 1.1 on render passes and fences. On 1.2 prefer the core
+            // render-pass path for stock mobile drivers; Mesa can use KHR.
+            using br::gpu_profile::Kind;
+            const bool stock_mobile = profile_.kind == Kind::MaliLegacy || profile_.kind == Kind::MaliModern ||
+                profile_.kind == Kind::Adreno6xx || profile_.kind == Kind::Adreno7xx || profile_.kind == Kind::PowerVr;
+            dynamic_ = api >= VK_API_VERSION_1_3;
+            if (!dynamic_ && api >= VK_API_VERSION_1_2 && !stock_mobile &&
+                HasExtension(ext, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) {
+                dev_exts_.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+                dynamic_ = true;
+            }
+            bool store_none = api >= VK_API_VERSION_1_3;
+            if (!store_none && dynamic_ && profile_.allow_store_none) {
                 if (HasExtension(ext, "VK_KHR_load_store_op_none")) {
                     dev_exts_.push_back("VK_KHR_load_store_op_none");
                     store_none = true;
@@ -2268,8 +2308,7 @@ bool VulkanBackend::PickDevice() {
                     store_none = true;
                 }
             }
-            store_op_none_ = store_none;
-            dynamic_ = dynamic;
+            store_op_none_ = store_none && profile_.allow_store_none;
             // the 1.1 drivers' timeline extension lost the device on the first submit (Mali-G76): fences there
             timeline_ok_ = api >= VK_API_VERSION_1_2;
             if (!dynamic_) LOGR("vulkan: no dynamic rendering, using render passes");
@@ -2306,17 +2345,12 @@ bool VulkanBackend::CreateDevice() {
     feats_.fillModeNonSolid = f2.features.fillModeNonSolid;
     feats_.textureCompressionBC = f2.features.textureCompressionBC;
     feats_.textureCompressionETC2 = f2.features.textureCompressionETC2;
-    uint32_t driver_id = 0;
-    if (api_ >= VK_API_VERSION_1_2) {
-        VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
-        vkGetPhysicalDeviceProperties2(pd_, &p2);
-        driver_id = uint32_t(dp.driverID);
-    }
-    profile_ = br::gpu_profile::Classify(props_.vendorID, driver_id, props_.deviceName,
-                                         feats_.textureCompressionBC == VK_TRUE);
+#if defined(SH_GAME_SH2) || defined(SH_GAME_SH4)
+    // Bound vertex and uniform fetches on older Mali drivers running guest draws.
+    if (profile_.kind == br::gpu_profile::Kind::MaliLegacy && api_ < VK_API_VERSION_1_2)
+        feats_.robustBufferAccess = f2.features.robustBufferAccess;
+#endif
     bc_ = feats_.textureCompressionBC && !profile_.prefer_etc2;
-    if (!profile_.allow_store_none) store_op_none_ = false;
     VkPhysicalDeviceFeatures2 on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain()};
     on.features = feats_;
     dr.dynamicRendering = VK_TRUE;
@@ -2331,7 +2365,22 @@ bool VulkanBackend::CreateDevice() {
     ci.pQueueCreateInfos = &qi;
     ci.enabledExtensionCount = uint32_t(dev_exts_.size());
     ci.ppEnabledExtensionNames = dev_exts_.data();
-    VK_CHECK(vkCreateDevice(pd_, &ci, nullptr, &dev_));
+    VkResult created = vkCreateDevice(pd_, &ci, nullptr, &dev_);
+    if ((created == VK_ERROR_EXTENSION_NOT_PRESENT || created == VK_ERROR_FEATURE_NOT_PRESENT ||
+         created == VK_ERROR_INITIALIZATION_FAILED) && (dev_exts_.size() > 1 || on.pNext)) {
+        // One startup retry only. A device lost during gameplay needs a new session.
+        LOGR("vulkan: optional device setup rejected (%d), retrying with swapchain only", int(created));
+        dynamic_ = timeline_ok_ = store_op_none_ = memory_budget_ = false;
+        on.pNext = nullptr;
+        dev_exts_ = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        ci.enabledExtensionCount = 1;
+        ci.ppEnabledExtensionNames = dev_exts_.data();
+        created = vkCreateDevice(pd_, &ci, nullptr, &dev_);
+    }
+    if (created != VK_SUCCESS) {
+        LOGE("vulkan: vkCreateDevice failed (%d)", int(created));
+        return false;
+    }
     vkGetDeviceQueue(dev_, qfam_, 0, &queue_);
     bool core13 = api_ >= VK_API_VERSION_1_3, core12 = api_ >= VK_API_VERSION_1_2;
     begin_rendering_ = reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(
@@ -2356,18 +2405,14 @@ bool VulkanBackend::CreateDevice() {
                        cmd_set_depth_write_enable_ && cmd_set_depth_compare_op_ && cmd_set_stencil_test_enable_ &&
                        cmd_set_stencil_op_ && cmd_set_depth_bias_enable_ && cmd_bind_vertex_buffers2_;
     }
-    if ((dynamic_ && (!begin_rendering_ || !end_rendering_)) || (timeline_ok_ && (!wait_semaphores_ || !counter_value_))) {
-        LOGE("vulkan: device functions missing");
-        return false;
+    if (dynamic_ && (!begin_rendering_ || !end_rendering_)) {
+        LOGR("vulkan: rendering functions missing, using render passes");
+        dynamic_ = false;
     }
-    // the depth buffer: 24 bit with stencil as on the console where the GPU has it
-    auto usable = [&](VkFormat f) {
-        VkFormatProperties fp;
-        vkGetPhysicalDeviceFormatProperties(pd_, f, &fp);
-        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-        return (fp.optimalTilingFeatures & need) == need;
-    };
-    depth_fmt_ = usable(VK_FORMAT_D24_UNORM_S8_UINT) ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
+    if (timeline_ok_ && (!wait_semaphores_ || !counter_value_)) {
+        LOGR("vulkan: timeline functions missing, using fences");
+        timeline_ok_ = false;
+    }
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(pd_, depth_fmt_, &fp);
     depth_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
@@ -2390,9 +2435,11 @@ bool VulkanBackend::CreateDevice() {
                               : etc2_ok_ ? "HW ETC2/EAC transcoded"
                               : r5g6b5_ok_ ? "CPU decoded (opaque DXT1->R5G6B5)"
                               : "CPU decoded (BGRA8)";
-    LOGI("vulkan: profile=%s, depth=%s, BC=%s, dyn13=%d, store_none=%d",
-         profile_.name, depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
-         bc_mode, int(dyn_state13_), int(store_op_none_));
+    LOGR("vulkan: profile=%s, API=%u.%u, rendering=%s, sync=%s, depth=%s, BC=%s, dyn13=%d, store_none=%d, robust=%d",
+         profile_.name, VK_API_VERSION_MAJOR(api_), VK_API_VERSION_MINOR(api_), dynamic_ ? "dynamic" : "passes",
+         timeline_ok_ ? "timeline" : "fences", depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" :
+         depth_fmt_ == VK_FORMAT_D32_SFLOAT_S8_UINT ? "D32S8" : "D16S8",
+         bc_mode, int(dyn_state13_), int(store_op_none_), int(feats_.robustBufferAccess));
     return true;
 }
 
@@ -2433,7 +2480,7 @@ bool VulkanBackend::CreateSwapchain() {
     std::vector<VkPresentModeKHR> modes(pn);
     vkGetPhysicalDeviceSurfacePresentModesKHR(pd_, surface_, &pn, modes.data());
     VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-    if (!vsync_) {
+    if (!vsync_ && !fifo_fallback_) {
         for (VkPresentModeKHR m : {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR})
             if (std::find(modes.begin(), modes.end(), m) != modes.end()) {
                 mode = m;
@@ -2526,12 +2573,14 @@ bool VulkanBackend::CreateSwapchain() {
         swap_done_.push_back(s);
     }
     swap_stale_ = false;
+    acquire_timeouts_ = 0;
     br::host::WindowPixels(last_win_w_, last_win_h_);
     const char* mode_str = mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO"
                          : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX"
                          : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" : "OTHER";
     LOGI("vulkan: swap chain %ux%u (preTransform=0x%X), %u images, %s (%s)",
-         swap_extent_.width, swap_extent_.height, uint32_t(swap_transform_), count, vsync_ ? "vsync" : "no vsync", mode_str);
+         swap_extent_.width, swap_extent_.height, uint32_t(swap_transform_), count,
+         fifo_fallback_ ? "timeout fallback" : vsync_ ? "vsync" : "no vsync", mode_str);
     return true;
 }
 
@@ -2704,13 +2753,21 @@ bool VulkanBackend::CreateImage(Image& im, VkFormat fmt, uint32_t w, uint32_t h,
     vi.format = fmt;
     vi.subresourceRange = {VkImageAspectFlags(im.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0,
                            levels, 0, layers};
-    if (usage & VK_IMAGE_USAGE_SAMPLED_BIT) vkCreateImageView(dev_, &vi, nullptr, &im.view);
+    auto make_view = [&](VkImageView& view) {
+        VkResult r = vkCreateImageView(dev_, &vi, nullptr, &view);
+        if (r == VK_SUCCESS) return true;
+        if (r == VK_ERROR_DEVICE_LOST) StopRenderer(r, "create image view");
+        LOGE("vulkan: image view %ux%u format=%d failed (%d)", w, h, int(fmt), int(r));
+        Destroy(im);
+        return false;
+    };
+    if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !make_view(im.view)) return false;
     if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
         vi.subresourceRange = {VkImageAspectFlags(im.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | (im.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)
                                                            : VK_IMAGE_ASPECT_COLOR_BIT),
                                0, 1, 0, 1};
-        vkCreateImageView(dev_, &vi, nullptr, &im.attach);
+        if (!make_view(im.attach)) return false;
     }
     return true;
 }
@@ -2790,7 +2847,7 @@ VulkanBackend::Alloc VulkanBackend::Upload(VkDeviceSize size, VkDeviceSize align
 
 VulkanBackend::Alloc VulkanBackend::Constants(const void* data, size_t bytes) {
     Alloc a = Upload(kUboRange, kUboAlign);
-    std::memcpy(a.cpu, data, std::min<size_t>(bytes, kUboRange));
+    if (bytes) std::memcpy(a.cpu, data, std::min<size_t>(bytes, kUboRange));
     return a;
 }
 
@@ -2826,7 +2883,6 @@ void VulkanBackend::Begin() {
         vb_cache_.fill({});
         vb_cache_gen_ = 1;
     }
-    pass_wrote_attachments_ = false;
 }
 
 uint64_t VulkanBackend::Completed() {
@@ -3023,33 +3079,35 @@ void VulkanBackend::Transition(Image& im, VkImageLayout to, bool discard) {
     im.layout = to;
 }
 
-// a rendering over the whole of the attachments, which keep what they hold; the one under way carries on when it
-// has the same ones (unless a read-only depth pass is upgraded to depth-writing)
+// SH2 rotates color buffers but reuses depth, including across submissions.
+// A layout transition only synchronizes the image named in that barrier.
+void VulkanBackend::PrepareAttachments(Image* color, Image* depth, bool discard_color, bool discard_depth) {
+    VkPipelineStageFlags stages = 0;
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    auto prepare = [&](Image* im, VkImageLayout layout, bool discard) {
+        if (!im) return;
+        if (im->layout != layout) {
+            Transition(*im, layout, discard);
+            return;
+        }
+        VkPipelineStageFlags stage;
+        VkAccessFlags access;
+        LayoutMasks(layout, stage, access);
+        stages |= stage;
+        mb.srcAccessMask |= access & (VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        mb.dstAccessMask |= access;
+    };
+    prepare(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, discard_color);
+    prepare(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, discard_depth);
+    if (stages) vkCmdPipelineBarrier(Cb(), stages, stages, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+// Continue the current pass unless changing attachments or upgrading read-only depth.
 void VulkanBackend::BeginRender(Image* color, Image* depth, bool depth_writes) {
     if (rendering_ && color == rend_color_ && depth == rend_depth_ && (!depth || !depth_writes || !rend_depth_ro_)) return;
     EndRender();
-    bool transitioned = false;
-    if (color && color->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-        Transition(*color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        transitioned = true;
-    }
-    if (depth && depth->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-        Transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-        transitioned = true;
-    }
-    // Only emit an attachment-to-attachment barrier when a previous pass actually wrote attachments and
-    // no layout transition barrier already synchronized them (cuts redundant Adreno 505 GMEM bin resolves!)
-    if (pass_wrote_attachments_ && !transitioned) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        VkPipelineStageFlags st = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        vkCmdPipelineBarrier(Cb(), st, st, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    }
+    PrepareAttachments(color, depth, false, false);
     const bool depth_ro = depth && !depth_writes && store_op_none_;
-    pass_wrote_attachments_ = true;
     rendering_ = true;
     gpu::g_perf_passes.fetch_add(1, std::memory_order_relaxed);
 #ifdef SH_GAME_SH2
@@ -3098,27 +3156,7 @@ void VulkanBackend::BeginRender(Image* color, Image* depth, bool depth_writes) {
 void VulkanBackend::BeginRenderClear(Image* color, Image* depth, bool clear_c, bool clear_z, bool clear_s,
                                      const float rgba[4], float z, uint32_t stencil) {
     EndRender();
-    bool transitioned = false;
-    if (color && color->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-        Transition(*color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, clear_c);
-        transitioned = true;
-    }
-    if (depth && depth->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-        const bool discard_ds = clear_z && (!depth->stencil || clear_s);
-        Transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, discard_ds);
-        transitioned = true;
-    }
-    if (pass_wrote_attachments_ && !transitioned) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        VkPipelineStageFlags st = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                  VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        vkCmdPipelineBarrier(Cb(), st, st, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    }
-    pass_wrote_attachments_ = true;
+    PrepareAttachments(color, depth, clear_c, depth && clear_z && (!depth->stencil || clear_s));
     rendering_ = true;
     gpu::g_perf_passes.fetch_add(1, std::memory_order_relaxed);
 #ifdef SH_GAME_SH2
@@ -3245,7 +3283,7 @@ VkRenderPass VulkanBackend::Pass(VkFormat color, VkFormat depth, uint32_t clear_
     ci.subpassCount = 1;
     ci.pSubpasses = &sp;
     VkRenderPass rp = VK_NULL_HANDLE;
-    if (vkCreateRenderPass(dev_, &ci, nullptr, &rp) != VK_SUCCESS) LOGE("vulkan: render pass failed");
+    CheckGpu(vkCreateRenderPass(dev_, &ci, nullptr, &rp), "create render pass");
     passes_[key] = rp;
     return rp;
 }
@@ -3267,7 +3305,7 @@ VkFramebuffer VulkanBackend::Framebuffer(VkFormat color_fmt, VkFormat depth_fmt,
     ci.height = h;
     ci.layers = 1;
     VkFramebuffer fb = VK_NULL_HANDLE;
-    if (vkCreateFramebuffer(dev_, &ci, nullptr, &fb) != VK_SUCCESS) LOGE("vulkan: framebuffer %ux%u failed", w, h);
+    CheckGpu(vkCreateFramebuffer(dev_, &ci, nullptr, &fb), "create framebuffer");
     framebuffers_[key] = {color, depth, fb};
     return fb;
 }
@@ -3483,7 +3521,12 @@ VkPipeline VulkanBackend::FullScreenPipeline(const char* hlsl, const char* ps_en
         pi.pColorBlendState = &cb;
         pi.pDynamicState = &dy;
         pi.layout = layout_;
-        if (vkCreateGraphicsPipelines(dev_, cache_, 1, &pi, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+        VkResult r = vkCreateGraphicsPipelines(dev_, cache_, 1, &pi, nullptr, &pipe);
+        if (r == VK_ERROR_DEVICE_LOST) StopRenderer(r, "create fullscreen pipeline");
+        if (r != VK_SUCCESS) {
+            LOGE("vulkan: fullscreen pipeline %s color=%d depth=%d failed (%d)", ps_entry, int(color), int(depth), int(r));
+            pipe = VK_NULL_HANDLE;
+        }
     }
     pipelines_[key] = pipe;
     return pipe;
@@ -3729,12 +3772,12 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     bool filterable = stages.fmt[i] != VK_FORMAT_R32_SFLOAT || r32f_linear_;
     sd.minFilter = lin(min) && filterable ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sd.magFilter = lin(mag) && filterable ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    sd.mipmapMode = mip == kTexfLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sd.mipmapMode = filterable && mip == kTexfLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     bool anisotropic = min == kTexfAnisotropic || mag == kTexfAnisotropic;
     uint32_t an = anisotropic ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
     bool mipped = mip && stages.levels[i] > 1;
     if (aniso && lin(min) && mipped && !stages.info[i].shadow) an = aniso;
-    if (an > 1 && feats_.samplerAnisotropy) {
+    if (filterable && an > 1 && feats_.samplerAnisotropy) {
         sd.anisotropyEnable = VK_TRUE;
         sd.maxAnisotropy = std::min(float(an), props_.limits.maxSamplerAnisotropy);
     }
@@ -3892,6 +3935,15 @@ void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
 }
 
 // src over the rect of dst through the blit shader: its constants first, then the rendering
+void VulkanBackend::BindBlitPipeline(VkPipeline pipe) {
+    vkCmdBindPipeline(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    bound_pipe_ = pipe;
+    // Full-screen pipelines only declare dynamic viewport and scissor. A guest
+    // draw can resume in this same pass, so re-emit the other dynamic state.
+    bound_dyn_valid_ = bound_blend_valid_ = bound_stencil_valid_ = false;
+    bound_vb_count_ = 0;
+}
+
 void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float uvrect[4], const BlitOptions& o) {
     float c[20] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3], o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f,
                    float(o.taps), o.mul, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1};
@@ -3907,9 +3959,7 @@ void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float
     VkDescriptorSet set = Set(views, samplers);
     if (!set) return;
     BeginRender(&dst, nullptr);
-    vkCmdBindPipeline(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    bound_pipe_ = pipe;
-    bound_dyn_valid_ = false;
+    BindBlitPipeline(pipe);
     BindSet(set, cb.off, cb.off);
     SetViewport(float(to.offset.x), float(to.offset.y), float(to.extent.width), float(to.extent.height));
     SetScissor(0, 0, int32_t(dst.w), int32_t(dst.h));
@@ -3954,13 +4004,11 @@ bool VulkanBackend::DepthCopy(const State& s) {
     if (!pipe) return false;
     Transition(src.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const VkImageView views[4] = {src.img.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    const VkSampler samplers[4] = {linear_, point_, point_, point_};
+    const VkSampler samplers[4] = {depth_linear_ ? linear_ : point_, point_, point_, point_};
     VkDescriptorSet set = Set(views, samplers);
     if (!set) return false;
     BeginRender(nullptr, &dst.img);
-    vkCmdBindPipeline(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    bound_pipe_ = pipe;
-    bound_dyn_valid_ = false;
+    BindBlitPipeline(pipe);
     BindSet(set, cb.off, cb.off);
     SetViewport(0, 0, float(dst.w), float(dst.h));
     SetScissor(0, 0, int32_t(dst.w), int32_t(dst.h));
@@ -4194,6 +4242,7 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
 #if defined(SH_GAME_SH2)
             if (!l && !f && fi.host == Host::BC2 && !d.cube && d.depth == 1) {
                 tx.cutout_atlas = Sh2CutoutAtlas(px.data(), d.width, d.height);
+                tx.logged_cutout_passes = 0;
                 if (tx.cutout_atlas && br::logger::IsVerbose())
                     LOGD("sh2: cutout atlas %08X %ux%u", d.data, d.width, d.height);
             }
@@ -4359,7 +4408,16 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     Transition(t.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     t.sampled_frame = presents_ + 1;
 #if defined(SH_GAME_SH2)
-    if (stage == 0) stages.cutout_atlas = t.cutout_atlas;
+    if (t.cutout_atlas) {
+        stages.cutout[stage] = true;
+        const bool rgb = (SimpleState(s, kMColorWriteEnable) & 0x00010101u) != 0;
+        const bool write_z = s.rs[kRsZEnable] && SimpleState(s, kMZWriteEnable);
+        const uint32_t bit = 1u << (stage * 4 + rgb * 2 + write_z);
+        if (!(t.logged_cutout_passes & bit) && br::logger::IsVerbose()) {
+            t.logged_cutout_passes |= bit;
+            stages.log_cutout[stage] = d.data;
+        }
+    }
 #endif
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     stages.fmt[stage] = t.fmt;
@@ -4548,16 +4606,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     DrawTextures stages;
     if (!BindStageTextures(s, stages) || !draw_rt_ && !draw_ds_) return;
     PixelKey pk = MakePixelKey(s, stages.info);
-#if defined(SH_GAME_SH2)
-    if (stages.cutout_atlas && draw_ds_ && !a.pretransformed && Sh2MapCutout(s, pk)) {
-        pk.tex[0].flags |= kTexCutout;
-        if (br::logger::IsVerbose()) {
-            LOG_FIRST(8, "sh2: cutout draw ps=%08X/%08X zwrite=%u color=%08X alpha=%X/%u",
-                      pk.final_abcd, pk.final_efg, SimpleState(s, kMZWriteEnable), SimpleState(s, kMColorWriteEnable),
-                      SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef) & 255u);
-        }
-    }
-#endif
     sh.pkey = FastKeyHash(&pk, sizeof(pk));
     EnsurePixelShader(s, pk, sh);
     if (!sh.vs || !sh.ps) return;
@@ -4607,6 +4655,20 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     FillFogConstants(s, c);
     FillCombinerConstants(s, c);
     FillTextureConstants(s, stages, c);
+#ifdef SH_GAME_SH2
+    // Reuse the unused z lane of each stage's bump constants. Changing atlas
+    // coverage must not change the shader or its pipeline on a room transition.
+    for (int i = 0; i < 4; ++i) {
+        if (!stages.cutout[i]) continue;
+        const bool enabled = !a.pretransformed && Sh2MapCutout(s, pk, i);
+        c.bumpl[i][2] = enabled ? 0.25f : 0.0f;
+        if (stages.log_cutout[i]) {
+            LOGD("sh2: cutout draw tex=%08X stage=%d on=%d ps=%08X/%08X zwrite=%u color=%08X blend=%X/%X alpha=%X/%u",
+                 stages.log_cutout[i], i, int(enabled), pk.final_abcd, pk.final_efg, k.zwrite, SimpleState(s, kMColorWriteEnable),
+                 k.src, k.dst, SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef) & 255u);
+        }
+    }
+#endif
     c.ext[0] = Flatten(s, a, stages, sh.prog, size.w, size.h, guest_w_, guest_h_, display_aspect, overlays_);
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c, c.ext[0] > 0.0f ? c.ext[0] : 1.0f);
@@ -4929,7 +4991,11 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
                         ((flags & kClearStencil) && t.img.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         if (!ca.aspectMask) return;
         ca.clearValue.depthStencil = {std::clamp(z, 0.0f, 1.0f), stencil & 0xFF};
-        if (!(rendering_ && rend_depth_ == &t.img && !rend_depth_ro_)) BeginRender(nullptr, &t.img, true);
+        // The depth image may be larger than the color render area. Its clear
+        // rectangles are in depth coordinates and must fit the current pass.
+        if (!rendering_ || rend_depth_ != &t.img || rend_depth_ro_ ||
+            (rend_color_ && (rend_color_->w < t.w || rend_color_->h < t.h)))
+            BeginRender(nullptr, &t.img, true);
     } else {
         // pixels the CPU wrote before this clear go in first, a later upload would paint over the clear
         if (LatchCpuWrite(t)) UploadTarget(t, s.rt);
@@ -5187,12 +5253,26 @@ bool VulkanBackend::TryAcquireImage(uint32_t& index) {
     constexpr uint64_t kAcquireTimeout = 500'000'000;
     for (int tries = 0; tries < 2; tries++) {
         VkResult r = vkAcquireNextImageKHR(dev_, swap_, kAcquireTimeout, CurrentFrame().acquire, VK_NULL_HANDLE, &index);
-        if (r == VK_SUCCESS) return true;
-        if (r == VK_SUBOPTIMAL_KHR) {
-            CheckSurfaceTransform();
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+            acquire_timeouts_ = 0;
+            if (r == VK_SUBOPTIMAL_KHR) CheckSurfaceTransform();
             return true;
         }
-        if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
+        if (r == VK_TIMEOUT || r == VK_NOT_READY) {
+            if (!br::host::Foreground()) return false;
+            if (++acquire_timeouts_ == 3) {
+                LOGR("vulkan: three foreground acquire timeouts, frame=%llu", (unsigned long long)presents_);
+#ifdef SH_GAME_SH4
+                // Recover once if the Android producer stops returning buffers.
+                // Preserve the user's vsync setting and avoid a rebuild loop.
+                if (!fifo_fallback_ && profile_.kind == br::gpu_profile::Kind::MaliLegacy) {
+                    fifo_fallback_ = true;
+                    swap_stale_ = true;
+                }
+#endif
+            }
+            return false;
+        }
         if (r == VK_ERROR_SURFACE_LOST_KHR) {
             surface_lost_ = true;
             return false;
@@ -5206,16 +5286,6 @@ bool VulkanBackend::TryAcquireImage(uint32_t& index) {
 
 void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     EndRender();
-    VkCommandBuffer cb = Cb();
-    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = swap_images_[index];
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &b);
     // Logical display dimensions (un-swapped when Android pre-rotation swaps physical swapchain W/H)
     const bool rot90 = (swap_transform_ == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
                         swap_transform_ == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
@@ -5250,10 +5320,27 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         c[12] = float(filter);
         c[13] = fxaa ? 1.0f : 0.0f;
     }
+    // Constants may flush a full ring via Submit(true, false). Only the final
+    // submission waits for acquire, so record every swap image access after it.
     Alloc cbuf = Constants(c, sizeof(c));
+    VkCommandBuffer cb = Cb();
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = swap_images_[index];
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &b);
     const char* blit_src = post ? kPresentHlsl : (gamma_ ? kFastGammaBlitHlsl : kFastBlitHlsl);
     VkPipeline pipe = t ? FullScreenPipeline(blit_src, filter == 4 ? "psfsr" : "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false)
                         : VK_NULL_HANDLE;
+    // A failed optional shader must not turn every present into a black clear.
+    if (t && !pipe && blit_src != kFastBlitHlsl) {
+        LOG_FIRST(1, "vulkan: present shader unavailable, using plain blit");
+        pipe = FullScreenPipeline(kFastBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, false);
+    }
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (pipe) {
         Transition(t->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -5263,6 +5350,13 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         set = Set(views, samplers);
         if (!set) pipe = VK_NULL_HANDLE;
     }
+#ifdef SH_GAME_SH4
+    if (!pipe || presents_ == 0 || presents_ == 120 || presents_ == 600) {
+        LOG_FIRST(8, "SH4 present: frame=%llu source=%08X size=%ux%u drawn=%d filter=%u pipeline=%d set=%d image=%u",
+                  (unsigned long long)presents_, t ? t->data : 0, t ? t->w : 0, t ? t->h : 0,
+                  int(t && t->drawn), filter, int(pipe != VK_NULL_HANDLE), int(set != VK_NULL_HANDLE), index);
+    }
+#endif
     bool covers_all = pipe && (vw >= lw - 1.0f && vh >= lh - 1.0f);
     VkRenderingAttachmentInfoKHR ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
     ca.imageView = swap_views_[index];

@@ -152,6 +152,23 @@ const Disc::Entry* Disc::Find(const std::vector<std::string>& parts) const {
         const Entry* dir = path.back();
         auto it = std::find_if(dir->children.begin(), dir->children.end(), [&](const Entry& e) { return SameName(e.name, part); });
         if (it == dir->children.end()) return nullptr;
+#if defined(SH_GAME_SH2) && defined(__linux__)
+        // SH2 opens bg/xx/xx.map during the fade, then blocks on numbered maps.
+        // Hint only the first few real files, even on repacked, non-contiguous ISOs.
+        if (part.size() == 6 && dir->name.size() == 2 && SameName(part, dir->name + ".map") &&
+            path.size() == 4 && SameName(path[2]->name, "bg")) {
+            uint32_t budget = 6u << 20;
+            for (const auto& map : dir->children) {
+                if (map.dir || !map.size || map.name.size() != 8 ||
+                    !SameName(std::string_view(map.name).substr(0, 2), dir->name) ||
+                    !SameName(std::string_view(map.name).substr(4), ".map")) continue;
+                uint32_t bytes = std::min(budget, map.size);
+                if (posix_fadvise(int(file_), off_t(map.offset), bytes, POSIX_FADV_WILLNEED) != 0) break;
+                budget -= bytes;
+                if (!budget) break;
+            }
+        }
+#endif
         path.push_back(&*it);
     }
     return path.back();

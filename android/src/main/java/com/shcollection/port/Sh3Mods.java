@@ -9,7 +9,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.List;
@@ -33,12 +32,11 @@ final class Sh3Mods {
     }
 
     static final class Pack {
-        final String id, title, detail;
+        final String id, title;
 
-        Pack(String id, String title, String detail) {
+        Pack(String id, String title) {
             this.id = id;
             this.title = title;
-            this.detail = detail;
         }
     }
 
@@ -55,12 +53,7 @@ final class Sh3Mods {
         File[] files = new File(dir, "data").listFiles(f -> f.isFile() && f.length() > 0
                 && f.getName().toLowerCase(Locale.ROOT).endsWith(".arc"));
         if (files == null || files.length == 0) return null;
-        Arrays.sort(files);
-        long bytes = 0;
-        for (File file : files) bytes += file.length();
-        String names = files.length > 2 ? files.length + " arsip" : files[0].getName()
-                + (files.length == 2 ? ", " + files[1].getName() : "");
-        return new Pack(id, title, names + "  ·  " + (bytes >> 20) + " MiB");
+        return new Pack(id, title);
     }
 
     List<Pack> list() throws IOException {
@@ -75,7 +68,7 @@ final class Sh3Mods {
         items.sort(Comparator.comparing(p -> p.title, String.CASE_INSENSITIVE_ORDER));
         Pack manual = describe(root, MANUAL, "Mod manual");
         if (manual != null) items.add(0, manual);
-        items.add(0, new Pack(OFF, "Original", "Tanpa mod"));
+        items.add(0, new Pack(OFF, "Original"));
         return items;
     }
 

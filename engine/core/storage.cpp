@@ -70,7 +70,7 @@ bool TryMountIso(const fs::path& iso_path, std::vector<uint8_t>& out_xbe, bool r
         LOGW("storage: ISO %s has default.xbe SHA-1 %s (expected %s for %s)",
              iso_path.string().c_str(), sha.c_str(), kExpectedSha1, kGameTitle);
     } else {
-        LOGI("storage: verified %s ISO: %s", kGameTitle, iso_path.string().c_str());
+        LOGI("storage: verified %s default.xbe SHA-1: %s", kGameTitle, iso_path.string().c_str());
     }
     g_active_iso = iso_path.string();
     kernel::MountDisc(std::move(disc));

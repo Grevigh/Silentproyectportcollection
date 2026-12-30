@@ -166,6 +166,12 @@ Close the game and extract replacement `.arc` files into `mods/data/` next to `s
 
 Restart SH3 to pick up changes. To disable all overrides, rename `mods` to `mods.off` and restart. This loader handles extracted SH3 PC archives only, not RAR/ZIP files, DLL/ASI plugins, executable patches or Xbox games.
 
+### Check an Xbox ISO (main, after v1.5.1)
+
+Select SH2 or SH4 and tap **CEK ISO**. The launcher shows the selected image path and compares nonempty game files against the project's reference copies using SHA-256. The scan is offline, read-only and cancellable (**Batal**). It runs only on request. Sector order, padding, empty placeholders and the video partition are not compared.
+
+An entry past the end of the image suggests truncation or a damaged file table. A different digest can also mean a mod or another pressing. When reporting an issue, include the result and any affected paths. The normal startup check only verifies `default.xbe`.
+
 ### Verified Executables
 | Game | Expected File | Verified SHA-1 |
 | :--- | :--- | :--- |
