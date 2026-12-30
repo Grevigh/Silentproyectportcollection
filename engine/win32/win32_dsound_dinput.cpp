@@ -750,11 +750,11 @@ void FillKeyboardFromPad(uint8_t* keys, const input::Pad& pad) {
     press(0xCB, (pad.buttons & 4) || pad.lx < -threshold);
     press(0xCD, (pad.buttons & 8) || pad.lx > threshold);
     press(0x21, pad.analog[0] > 40);  // F: attack / accept
-    press(0x1F, pad.analog[1] > 40);  // S: jump / dodge
-    press(0x39, pad.analog[2] > 40);  // Space: summon / dismiss
-    press(0x20, pad.analog[3] > 40);  // D: assist / force attack
+    press(0x1F, pad.analog[1] > 40);  // S: jump / customize
+    press(0x39, pad.analog[2] > 40);  // Space: mode change (summon / dismiss)
+    press(0x20, pad.analog[3] > 40);  // D: attack orders / cancel
     press(0xD3, pad.analog[4] > 40);  // Delete: force style
-    press(0x12, pad.analog[5] > 40);  // E: lock / cancel
+    press(0x12, pad.analog[5] > 40);  // E: lock on / shot
     press(0xD1, pad.analog[6] > 40);  // Page Down: change crest
     press(0x2A, pad.analog[7] > 40);  // Left Shift: strafe
     press(0x1C, pad.buttons & 0x10);  // Enter: pause
@@ -1055,6 +1055,11 @@ WIN32_STDCALL(DI_CreateDevice, 4) {
 }
 
 WIN32_STDCALL(DI_EnumDevices, 5) {
+#ifdef SH_GAME_CHAOS
+    // Both touch and physical pads already feed Keyboard 1. Don't also
+    // expose SH3's joystick mapping to the 80-byte poll at 00430605.
+    return DS_OK;
+#else
     uint32_t dev_type = a[1], cb_va = a[2], ref_va = a[3];
     if (!cb_va) return DS_OK;
     // Enumerate our virtual gamepad when game asks for ALL (0) or GAMECTRL (4)
@@ -1074,6 +1079,7 @@ WIN32_STDCALL(DI_EnumDevices, 5) {
         kernel::CallGuest(ctx, cb_va, {s_inst_va, ref_va});
     }
     return DS_OK;
+#endif
 }
 
 WIN32_STDCALL(DirectInput8Create, 5) {

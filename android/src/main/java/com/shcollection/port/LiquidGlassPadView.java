@@ -182,42 +182,43 @@ public class LiquidGlassPadView extends View {
         //   SH2 (Xbox):   L2 Search (LT), L1 Step L (X), R1 Step R (B), R2 Ready/Aim (RT)
         //   SH3 (PC):     L2 Search (LT), L1 Step L (White), R1 Step R (Black), R2 Ready/Aim (RT)
         //   SH4 (Xbox):   L2 Look (LT), L1 Step L (White), R1 Step R (Black), R2 Charge (RT)
-        //   Chaos Legion: L2 Crest (LT), L1 Lock (White), R1 Force (Black), R2 Strafe (RT)
-        controls.add(new Control("LT", "L2", LiquidGlassTheme.ICON_EYE, LiquidGlassTheme.PS_NONE,
+        //   Chaos Legion Keyboard 1: Page Down, E, Delete, Left Shift
+        controls.add(new Control("LT", "L2",
+                isChaos ? LiquidGlassTheme.ICON_CANCEL : LiquidGlassTheme.ICON_EYE, LiquidGlassTheme.PS_NONE,
                 isChaos ? "Crest" : (isSh4 ? "Look" : "Search"), 0, 0, AN_LT,
                 0.088f, 0.125f, 0.044f, true, true, false, false, false));
         controls.add(new Control("LB", "L1",
-                isChaos ? LiquidGlassTheme.ICON_SHIELD : LiquidGlassTheme.ICON_STEP_L,
+                isChaos ? LiquidGlassTheme.ICON_CROSSHAIR : LiquidGlassTheme.ICON_STEP_L,
                 LiquidGlassTheme.PS_NONE,
                 isChaos ? "Lock" : "Step L", 0, 0, isSh2 ? AN_X : AN_WHITE,
                 0.205f, 0.125f, 0.040f, true, false, false, true, false));
 
         controls.add(new Control("RT", "R2",
-                isChaos ? LiquidGlassTheme.ICON_SPRINT : LiquidGlassTheme.ICON_CROSSHAIR,
+                isChaos ? LiquidGlassTheme.ICON_STEP_R : LiquidGlassTheme.ICON_CROSSHAIR,
                 LiquidGlassTheme.PS_NONE,
                 isChaos ? "Strafe" : (isSh4 ? "Charge" : "Ready"), 0, 0, AN_RT,
                 0.912f, 0.125f, 0.044f, true, true, true, false, false));
         controls.add(new Control("RB", "R1",
-                isChaos ? LiquidGlassTheme.ICON_BEAST : LiquidGlassTheme.ICON_STEP_R,
+                isChaos ? LiquidGlassTheme.ICON_SHIELD : LiquidGlassTheme.ICON_STEP_R,
                 LiquidGlassTheme.PS_NONE,
-                isChaos ? "Force" : "Step R", 0, 0, isSh2 ? AN_B : AN_BLACK,
+                isChaos ? "Style" : "Step R", 0, 0, isSh2 ? AN_B : AN_BLACK,
                 0.795f, 0.125f, 0.040f, true, false, true, true, false));
 
         // Game-specific Face Diamond:
         //   SH2 (Xbox):   Y = Map (Y), X = Run (Black), B = Light/Cancel (White), A = Action (A)
         //   SH3 (PC):     Y = Map (Y), X = Run (X),     B = Light (B),            A = Action (A)
         //   SH4 (Xbox):   Y = Map (Y), X = Equip (X),   B = Run/Back (B),         A = Attack (A)
-        //   Chaos Legion: Y = Assist,  X = Summon,      B = Jump,                 A = Attack
+        //   Chaos Legion: Y = Orders (D), X = Summon (Space), B = Jump (S), A = Attack (F)
         controls.add(new Control("Y", "Y",
-                isChaos ? LiquidGlassTheme.ICON_CROSSHAIR : LiquidGlassTheme.ICON_MAP,
+                isChaos ? LiquidGlassTheme.ICON_BEAST : LiquidGlassTheme.ICON_MAP,
                 LiquidGlassTheme.PS_NONE,
-                isChaos ? "Assist" : "Map", 0, 0, AN_Y,
+                isChaos ? "Orders" : "Map", 0, 0, AN_Y,
                 0.845f, 0.485f, 0.072f, false, false, true, false, false));
         controls.add(new Control("X", "X",
                 isChaos ? LiquidGlassTheme.ICON_LEGION
                         : (isSh4 ? LiquidGlassTheme.ICON_BAG : LiquidGlassTheme.ICON_SPRINT),
                 LiquidGlassTheme.PS_NONE,
-                isChaos ? "Summon" : (isSh4 ? "Equip" : "Run"), -1, 0, isSh2 ? AN_BLACK : AN_X,
+                isChaos ? "Summon" : (isSh4 ? "Equip" : "Run"), isChaos ? 2 : -1, 0, isSh2 ? AN_BLACK : AN_X,
                 0.772f, 0.635f, 0.072f, false, false, true, false, false));
         controls.add(new Control("B", "B",
                 isChaos ? LiquidGlassTheme.ICON_JUMP
@@ -757,7 +758,9 @@ public class LiquidGlassPadView extends View {
                 editMode && "BAR".equals(selectedId), opacity);
 
         // 5. Game-specific AAA mobile shoulder triggers/pills & face buttons
-        boolean isSh4 = ProjectStorage.GAME_SH4.equals(ProjectStorage.getActiveGame());
+        String game = ProjectStorage.getActiveGame();
+        boolean isSh4 = ProjectStorage.GAME_SH4.equals(game);
+        boolean isChaos = ProjectStorage.GAME_CHAOS.equals(game);
         for (Control k : controls) {
             if (!isControlVisible(k)) continue;
             boolean pressed = k.pointerId != -1 || k.macroPulsing;
@@ -785,7 +788,8 @@ public class LiquidGlassPadView extends View {
                 } else {
                     boolean drawn = useSh2Icons && sh2Atlas.drawFaceButton(
                             c, rect.centerX(), rect.centerY(), rect.width() * 0.5f,
-                            k.id, hint, k.hintSide, isSh4, pressed, sel, opacity);
+                            k.id, hint, k.hintSide, isSh4, isChaos ? k.iconType : LiquidGlassTheme.ICON_NONE,
+                            pressed, sel, opacity);
                     if (!drawn) {
                         float r = rect.width() * 0.5f * (pressed ? 0.92f : 1.0f);
                         LiquidGlassTheme.drawMinimalCircle(c, rect.centerX(), rect.centerY(), r,

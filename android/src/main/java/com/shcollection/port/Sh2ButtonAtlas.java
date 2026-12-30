@@ -75,7 +75,7 @@ public final class Sh2ButtonAtlas {
 
     public boolean drawFaceButton(Canvas c, float cx, float cy, float r,
                                   String id, String subHint, int hintSide,
-                                  boolean isSh4, boolean pressed, boolean selectedForEdit, float opacity) {
+                                  boolean isSh4, int actionIcon, boolean pressed, boolean selectedForEdit, float opacity) {
         Bitmap iconBmp = null;
         float frameRot = 0f;
         if ("A".equals(id)) {
@@ -91,7 +91,7 @@ public final class Sh2ButtonAtlas {
             iconBmp = btnY;
             frameRot = 142f;
         }
-        if (iconBmp == null || iconBmp.isRecycled()) return false;
+        if (actionIcon == LiquidGlassTheme.ICON_NONE && (iconBmp == null || iconBmp.isRecycled())) return false;
 
         float drawR = r * (pressed ? 0.92f : 1.0f);
         int baseAlpha = Math.max(24, Math.min(255, Math.round(255f * opacity)));
@@ -118,11 +118,17 @@ public final class Sh2ButtonAtlas {
 
         // 2. Crisp white-ink survival horror icon centered inside the weathered ring
         float iconHalf = drawR * 0.56f;
-        dst.set(cx - iconHalf, cy - iconHalf, cx + iconHalf, cy + iconHalf);
-        bmpPaint.setAlpha(Math.max(24, Math.min(255, Math.round((pressed ? 255f : 242f) * opacity))));
-        bmpPaint.setColorFilter(pressed ? pressedIconFilter : null);
-        c.drawBitmap(iconBmp, null, dst, bmpPaint);
-        bmpPaint.setColorFilter(null);
+        int iconAlpha = Math.max(24, Math.min(255, Math.round((pressed ? 255f : 242f) * opacity)));
+        if (actionIcon != LiquidGlassTheme.ICON_NONE) {
+            // Keep the steel frame but draw the active game's action instead of SH2's bitmap.
+            LiquidGlassTheme.drawPublicActionIcon(c, cx, cy, iconHalf, actionIcon, (iconAlpha << 24) | 0xFFFFFF);
+        } else {
+            dst.set(cx - iconHalf, cy - iconHalf, cx + iconHalf, cy + iconHalf);
+            bmpPaint.setAlpha(iconAlpha);
+            bmpPaint.setColorFilter(pressed ? pressedIconFilter : null);
+            c.drawBitmap(iconBmp, null, dst, bmpPaint);
+            bmpPaint.setColorFilter(null);
+        }
 
         // 3. Sleek dark pill caption outside the button
         if (subHint != null && !subHint.isEmpty()) {
