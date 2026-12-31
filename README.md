@@ -1,6 +1,6 @@
 # Silentproyectportcollection 🌫️
 
-**Silentproyectportcollection, presentado por Grevigh con la colaboración de luhaouyu, basado en [Silent Hill Collection Android](https://github.com/luhaouyu/SilentHillCollection-Android) de luhaouyu.** Esta copia conserva el código, las capturas, los créditos y la documentación originales. La presentación de este fork ha sido adaptada; la APK original no ha sido modificada ni verificada por el mantenedor de esta copia.
+**Silentproyectportcollection, presentado por Grevigh con la colaboración de luhaouyu.** Esta copia conserva el código, las capturas, los créditos y la documentación originales. La presentación de este fork ha sido adaptada; la APK original no ha sido modificada ni verificada por el mantenedor de esta copia.
 
 ### Inicio rápido
 - 📥 **APK original v1.6.0:** consulta las versiones de este repositorio o las [versiones oficiales](https://github.com/luhaouyu/SilentHillCollection-Android/releases).
