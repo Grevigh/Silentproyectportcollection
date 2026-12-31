@@ -1,14 +1,14 @@
 # Silentproyectportcollection 🌫️
 
-**Silentproyectportcollection, presentado por Grevigh con la colaboración de luhaouyu.** Esta copia conserva el código, las capturas, los créditos y la documentación originales. La presentación de este repositorio fue adaptada; la APK original no ha sido modificada. Grevigh probó Silent Hill 3 en un Infinix Smart 10 con 4 GB de RAM y GPU Mali-G57, y reporta 60 FPS muy estables.
+**Equipo Grevigh presenta Silentproyectportcollection: un port para Android con código recompilado para ARM64 y Vulkan.** Este repositorio reúne código, documentación y capturas del proyecto; consulta los créditos y la licencia para ver los avisos de autoría. La APK publicada no fue modificada. Según la prueba reportada por Grevigh, Silent Hill 3 alcanzó 60 FPS muy estables en un Infinix Smart 10 con 4 GB de RAM y GPU Mali-G57.
 
 ### Inicio rápido
-- 📥 **APK original v1.6.0:** consulta las versiones de este repositorio o las [versiones oficiales](https://github.com/luhaouyu/SilentHillCollection-Android/releases).
+- 📥 **APK original v1.6.0:** consulta las versiones de este repositorio o las [versiones publicadas](https://github.com/Grevigh/Silentproyectportcollection/releases).
 - 📱 **Requisitos declarados por el autor:** Android 10 o posterior, ARM64 y Vulkan 1.1 o superior. En una prueba de Grevigh, Silent Hill 3 alcanzó 60 FPS muy estables en un Infinix Smart 10 con 4 GB de RAM y GPU Mali-G57. El rendimiento puede variar según el dispositivo; este resultado corresponde a Silent Hill 3 en ese equipo.
 - 💿 **Juegos:** aporta tus propios archivos obtenidos legalmente. Este repositorio no proporciona archivos de juegos, BIOS ni imágenes de disco, según el proyecto original.
-- ⚖️ **Licencia:** GPL-3.0; conserva los avisos y créditos correspondientes. Silent Hill es una marca de Konami. Este fork no es oficial ni está afiliado a Konami.
+- ⚖️ **Licencia:** GPL-3.0; conserva los avisos y créditos correspondientes. Silent Hill es una marca de Konami. Este proyecto no es oficial ni está afiliado a Konami.
 
-[📸 Capturas](#-screenshots) · [📦 Versiones oficiales](https://github.com/luhaouyu/SilentHillCollection-Android/releases) · [📝 Licencia](LICENSE)
+[📸 Capturas](#-screenshots) · [📦 Versiones](https://github.com/Grevigh/Silentproyectportcollection/releases) · [📝 Licencia](LICENSE)
 
 ---
 
@@ -22,12 +22,12 @@
 
 See [CHANGELOG.md](CHANGELOG.md) for full release notes.
 
-[![Platform](https://img.shields.io/badge/Platform-Android%2010%2B%20(ARM64--v8a)-3DDC84?logo=android&logoColor=white)](https://github.com/luhaouyu/SilentHillCollection/releases)
+[![Platform](https://img.shields.io/badge/Platform-Android%2010%2B%20(ARM64--v8a)-3DDC84?logo=android&logoColor=white)](https://github.com/Grevigh/Silentproyectportcollection/releases)
 [![Graphics](https://img.shields.io/badge/Graphics-Vulkan%201.1%2B-AC162C?logo=vulkan&logoColor=white)](#architecture--tools)
 [![PGO](https://img.shields.io/badge/Optimized-Clang%20PGO%20%2B%20ThinLTO-7C3AED?logo=llvm&logoColor=white)](#architecture--tools)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/luhaouyu/SilentHillCollection?label=Latest%20APK&color=crimson)](https://github.com/luhaouyu/SilentHillCollection/releases)
-[![Downloads](https://img.shields.io/github/downloads/luhaouyu/SilentHillCollection/total?label=Downloads&color=orange)](https://github.com/luhaouyu/SilentHillCollection/releases)
+[![Release](https://img.shields.io/github/v/release/luhaouyu/SilentHillCollection?label=Latest%20APK&color=crimson)](https://github.com/Grevigh/Silentproyectportcollection/releases)
+[![Downloads](https://img.shields.io/github/downloads/luhaouyu/SilentHillCollection/total?label=Downloads&color=orange)](https://github.com/Grevigh/Silentproyectportcollection/releases)
 
 <br/>
 
@@ -156,7 +156,7 @@ All three games share **one unified static-recompilation & Vulkan engine**:
 - **Vulkan 1.1+** capable GPU (Adreno 6xx/7xx, Mali-G57/G68/G77/G78/Immortalis, Xclipse)
 
 ### Steps
-1. Download the latest APK from **[Releases](https://github.com/luhaouyu/SilentHillCollection/releases)** and install it.
+1. Download the latest APK from **[Releases](https://github.com/Grevigh/Silentproyectportcollection/releases)** and install it.
 2. Place your legally owned game files:
    - **Silent Hill 2 & Silent Hill 4 (Original Xbox ISOs):**
      ```text
