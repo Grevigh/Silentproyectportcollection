@@ -1,10 +1,10 @@
 # Silentproyectportcollection 🌫️
 
-**Silentproyectportcollection, presentado por Grevigh con la colaboración de luhaouyu.** Esta copia conserva el código, las capturas, los créditos y la documentación originales. La presentación de este fork ha sido adaptada; la APK original no ha sido modificada ni verificada por el mantenedor de esta copia.
+**Silentproyectportcollection, presentado por Grevigh con la colaboración de luhaouyu.** Esta copia conserva el código, las capturas, los créditos y la documentación originales. La presentación de este repositorio fue adaptada; la APK original no ha sido modificada. Grevigh probó Silent Hill 3 en un Infinix Smart 10 con 4 GB de RAM y GPU Mali-G57, y reporta 60 FPS muy estables.
 
 ### Inicio rápido
 - 📥 **APK original v1.6.0:** consulta las versiones de este repositorio o las [versiones oficiales](https://github.com/luhaouyu/SilentHillCollection-Android/releases).
-- 📱 **Requisitos declarados por el autor:** Android 10 o posterior, ARM64 y Vulkan 1.1 o superior. El rendimiento depende del dispositivo; las cifras son del proyecto original, no pruebas propias.
+- 📱 **Requisitos declarados por el autor:** Android 10 o posterior, ARM64 y Vulkan 1.1 o superior. En una prueba de Grevigh, Silent Hill 3 alcanzó 60 FPS muy estables en un Infinix Smart 10 con 4 GB de RAM y GPU Mali-G57. El rendimiento puede variar según el dispositivo; este resultado corresponde a Silent Hill 3 en ese equipo.
 - 💿 **Juegos:** aporta tus propios archivos obtenidos legalmente. Este repositorio no proporciona archivos de juegos, BIOS ni imágenes de disco, según el proyecto original.
 - ⚖️ **Licencia:** GPL-3.0; conserva los avisos y créditos correspondientes. Silent Hill es una marca de Konami. Este fork no es oficial ni está afiliado a Konami.
 
