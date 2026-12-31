@@ -1,3 +1,17 @@
+# Silentproyectportcollection 🌫️
+
+**Fork comunitario de [Silent Hill Collection Android](https://github.com/luhaouyu/SilentHillCollection-Android), creado originalmente por luhaouyu.** Esta copia conserva el código, las capturas, los créditos y la documentación originales. La presentación de este fork ha sido adaptada; la APK original no ha sido modificada ni verificada por el mantenedor de esta copia.
+
+### Inicio rápido
+- 📥 **APK original v1.6.0:** consulta las versiones de este repositorio o las [versiones oficiales](https://github.com/luhaouyu/SilentHillCollection-Android/releases).
+- 📱 **Requisitos declarados por el autor:** Android 10 o posterior, ARM64 y Vulkan 1.1 o superior. El rendimiento depende del dispositivo; las cifras son del proyecto original, no pruebas propias.
+- 💿 **Juegos:** aporta tus propios archivos obtenidos legalmente. Este repositorio no proporciona archivos de juegos, BIOS ni imágenes de disco, según el proyecto original.
+- ⚖️ **Licencia:** GPL-3.0; conserva los avisos y créditos correspondientes. Silent Hill es una marca de Konami. Este fork no es oficial ni está afiliado a Konami o al desarrollador original.
+
+[📸 Capturas](#-screenshots) · [📦 Versiones oficiales](https://github.com/luhaouyu/SilentHillCollection-Android/releases) · [📝 Licencia](LICENSE)
+
+---
+
 <div align="center">
 
 # 🌫️ Silent Hill Collection — Native Android Port (ARM64 · Vulkan)
