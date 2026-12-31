@@ -2,6 +2,8 @@
 
 **Equipo Grevigh presenta Silentproyectportcollection: un port para Android con código recompilado para ARM64 y Vulkan.** Este repositorio reúne código, documentación y capturas del proyecto; consulta los créditos y la licencia para ver los avisos de autoría. La APK publicada no fue modificada. Según la prueba reportada por Grevigh, Silent Hill 3 alcanzó 60 FPS muy estables en un Infinix Smart 10 con 4 GB de RAM y GPU Mali-G57.
 
+Gracias a luhaouyu por trabajar en este proyecto. Yo, Grevigh, estoy contribuyendo con él.
+
 ### Inicio rápido
 - 📥 **APK original v1.6.0:** consulta las versiones de este repositorio o las [versiones publicadas](https://github.com/Grevigh/Silentproyectportcollection/releases).
 - 📱 **Requisitos declarados por el autor:** Android 10 o posterior, ARM64 y Vulkan 1.1 o superior. En una prueba de Grevigh, Silent Hill 3 alcanzó 60 FPS muy estables en un Infinix Smart 10 con 4 GB de RAM y GPU Mali-G57. El rendimiento puede variar según el dispositivo; este resultado corresponde a Silent Hill 3 en ese equipo.
