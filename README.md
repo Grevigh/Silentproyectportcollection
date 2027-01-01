@@ -2,7 +2,7 @@
 
 **Equipo Grevigh presenta Silentproyectportcollection: un port para Android con código recompilado para ARM64 y Vulkan.** Este repositorio reúne código, documentación y capturas del proyecto; consulta los créditos y la licencia para ver los avisos de autoría. La APK publicada no fue modificada. Según la prueba reportada por Grevigh, Silent Hill 3 alcanzó 60 FPS muy estables en un Infinix Smart 10 con 4 GB de RAM y GPU Mali-G57.
 
-Gracias a luhaouyu por trabajar en este proyecto. Yo, Grevigh, estoy contribuyendo con él.
+**Créditos del proyecto original:** Silent Hill Collection fue creado y mantenido por **Carmenestar (luhaouyu)**. Su repositorio original es [luhaouyu/SilentHillCollection](https://github.com/luhaouyu/SilentHillCollection) y el repositorio Android es [luhaouyu/SilentHillCollection-Android](https://github.com/luhaouyu/SilentHillCollection-Android). **Grevigh** mantiene esta versión modificada e independiente. Los cambios de atribución y documentación de esta versión están fechados el 1 de enero de 2027.
 
 ### Inicio rápido
 - 📥 **APK original v1.6.0:** consulta las versiones de este repositorio o las [versiones publicadas](https://github.com/Grevigh/Silentproyectportcollection/releases).
@@ -226,6 +226,11 @@ Select **Silent Hill 2** or **Silent Hill 4** and tap **CEK ISO**. The launcher 
 
 ## 🙏 Credits & Acknowledgments
 
+### Original project author and modified version
+- **Carmenestar (luhaouyu)** — creator and lead maintainer of the original [Silent Hill Collection](https://github.com/luhaouyu/SilentHillCollection); Android source: [luhaouyu/SilentHillCollection-Android](https://github.com/luhaouyu/SilentHillCollection-Android).
+- **Grevigh** — maintains this independently hosted modified version. Attribution and documentation updated on 2027-01-01.
+- Preserve all original and third-party copyright notices and licenses; see [NOTICE](NOTICE), [LICENSE](LICENSE) and the third-party credits below.
+
 ### Games & Original Creators
 - **Konami / Team Silent** — Original creators of *Silent Hill 2*, *Silent Hill 3*, and *Silent Hill 4: The Room*.
 - **Capcom** — Original creator of *Chaos Legion*.
@@ -245,5 +250,7 @@ Select **Silent Hill 2** or **Silent Hill 4** and tap **CEK ISO**. The launcher 
 ---
 
 ## 📄 License
+
+**Original project: Copyright © 2026 Carmenestar (luhaouyu).** Original repository: https://github.com/luhaouyu/SilentHillCollection. See [NOTICE](NOTICE).
 
 This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for full details.
