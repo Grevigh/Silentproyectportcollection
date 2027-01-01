@@ -1,3 +1,5 @@
+// Original project: Carmenestar (luhaouyu), https://github.com/luhaouyu/SilentHillCollection
+// Grevigh modified About/Credits on 2027-01-01; see repository NOTICE.
 package com.shcollection.port;
 
 import android.app.Activity;
@@ -1069,7 +1071,8 @@ public final class LauncherActivity extends Activity {
 
         box.addView(makeMinimalDivider(10, 12));
 
-        box.addView(makeMinimalRow("MAINTAINER", "carmenesatar  \u00B7  GPL-3.0", false, 0));
+        box.addView(makeMinimalRow("ORIGINAL AUTHOR", "Carmenestar (luhaouyu)  \u00B7  GPL-3.0", false, 0));
+        box.addView(makeMinimalRow("MODIFIED VERSION", "Grevigh  \u00B7  2027-01-01", false, 10));
         box.addView(makeMinimalRow("GAMES",
                 "SH2 (Xbox)  \u00B7  SH3 (PC)  \u00B7  SH4 (Xbox)  \u00B7  Chaos Legion (Bonus PC)", false, 10));
         box.addView(makeMinimalRow("STACK",
